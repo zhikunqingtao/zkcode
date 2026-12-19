@@ -27,6 +27,7 @@ const MODEL: &str = "qwen3.8-max-0902";
 
 #[derive(Default)]
 struct Provider {
+    route: Option<(&'static str, &'static str)>,
     release: Arc<Notify>,
     requests: Mutex<Vec<ChatRequest>>,
     calls: AtomicUsize,
@@ -35,7 +36,7 @@ struct Provider {
 
 impl ChatProvider for Provider {
     fn provider_name(&self) -> &'static str {
-        "query-fixture"
+        self.route.map_or("query-fixture", |(name, _)| name)
     }
 
     fn chat_stream(
@@ -96,7 +97,11 @@ impl Fixture {
         config.snapshot_dir = Some(path.join("snapshots"));
         config.mcp_registry_path = path.join("mcp.json");
         let mut registry = ProviderRegistry::new();
-        registry.register("query-fixture", provider.clone(), vec![MODEL.into()]);
+        let mut models = vec![MODEL.into()];
+        if let Some((_, model)) = provider.route {
+            models.push(model.into());
+        }
+        registry.register(provider.provider_name(), provider.clone(), models);
         let state =
             AppState::new(db.clone(), config).with_providers(registry.with_default_model(MODEL));
         state
@@ -142,6 +147,70 @@ impl Fixture {
 
     fn body(&self, request: &str) -> Value {
         json!({"prompt":"hello", "sessionId":self.session, "requestId":request, "tools":[], "maxTurns":99, "timeoutSeconds":300})
+    }
+}
+
+#[tokio::test]
+async fn query_applies_mandatory_thinking_before_mutating_the_session() {
+    for (route, model, unsupported, supported) in [
+        ("moonshot", "kimi-k3.1-pro-highspeed", "low", Some("max")),
+        ("kimi-code", "k3.1-pro-highspeed", "low", Some("max")),
+        ("kimi-code", "kimi-for-coding", "low", Some("max")),
+        ("moonshot", "kimi-k3.1-pro", "medium", Some("low")),
+        ("kimi-code", "k3.1-pro", "medium", Some("high")),
+        ("deepseek", "deepseek-v4-pro", "max", None),
+        ("custom", "k3.1-pro-highspeed", "max", None),
+    ] {
+        let provider = Arc::new(Provider {
+            route: Some((route, model)),
+            ..Provider::default()
+        });
+        let fixture =
+            Fixture::with_provider(provider, zk_authz::model::PermissionMode::DontAsk).await;
+        let query = |effort: &str| {
+            fixture
+                .post("/api/query")
+                .json(&json!({
+                    "sessionId": fixture.session, "model": model, "prompt": "hello",
+                    "name": "new title", "tools": [], "thinking": "disabled", "effort": effort
+                }))
+                .timeout(Duration::from_secs(10))
+        };
+        let rejected = query(unsupported).send().await.unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            rejected.json::<Value>().await.unwrap()["code"],
+            "QUERY_MODEL_OPTIONS_INVALID"
+        );
+        let unchanged = fixture
+            .db
+            .get_session(&fixture.session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.model, MODEL);
+        assert!(unchanged.title.is_none());
+        assert!(unchanged.messages.is_empty());
+        assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+
+        let Some(supported) = supported else { continue };
+        fixture.provider.release.notify_one();
+        let response = query(supported).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let result = response.json::<Value>().await.unwrap();
+        assert_eq!(result["stopReason"], "end_turn", "{model}: {result}");
+        let saved = fixture
+            .db
+            .get_session(&fixture.session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.model, model);
+        let calls = fixture.provider.requests.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model, model);
+        assert_eq!(calls[0].thinking, zk_llm::ThinkingMode::Enabled);
+        assert_eq!(calls[0].reasoning_effort.unwrap().as_str(), supported);
     }
 }
 

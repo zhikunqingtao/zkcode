@@ -8,7 +8,7 @@
 //! [`CatalogEntry::protocol`]（`OpenAI` 兼容 vs `Anthropic` 原生，D-P2-3）与
 //! [`CatalogEntry::in_default_catalog`]（是否进入 `GET /api/models` 的声明式
 //! 聚合基线；`openai` 回退通道与 `anthropic` 原生通道均不进——两者的模型面
-//! 由环境变量给出，进目录会破坏 21 条基线契约）。
+//! 由环境变量给出）。
 //!
 //! # 环境变量约定（2.7 冻结）
 //!
@@ -18,7 +18,7 @@
 //! | `LLM_PROVIDER_<NAME>_MODELS` | 模型清单（逗号分隔）；覆盖目录声明 |
 //! | `LLM_PROVIDER_<NAME>_BASE_URL` | 覆盖目录 `base_url`（联调 / 私有网关） |
 //! | `LLM_PROVIDER_<NAME>_DEFAULT_MODEL` | 覆盖目录默认模型 |
-//! | `ZK_MODEL_FALLBACK_CHAIN` | 模型降级链（冒号分隔，如 `kimi-k3:qwen3.8-max-0902`） |
+//! | `ZK_MODEL_FALLBACK_CHAIN` | 模型降级链（冒号分隔，如 `kimi-k3.1-pro-highspeed:qwen3.8-max-0902`） |
 //!
 //! `<NAME>` = provider 名大写、`-` 换 `_`（`dashscope-token-plan` →
 //! `DASHSCOPE_TOKEN_PLAN`，与旧 `.env` 完全一致）。
@@ -36,7 +36,6 @@ pub const DASHSCOPE_TOKEN_PLAN_BASE_URL: &str =
     "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
 /// `DeepSeek` 官方端点。
 pub const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com/v1";
-/// `Moonshot`（Kimi）官方端点。
 /// Kimi Code subscription endpoint.
 pub const KIMI_CODE_BASE_URL: &str = "https://api.kimi.com/coding/v1";
 /// `OpenRouter` chat endpoint.
@@ -186,14 +185,14 @@ pub struct CatalogEntry {
     pub models: &'static [&'static str],
     /// 线协议。
     pub protocol: ProviderProtocol,
-    /// 是否进入声明式模型聚合基线（`GET /api/models` 的 21 条契约来源）。
+    /// 是否进入 `GET /api/models` 的声明式模型聚合基线。
     pub in_default_catalog: bool,
 }
 
-/// 8+1 家 provider 声明目录（顺序 = 方案 §13-3 表格顺序 = 模型聚合顺序）。
+/// Provider 声明目录，按声明顺序聚合模型。
 ///
-/// 前 7 家 `in_default_catalog = true`，其 `models` 并集恰为
-/// `GET /api/models` 的 21 条基线（顺序一致）；`openai`（Phase 1 回退通道）
+/// `in_default_catalog = true` 的 `models` 并集构成
+/// `GET /api/models` 的基线。`openai`（Phase 1 回退通道）
 /// 与 `anthropic`（原生协议通道）不进基线目录。
 pub const PROVIDER_CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
@@ -235,8 +234,12 @@ pub const PROVIDER_CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         name: "moonshot",
         base_url: MOONSHOT_BASE_URL,
-        default_model: "kimi-k3",
-        models: &["kimi-k3", "kimi-k2.7-code", "moonshot-v1-128k"],
+        default_model: "kimi-k3.1-pro-highspeed",
+        models: &[
+            "kimi-k3.1-pro-highspeed",
+            "kimi-k2.7-code",
+            "moonshot-v1-128k",
+        ],
         protocol: ProviderProtocol::OpenAiCompat,
         in_default_catalog: true,
     },
@@ -275,8 +278,8 @@ pub const PROVIDER_CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         name: "kimi-code",
         base_url: KIMI_CODE_BASE_URL,
-        default_model: "k3",
-        models: &["k3", "kimi-for-coding"],
+        default_model: "k3.1-pro-highspeed",
+        models: &["k3.1-pro-highspeed", "kimi-for-coding"],
         protocol: ProviderProtocol::OpenAiCompat,
         in_default_catalog: true,
     },
@@ -489,6 +492,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kimi_catalog_exposes_current_ids_and_keeps_subscription_route_distinct() {
+        let models = declared_models();
+        assert!(
+            models
+                .iter()
+                .any(|model| model == "kimi-k3.1-pro-highspeed")
+        );
+        assert!(models.iter().any(|model| model == "k3.1-pro-highspeed"));
+        for legacy in ["kimi-k3", "k3", "kimi-k3.1-pro", "k3.1-pro"] {
+            assert!(!models.iter().any(|model| model == legacy));
+        }
+    }
+
+    #[test]
+    fn explicit_kimi_model_lists_preserve_pro_ids_without_aliasing() {
+        for (provider, model) in [("moonshot", "kimi-k3.1-pro"), ("kimi-code", "k3.1-pro")] {
+            let config = config_from_env_with(catalog_entry(provider).unwrap(), |key| {
+                if key == api_key_env(provider) {
+                    Some("synthetic-key".into())
+                } else if key == format!("LLM_PROVIDER_{}_MODELS", env_name_root(provider)) {
+                    Some(model.into())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+            assert_eq!(config.default_model, model);
+            assert_eq!(config.models, [model]);
+        }
+    }
+
+    #[test]
     fn subscription_does_not_silently_fail_over_to_paid_key() {
         let entry = catalog_entry("zenmux").unwrap();
         let configured = |allow: bool| {
@@ -595,11 +630,11 @@ mod tests {
                 6,
             ),
             ("deepseek", DEEPSEEK_BASE_URL, "deepseek-v4-pro", 4),
-            ("moonshot", MOONSHOT_BASE_URL, "kimi-k3", 3),
+            ("moonshot", MOONSHOT_BASE_URL, "kimi-k3.1-pro-highspeed", 3),
             ("zhipu", ZHIPU_BASE_URL, "glm-5.3", 2),
             ("minimax", MINIMAX_BASE_URL, "MiniMax-M3", 1),
             ("zenmux", ZENMUX_BASE_URL, "anthropic/claude-opus-4.8", 7),
-            ("kimi-code", KIMI_CODE_BASE_URL, "k3", 2),
+            ("kimi-code", KIMI_CODE_BASE_URL, "k3.1-pro-highspeed", 2),
             ("openrouter", OPENROUTER_BASE_URL, "stealth/union-alpha", 3),
             ("anthropic", ANTHROPIC_BASE_URL, "claude-sonnet-4-6", 3),
             ("openai", OPENAI_BASE_URL, "gpt-4o", 2),
@@ -624,7 +659,7 @@ mod tests {
         }
     }
 
-    /// 声明式基线 = 前 7 家并集 = `GET /api/models` 的 21 条（顺序一致）。
+    /// 声明式基线与未配置密钥时的 `GET /api/models` 目录顺序一致。
     #[test]
     fn declared_models_match_twenty_one_model_baseline() {
         assert_eq!(
@@ -642,7 +677,7 @@ mod tests {
                 "deepseek-v4-flash",
                 "deepseek-v4-flash-vision-exp",
                 "deepseek-flash",
-                "kimi-k3",
+                "kimi-k3.1-pro-highspeed",
                 "kimi-k2.7-code",
                 "moonshot-v1-128k",
                 "glm-5.3",
@@ -655,7 +690,7 @@ mod tests {
                 "openai/gpt-6-astra",
                 "google/gemini-3.8-flash",
                 "x-ai/grok-4.6",
-                "k3",
+                "k3.1-pro-highspeed",
                 "kimi-for-coding",
                 "stealth/union-alpha",
                 "openrouter/openai/gpt-6-astra",
@@ -691,7 +726,7 @@ mod tests {
         assert_eq!(moonshot.base_url, MOONSHOT_BASE_URL);
         assert_eq!(moonshot.api_keys.len(), 2, "csv keys build a rotation ring");
         assert_eq!(moonshot.models.len(), 3);
-        assert_eq!(moonshot.default_model, "kimi-k3");
+        assert_eq!(moonshot.default_model, "kimi-k3.1-pro-highspeed");
         // 空白密钥 = 未配置；无密钥变量 = 未配置。
         assert!(config_from_env_with(catalog_entry("zhipu").unwrap(), env).is_none());
         assert!(config_from_env_with(catalog_entry("deepseek").unwrap(), env).is_none());

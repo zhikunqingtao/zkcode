@@ -109,7 +109,12 @@ async fn real_chat_anthropic_and_responses_preserve_image_bytes_without_internal
     let png = image_bytes();
     let (base, observed, server) = fixture(png.clone()).await;
     for (name, model, expected_path) in [
-        ("kimi-code", "kimi-k3", "/v1/chat/completions"),
+        (
+            "moonshot",
+            "kimi-k3.1-pro-highspeed",
+            "/v1/chat/completions",
+        ),
+        ("kimi-code", "k3.1-pro-highspeed", "/v1/chat/completions"),
         ("anthropic", "claude-sonnet-4-6", "/v1/messages"),
         ("zenmux", "openai/gpt-6-astra", "/v1/responses"),
     ] {
@@ -130,12 +135,13 @@ async fn real_chat_anthropic_and_responses_preserve_image_bytes_without_internal
             Box::new(OpenAiCompatProvider::new(config).unwrap())
         };
         let mut request = ChatRequest::new(model);
-        request.current_user_message_id = Some("immutable-current-identity".into());
+        request.current_user_message_id = Some(format!("immutable-current-identity-{name}"));
+        let remote = matches!(name, "kimi-code" | "moonshot");
         request.messages.push(ChatMessage::user_with_images("inspect", vec![ImageSource {
             media_type: "image/png".into(),
-            data: if name == "kimi-code" { None } else { Some(base64::engine::general_purpose::STANDARD.encode(&png)) },
-            url: if name == "kimi-code" { Some(format!("{base}/image")) } else { None },
-        }]).with_metadata(Some(json!({"sourceMessageId":"immutable-current-identity","imageSourceDigests":["private-source-digest"],"transientImages":false}))));
+            data: if remote { None } else { Some(base64::engine::general_purpose::STANDARD.encode(&png)) },
+            url: if remote { Some(format!("{base}/image")) } else { None },
+        }]).with_metadata(Some(json!({"sourceMessageId":request.current_user_message_id,"imageSourceDigests":["private-source-digest"],"transientImages":false}))));
         let original = request.clone();
         let events: Vec<_> = provider
             .chat_stream(request, CancellationToken::new())
@@ -158,7 +164,7 @@ async fn real_chat_anthropic_and_responses_preserve_image_bytes_without_internal
         let (path, body) = capture.last().unwrap();
         assert_eq!(path, expected_path);
         assert_image_body(name, body, &png, &base);
-        if name == "kimi-code" {
+        if remote {
             assert!(original.messages[0].images[0].data.is_none());
         }
     }
@@ -169,7 +175,7 @@ async fn real_chat_anthropic_and_responses_preserve_image_bytes_without_internal
             .iter()
             .filter(|(path, _)| path == "/image")
             .count(),
-        1
+        2
     );
     server.abort();
 }

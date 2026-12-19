@@ -57,6 +57,40 @@ DashScope；只有用户显式设置 `LLM_PROVIDER_OPENAI_BASE_URL` 才会改写
 如果没有配置任何 `LLM_PROVIDER_*_API_KEY`，服务会回退到旧的单 provider
 变量 `ZK_LLM_API_KEY`、`ZK_LLM_BASE_URL` 和 `ZK_DEFAULT_MODEL`。
 
+### Kimi 双渠道
+
+| 渠道 | 密钥变量 | 默认模型 | 同渠道其他内置模型 |
+|---|---|---|---|
+| Moonshot 按量 | `LLM_PROVIDER_MOONSHOT_API_KEY` | `kimi-k3.1-pro-highspeed` | `kimi-k2.7-code`、`moonshot-v1-128k` |
+| Kimi Code 订阅 | `LLM_PROVIDER_KIMI_CODE_API_KEY` | `k3.1-pro-highspeed` | `kimi-for-coding` |
+
+两个渠道分别注册。Highspeed 的流式对话只接受 `max` 作为显式推理强度，
+省略时也使用 `max`。Kimi Code 的 `kimi-for-coding` 同样固定使用 `max`。
+这些模型和下述 K3.1 Pro 始终开启思考。Query 同时指定 `thinking=disabled`
+和有效的 `effort` 时，会按开启思考执行。无效强度会在切换会话模型前被拒绝。
+
+模型适配层发送 Highspeed 同步摘要请求时也使用 `max`。
+独立的上下文压缩通道（`LLM_COMPACT_MODEL`）目前未启用 Kimi 摘要。
+
+按量渠道的内置成本估算为每千 token 输入 0.004 美元、输出 0.020 美元。
+订阅渠道不按量估算，实际可用模型和费用以账户为准。
+
+已有 `LLM_PROVIDER_<NAME>_MODELS` 会覆盖该渠道的内置清单。希望继续使用
+Pro 时，将 `kimi-k3.1-pro` 或 `k3.1-pro` 显式列入对应渠道的清单，仍支持
+`low`、`high`、`max`。旧 ID 不会自动改写为 Highspeed。切换时请同步核对
+`LLM_PROVIDER_<NAME>_DEFAULT_MODEL`、`ZK_DEFAULT_MODEL` 和显式降级链中的模型 ID。
+
+有模型清单时，`ZK_MODEL_FALLBACK_CHAIN` 会按原顺序跳过未登记的候选，
+跳过项不占用三项上限（含主模型）。请求显式指定的备用模型必须已登记。
+仅设置旧式 `ZK_LLM_BASE_URL` 和 `ZK_LLM_API_KEY` 的单网关仍可透传
+自定义主模型和全局降级链。旧版会话切换到可用默认模型的逻辑保持原样。
+
+Chat Completions 若在有效 `finish_reason` 前收到 `[DONE]` 或 EOF，
+或发送后连接中断，当前生成会报告错误，不会自动重发或切换供应商。
+连接建立失败和可重试 HTTP 响应仍受重试策略、预算及用量结算约束。
+
+### 语音输入与朗读
+
 语音输入与朗读只使用普通 DashScope 凭据（设置项 `dashscope` 或
 `LLM_PROVIDER_DASHSCOPE_API_KEY`），不使用 Token Plan 或旧单 provider 凭据。
 TTS 固定使用 `qwen3-tts-flash` 的 `Cherry` 音色；麦克风录音需要 HTTPS 或 localhost
@@ -162,7 +196,7 @@ Agent runtime，服务会 fail-fast。修改任一相关配置后必须重启，
 
 | 配置 | 默认值与用途 |
 |---|---|
-| `LLM_PROVIDER_KIMI_CODE_API_KEY` | 空，不注册 Kimi Code；模型 `k3`、`kimi-for-coding` |
+| `LLM_PROVIDER_KIMI_CODE_API_KEY` | 为空时不注册订阅渠道，模型清单见 [Kimi 双渠道](#kimi-双渠道) |
 | `LLM_PROVIDER_OPENROUTER_API_KEY` | 空，不注册 OpenRouter；同名跨渠道型号用 `openrouter/` 前缀隔离 |
 | `LLM_PROVIDER_<NAME>_KEY_SELECTION_STRATEGY` | ZenMux 为 `PRIORITY_FAILOVER`，其余为 `ROUND_ROBIN` |
 | `LLM_PROVIDER_ZENMUX_ALLOW_PAID_FAILOVER` | `false`；同时配置订阅与按量 Key 时，只有显式 true 才允许切换到按量 Key |

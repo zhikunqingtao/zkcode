@@ -170,7 +170,7 @@ async fn dispatch(state: &AppState, conn_id: &str, msg: ClientMessage) {
             handle_mcp_operation(state, conn_id, &operation, &server_id).await;
         }
         other => match state.hub.bound_session(conn_id) {
-            Some((session_id, _epoch)) => state.hub.dispatch_to_engine(&session_id, other),
+            Some((session_id, _epoch)) => state.hub.dispatch_to_engine(conn_id, &session_id, other),
             None => {
                 tracing::debug!(
                     conn_id,
@@ -297,6 +297,7 @@ async fn handle_skill_command(state: &AppState, conn_id: &str, args: &str) {
     // 旧 L1388-1392 → `executePromptCommand` → `executeQueryInternal`：渲染
     // 结果即 `userText`，与普通用户消息同一执行路径（含持久化与并发门控）。
     state.hub.dispatch_to_engine(
+        conn_id,
         &session_id,
         ClientMessage::UserMessage {
             text: rendered,
@@ -412,7 +413,7 @@ async fn handle_slash_command(state: &AppState, conn_id: &str, command: &str, ar
     match handler.execute(args, &ctx).await {
         // 旧 L1361-1403：TEXT + `PROMPT` 类型 → 通知 + 注入对话（见差异 3）。
         CommandResult::Text(prompt) if handler.command_type() == CommandType::Prompt => {
-            inject_prompt_command(state, &session_id, command, prompt).await;
+            inject_prompt_command(state, conn_id, &session_id, command, prompt).await;
         }
         // 旧 L1404-1409 的非 PROMPT（`LOCAL` 等）TEXT 分支。
         CommandResult::Text(output) => {
@@ -478,7 +479,13 @@ async fn handle_slash_command(state: &AppState, conn_id: &str, command: &str, ar
 
 /// `PROMPT` 命令的下行 + 注入（旧 `handleSlashCommand` L1361-1403 的
 /// PROMPT 分支；并发门控与工具/模型覆盖的差异见 [`handle_slash_command`] 差异 3）。
-async fn inject_prompt_command(state: &AppState, session_id: &str, command: &str, prompt: String) {
+async fn inject_prompt_command(
+    state: &AppState,
+    conn_id: &str,
+    session_id: &str,
+    command: &str,
+    prompt: String,
+) {
     // 旧 L1364-1367：只推命令名与结果类型，完整提示词不下行。
     state
         .hub
@@ -501,6 +508,7 @@ async fn inject_prompt_command(state: &AppState, session_id: &str, command: &str
     // 旧 L1388-1392 → `executePromptCommand` → `executeQueryInternal`：提示词即
     // `userText`，与普通用户消息同一执行路径（含持久化与并发门控）。
     state.hub.dispatch_to_engine(
+        conn_id,
         session_id,
         ClientMessage::UserMessage {
             text: prompt,
@@ -866,7 +874,10 @@ async fn handle_bind(
     // mark. Replaying only the snapshot-to-bind delta prevents duplicate state
     // application even when an untrusted client cursor is ahead of the server.
     replay_persisted_events(state, conn_id, session_id, snapshot_event_id).await;
-    let replayed = state.hub.replay_pending(session_id).await;
+    let replayed = state
+        .hub
+        .replay_pending_after(session_id, snapshot_event_id)
+        .await;
     if replayed > 0 {
         tracing::info!(
             conn_id,

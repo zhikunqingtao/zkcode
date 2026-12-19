@@ -139,6 +139,14 @@ impl EngineHook for EngineBridge {
     fn on_client_message(&self, session_id: &str, message: ClientMessage) {
         self.engine.handle_client_message(session_id, message);
     }
+
+    fn try_on_client_message(
+        &self,
+        session_id: &str,
+        message: ClientMessage,
+    ) -> Option<ServerMessage> {
+        self.engine.try_handle_client_message(session_id, message)
+    }
 }
 
 /// 组装引擎并注入 WS Hub（main 启动序列调用）。

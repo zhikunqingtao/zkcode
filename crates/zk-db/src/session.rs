@@ -781,7 +781,8 @@ impl crate::Db {
                             invocation.task_id,invocation.run_id
                      FROM tool_invocations invocation
                      JOIN tree ON tree.id=invocation.run_id
-                     WHERE invocation.status IN ('preparing','queued','running')
+                     WHERE invocation.invocation_kind='tool'
+                       AND invocation.status IN ('preparing','queued','running')
                      ORDER BY invocation.created_at,invocation.invocation_id",
                 )?;
                 let rows = stmt.query_map(params![root_run.id], |row| {

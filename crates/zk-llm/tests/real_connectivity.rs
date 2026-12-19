@@ -1,17 +1,14 @@
 //! 真实连通验证（默认 `#[ignore]`，人工运行）。
 //!
-//! 密钥一律从环境变量注入（旧仓库 `.env` 的 `LLM_PROVIDER_*` 经 shell
-//! `set -a; source .env; set +a` 注入），**不落代码 / 不打印明文**。缺失对应
-//! `API_KEY` 时用例直接跳过（视为通过），因此 CI 无密钥环境不受影响。
+//! 密钥从环境变量注入。显式执行 Moonshot 用例要求
+//! 配置凭据，其他渠道未配置密钥时跳过。常规 CI 不运行这些网络测试。
 //!
 //! 运行示例（在 zkcode 根目录）：
 //! ```bash
-//! set -a; source /path/to/zhikuncode/.env; set +a
-//! cargo test -p zk-llm --test real_connectivity -- --ignored --nocapture
+//! ZK_REFERENCE_ENV=/path/to/.env sh scripts/parity/run-kimi-smoke.sh
 //! ```
 //!
-//! 模型名可用 `ZK_REAL_<PROVIDER>_MODEL` 覆盖（目录默认为前向占位名，如
-//! `kimi-k3`；如需对真实端点连通可覆盖为端点当前可用模型）。
+//! 模型名可用 `ZK_REAL_<PROVIDER>_MODEL` 覆盖。Moonshot 默认使用 `kimi-k3.1-pro-highspeed`。
 
 use std::time::Duration;
 
@@ -33,12 +30,14 @@ struct Tally {
     error: Option<String>,
 }
 
-/// 驱动一次真实流式请求并汇总事件（30s 上限；不打印密钥）。
+/// 驱动一次真实流式请求并汇总事件（K3.1 Pro 系列 90 秒，其他模型 30 秒）。
 async fn drive(provider: &dyn ChatProvider, model: &str) -> Tally {
+    let moonshot = provider.provider_name() == "moonshot";
+    let is_kimi_pro = moonshot && matches!(model, "kimi-k3.1-pro-highspeed" | "kimi-k3.1-pro");
     let request = ChatRequest::new(model)
         .with_system_prompt(Some("You are terse.".to_owned()))
         .with_message(ChatMessage::user("Reply with exactly one word: pong"))
-        .with_max_tokens(32);
+        .with_max_tokens(if is_kimi_pro { 2048 } else { 32 });
     let cancel = CancellationToken::new();
     let mut tally = Tally::default();
     let stream = match provider.chat_stream(request, cancel) {
@@ -49,12 +48,13 @@ async fn drive(provider: &dyn ChatProvider, model: &str) -> Tally {
         }
     };
     let mut stream = stream;
-    let deadline = tokio::time::sleep(Duration::from_secs(30));
+    let timeout_secs = if is_kimi_pro { 90 } else { 30 };
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_secs));
     tokio::pin!(deadline);
     loop {
         tokio::select! {
             () = &mut deadline => {
-                tally.error.get_or_insert_with(|| "timeout after 30s".to_owned());
+                tally.error.get_or_insert_with(|| format!("timeout after {timeout_secs}s"));
                 break;
             }
             next = stream.next() => {
@@ -71,8 +71,11 @@ async fn drive(provider: &dyn ChatProvider, model: &str) -> Tally {
                         tally.finish = Some(finish_reason.as_str().to_owned());
                     }
                     ProviderEvent::Error { error } => {
-                        // ProviderError 的 Display 不含密钥（Secret 脱敏）。
-                        tally.error = Some(error.to_string());
+                        tally.error = Some(if moonshot {
+                            error.diagnostic_code().to_owned()
+                        } else {
+                            error.to_string()
+                        });
                     }
                 }
             }
@@ -81,17 +84,26 @@ async fn drive(provider: &dyn ChatProvider, model: &str) -> Tally {
     tally
 }
 
-/// 通用连通探针：读 `key_env`，缺失则跳过；否则真实请求并断言到达终态。
+/// 通用连通探针。Moonshot 真实冒烟要求凭据和模型 ID 非空。
 async fn probe(name: &str, base_url: &str, key_env: &str, model_env: &str, default_model: &str) {
     let Ok(key) = std::env::var(key_env) else {
+        assert_ne!(name, "moonshot", "missing required credential {key_env}");
         eprintln!("[skip] {name}: {key_env} not set");
         return;
     };
     if key.trim().is_empty() {
+        assert_ne!(name, "moonshot", "missing required credential {key_env}");
         eprintln!("[skip] {name}: {key_env} is blank");
         return;
     }
     let model = std::env::var(model_env).unwrap_or_else(|_| default_model.to_owned());
+    if name == "moonshot" {
+        assert!(
+            !key.contains(','),
+            "use exactly one Moonshot key for this test"
+        );
+        assert!(!model.trim().is_empty(), "{model_env} must not be blank");
+    }
     let config = ProviderConfig::new(
         name,
         base_url,
@@ -118,10 +130,18 @@ async fn probe(name: &str, base_url: &str, key_env: &str, model_env: &str, defau
         tally.error
     );
     assert!(tally.text_deltas > 0, "{name}: response contained no text");
-    assert!(
-        tally.finish.is_some(),
-        "{name}: stream ended without finish"
-    );
+    if name == "moonshot" {
+        assert_eq!(
+            tally.finish.as_deref(),
+            Some("end_turn"),
+            "incomplete Moonshot response"
+        );
+    } else {
+        assert!(
+            tally.finish.is_some(),
+            "{name}: stream ended without finish"
+        );
+    }
 }
 
 #[tokio::test]
@@ -132,7 +152,7 @@ async fn moonshot_kimi_live() {
         zk_llm::config::MOONSHOT_BASE_URL,
         "LLM_PROVIDER_MOONSHOT_API_KEY",
         "ZK_REAL_MOONSHOT_MODEL",
-        "kimi-k3",
+        "kimi-k3.1-pro-highspeed",
     )
     .await;
 }

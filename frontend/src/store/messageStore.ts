@@ -35,6 +35,8 @@ export interface StreamingPartitionState {
 }
 
 export interface FinalizeStreamOptions {
+    /** The root Run ended without a replacement transcript. Keep its sealed messages visible. */
+    endConversationRun?: boolean;
     /**
      * A terminal Agent event is the last boundary for its runtime partition.
      * Any invocation still shown as preparing/running at that point has missed
@@ -45,6 +47,23 @@ export interface FinalizeStreamOptions {
 }
 
 export const ROOT_RUNTIME_PARTITION = 'root';
+
+/** Only the v4 dispatcher knows which source belongs to the conversation. */
+function projectConversationStream(state: MessageStoreState, key: string) {
+    const stream = state.streamingPartitions.get(key);
+    state.conversationPartitionKey = key;
+    state.streamingMessageId = stream?.messageId ?? null;
+    state.streamingContent = stream?.content ?? '';
+    state.thinkingContent = stream?.thinkingContent ?? '';
+}
+
+export function runStream(state: Pick<MessageStoreState, 'streamingPartitions'>, runId: string) {
+    return state.streamingPartitions.get(`sourceRun:${runId}`) ?? state.streamingPartitions.get(`run:${runId}`);
+}
+
+export function belongsToRun(partition: string | undefined, runId: string): boolean {
+    return partition === `sourceRun:${runId}` || partition === `run:${runId}`;
+}
 
 function toolCallKey(partitionKey: string, toolUseId: string): string {
     return partitionKey === ROOT_RUNTIME_PARTITION
@@ -120,6 +139,7 @@ export interface MessageStoreState {
     streamingMessageId: string | null;
     streamingContent: string;
     thinkingContent: string;
+    conversationPartitionKey: string;
     /** source Run/Task 分区，防止并发 Agent 增量拼成同一条消息。 */
     streamingPartitions: Map<string, StreamingPartitionState>;
     /** 消息到运行时分区的稳定映射，在流结束后仍用于工具归属。 */
@@ -130,16 +150,16 @@ export interface MessageStoreState {
 
     // Actions
     addMessage: (msg: Message) => void;
-    appendStreamDelta: (delta: string, partitionKey?: string) => void;
-    appendThinkingDelta: (delta: string, partitionKey?: string) => void;
-    startToolCall: (toolUseId: string, toolName: string, input: unknown, partitionKey?: string) => void;
+    appendStreamDelta: (delta: string, partitionKey?: string, conversation?: boolean) => void;
+    appendThinkingDelta: (delta: string, partitionKey?: string, conversation?: boolean) => void;
+    startToolCall: (toolUseId: string, toolName: string, input: unknown, partitionKey?: string, conversation?: boolean) => void;
     updateToolCallInput: (toolUseId: string, input: unknown, partitionKey?: string) => void;
     updateToolCallProgress: (toolUseId: string, progress: string, partitionKey?: string) => void;
     completeToolCall: (toolUseId: string, result: ToolResult, partitionKey?: string) => void;
     replaceActiveToolCalls: (calls: RecoveredToolCall[]) => void;
     restoreSessionSnapshot: (messages: Message[], calls: RecoveredToolCall[]) => void;
     reconcileCommittedRun: (replaceAfterMessageId: string | null, messages: Message[]) => boolean;
-    finalizeAssistantSegment: (messageOrPartition?: Extract<Message, {type:'assistant'}> | string, partitionKey?: string) => void;
+    finalizeAssistantSegment: (messageOrPartition?: Extract<Message, {type:'assistant'}> | string, partitionKey?: string, conversation?: boolean) => void;
     finalizeStream: (
         usage: Usage,
         partitionKey?: string,
@@ -174,6 +194,7 @@ export const useMessageStore = create<MessageStoreState>()(
         streamingMessageId: null,
         streamingContent: '',
         thinkingContent: '',
+        conversationPartitionKey: ROOT_RUNTIME_PARTITION,
         streamingPartitions: new Map(),
         messagePartitionKeys: new Map(),
         activeToolCalls: new Map(),
@@ -185,7 +206,7 @@ export const useMessageStore = create<MessageStoreState>()(
             if (existing >= 0) d.messages[existing] = msg;
             else d.messages.push(msg);
         }),
-        appendStreamDelta: (delta, partitionKey = ROOT_RUNTIME_PARTITION) => set(d => {
+        appendStreamDelta: (delta, partitionKey = ROOT_RUNTIME_PARTITION, conversation = false) => set(d => {
             let partition = d.streamingPartitions.get(partitionKey);
             if (!partition) {
                 const msgId = generateUUID();
@@ -200,12 +221,9 @@ export const useMessageStore = create<MessageStoreState>()(
                 d.messagePartitionKeys.set(msgId, partitionKey);
             }
             partition.content += delta;
-            if (partitionKey === ROOT_RUNTIME_PARTITION) {
-                d.streamingMessageId = partition.messageId;
-                d.streamingContent = partition.content;
-            }
+            if (conversation || partitionKey === d.conversationPartitionKey) projectConversationStream(d, partitionKey);
         }),
-        appendThinkingDelta: (delta, partitionKey = ROOT_RUNTIME_PARTITION) => set(d => {
+        appendThinkingDelta: (delta, partitionKey = ROOT_RUNTIME_PARTITION, conversation = false) => set(d => {
             let partition = d.streamingPartitions.get(partitionKey);
             if (!partition) {
                 const msgId = generateUUID();
@@ -222,10 +240,7 @@ export const useMessageStore = create<MessageStoreState>()(
                 d.messagePartitionKeys.set(msgId, partitionKey);
             }
             partition.thinkingContent += delta;
-            if (partitionKey === ROOT_RUNTIME_PARTITION) {
-                d.streamingMessageId = partition.messageId;
-                d.thinkingContent = partition.thinkingContent;
-            }
+            if (conversation || partitionKey === d.conversationPartitionKey) projectConversationStream(d, partitionKey);
             const msg = d.messages.find(m => m.uuid === partition?.messageId);
             if (msg && msg.type === 'assistant' && Array.isArray((msg as any).content)) {
                 const content = (msg as any).content;
@@ -237,14 +252,22 @@ export const useMessageStore = create<MessageStoreState>()(
                 }
             }
         }),
-        startToolCall: (id, name, input, partitionKey = ROOT_RUNTIME_PARTITION) => set(d => {
+        startToolCall: (id, name, input, partitionKey = ROOT_RUNTIME_PARTITION, conversation = false) => set(d => {
             const key = toolCallKey(partitionKey, id);
             const existing = d.activeToolCalls.get(key);
-            if (d.messages.some(message => message.type === 'assistant' && (d.messagePartitionKeys.get(message.uuid) ?? ROOT_RUNTIME_PARTITION) === partitionKey && message.content.some(block => block.type === 'tool_use' && block.toolUseId === id && block.result))) return;
-            // WS replay is at-least-once and a delayed `tool_use_start` must never
-            // move an immutable terminal invocation back to preparing (ghost Running).
             if (existing && isTerminalToolCall(existing.status)) return;
-            if (!d.streamingPartitions.has(partitionKey)) {
+            // Native v4 persists the assistant segment before publishing tool starts.
+            // Reuse its block so the next text delta opens a separate answer.
+            let hasOwner = false;
+            for (const message of d.messages) {
+                if (message.type !== 'assistant' || (d.messagePartitionKeys.get(message.uuid) ?? ROOT_RUNTIME_PARTITION) !== partitionKey) continue;
+                const block = message.content.find(b => b.type === 'tool_use' && b.toolUseId === id);
+                if (block?.type !== 'tool_use') continue;
+                if (block.result || existing) return; // Replayed starts must not reset input or progress.
+                hasOwner = true;
+                break;
+            }
+            if (!hasOwner && !d.streamingPartitions.has(partitionKey)) {
                 const messageId = generateUUID();
                 d.messages.push({
                     uuid: messageId,
@@ -261,10 +284,15 @@ export const useMessageStore = create<MessageStoreState>()(
                     thinkingContent: '',
                 });
                 d.messagePartitionKeys.set(messageId, partitionKey);
-                if (partitionKey === ROOT_RUNTIME_PARTITION) d.streamingMessageId = messageId;
             }
-            const message = d.messages.find(m => m.uuid === d.streamingPartitions.get(partitionKey)?.messageId);
-            if (message?.type === 'assistant' && !message.content.some(b => b.type === 'tool_use' && b.toolUseId === id)) message.content.push({type:'tool_use',toolUseId:id,toolName:name,input: input && typeof input === 'object' ? input as Record<string, unknown> : {}});
+            if (conversation || partitionKey === d.conversationPartitionKey) projectConversationStream(d, partitionKey);
+            if (!hasOwner) {
+                const message = d.messages.find(m => m.uuid === d.streamingPartitions.get(partitionKey)?.messageId);
+                if (message?.type === 'assistant') message.content.push({
+                    type: 'tool_use', toolUseId: id, toolName: name,
+                    input: input && typeof input === 'object' ? input as Record<string, unknown> : {},
+                });
+            }
             d.activeToolCalls.set(key, {
                 toolUseId: id,
                 runtimePartitionKey: partitionKey,
@@ -345,44 +373,56 @@ export const useMessageStore = create<MessageStoreState>()(
             flushStreamingBuffer();
             streamingStore.clear();
             const projectedMessages = attachCompletedToolResults(messages);
+            const pendingOwners = new Map<string, string>();
+            for (const message of projectedMessages) {
+                if (message.type !== 'assistant') continue;
+                for (const block of message.content) {
+                    if (block.type === 'tool_use' && !block.result) pendingOwners.set(block.toolUseId, message.uuid);
+                }
+            }
             set(d => {
                 d.messages = projectedMessages;
-                d.streamingMessageId = null;
-                d.streamingContent = '';
-                d.thinkingContent = '';
                 d.streamingPartitions.clear();
+                projectConversationStream(d, ROOT_RUNTIME_PARTITION);
                 d.messagePartitionKeys.clear();
                 d.activeToolCalls.clear();
+                const recoveredSegments = new Map<string, Extract<Message, { type: 'assistant' }>>();
                 calls.forEach(call => {
                     const partitionKey = call.runtimePartitionKey ?? ROOT_RUNTIME_PARTITION;
-                    if (!d.streamingPartitions.has(partitionKey)) {
-                        const messageId = generateUUID();
-                        d.messages.push({
-                            uuid: messageId,
-                            type: 'assistant',
-                            content: [],
-                            timestamp: Date.now(),
-                            stopReason: '',
-                            usage: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
-                        } as Message);
-                        d.streamingPartitions.set(partitionKey, {
-                            key: partitionKey,
-                            messageId,
-                            content: '',
-                            thinkingContent: '',
-                        });
-                        d.messagePartitionKeys.set(messageId, partitionKey);
-                        if (partitionKey === ROOT_RUNTIME_PARTITION) {
-                            d.streamingMessageId = messageId;
+                    const key = toolCallKey(partitionKey, call.toolUseId);
+                    if (d.activeToolCalls.has(key)) return;
+                    // The durable assistant segment may already contain the pending
+                    // tool. Preserve its identity instead of adding a second empty reply.
+                    const owner = pendingOwners.get(call.toolUseId);
+                    if (owner) {
+                        d.messagePartitionKeys.set(owner, partitionKey);
+                    } else {
+                        // A snapshot may omit the owning segment. Show its tools as
+                        // process history, never as the buffer for the next reply.
+                        let segment = recoveredSegments.get(partitionKey);
+                        if (!segment) {
+                            segment = {
+                                uuid: generateUUID(), type: 'assistant', content: [],
+                                timestamp: Date.now(), stopReason: 'tool_use',
+                                usage: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+                            };
+                            recoveredSegments.set(partitionKey, segment);
+                            d.messages.push(segment);
+                            d.messagePartitionKeys.set(segment.uuid, partitionKey);
                         }
+                        segment.content.push({
+                            type: 'tool_use', toolUseId: call.toolUseId, toolName: call.toolName,
+                            input: call.input && typeof call.input === 'object' ? call.input as Record<string, unknown> : {},
+                        });
                     }
-                    d.activeToolCalls.set(toolCallKey(partitionKey, call.toolUseId), {
-                    toolUseId: call.toolUseId,
-                    runtimePartitionKey: partitionKey,
-                    toolName: call.toolName || 'Tool',
-                    input: call.input ?? {},
-                    status: call.phase ?? 'running',
-                    startTime: call.startedAt ?? Date.now(),
+                    projectConversationStream(d, partitionKey);
+                    d.activeToolCalls.set(key, {
+                        toolUseId: call.toolUseId,
+                        runtimePartitionKey: partitionKey,
+                        toolName: call.toolName || 'Tool',
+                        input: call.input ?? {},
+                        status: call.phase ?? 'running',
+                        startTime: call.startedAt ?? Date.now(),
                     });
                 });
                 d.tokenBudgetState = null;
@@ -407,10 +447,8 @@ export const useMessageStore = create<MessageStoreState>()(
                     if (incomingIds.has(d.messages[i].uuid)) return;
                 }
                 d.messages.splice(keepCount, d.messages.length - keepCount, ...projectedMessages);
-                d.streamingMessageId = null;
-                d.streamingContent = '';
-                d.thinkingContent = '';
                 d.streamingPartitions.clear();
+                projectConversationStream(d, ROOT_RUNTIME_PARTITION);
                 d.messagePartitionKeys.clear();
                 d.activeToolCalls.clear();
                 d.tokenBudgetState = null;
@@ -423,7 +461,7 @@ export const useMessageStore = create<MessageStoreState>()(
             }
             return reconciled;
         },
-        finalizeAssistantSegment: (messageOrPartition, explicitPartition) => set(d => {
+        finalizeAssistantSegment: (messageOrPartition, explicitPartition, conversation = false) => set(d => {
             const authoritative = typeof messageOrPartition === 'object' ? messageOrPartition : undefined;
             const partitionKey = typeof messageOrPartition === 'string' ? messageOrPartition : explicitPartition ?? ROOT_RUNTIME_PARTITION;
             const partition = d.streamingPartitions.get(partitionKey);
@@ -444,7 +482,10 @@ export const useMessageStore = create<MessageStoreState>()(
                 if (partition) d.messagePartitionKeys.delete(partition.messageId);
                 d.messagePartitionKeys.set(authoritative.uuid, partitionKey);
                 d.streamingPartitions.delete(partitionKey);
-                if (partitionKey === ROOT_RUNTIME_PARTITION) { flushStreamingBuffer(); streamingStore.clear(); d.streamingMessageId = null; d.streamingContent = ''; d.thinkingContent = ''; }
+                if (partitionKey === ROOT_RUNTIME_PARTITION) { flushStreamingBuffer(); streamingStore.clear(); }
+                if (partitionKey === d.conversationPartitionKey || (conversation && !d.streamingMessageId)) {
+                    projectConversationStream(d, partitionKey);
+                }
                 return;
             }
             if (!partition) return;
@@ -466,11 +507,7 @@ export const useMessageStore = create<MessageStoreState>()(
                 }
             }
             d.streamingPartitions.delete(partitionKey);
-            if (partitionKey === ROOT_RUNTIME_PARTITION) {
-                d.streamingMessageId = null;
-                d.streamingContent = '';
-                d.thinkingContent = '';
-            }
+            if (partitionKey === d.conversationPartitionKey) projectConversationStream(d, partitionKey);
         }),
         finalizeStream: (
             _usage,
@@ -519,10 +556,13 @@ export const useMessageStore = create<MessageStoreState>()(
                 });
             }
 
-            if (partitionKey === ROOT_RUNTIME_PARTITION) {
-                d.streamingMessageId = null;
-                d.streamingContent = '';
-                d.thinkingContent = '';
+            if (partitionKey === d.conversationPartitionKey) {
+                if (options?.endConversationRun && partitionKey !== ROOT_RUNTIME_PARTITION) {
+                    for (const [id, owner] of d.messagePartitionKeys) {
+                        if (owner === partitionKey) d.messagePartitionKeys.delete(id);
+                    }
+                    projectConversationStream(d, ROOT_RUNTIME_PARTITION);
+                } else projectConversationStream(d, partitionKey);
             }
         }),
         clearMessages: () => {
@@ -530,10 +570,8 @@ export const useMessageStore = create<MessageStoreState>()(
             streamingStore.clear();
             set(d => {
                 d.messages = [];
-                d.streamingMessageId = null;
-                d.streamingContent = '';
-                d.thinkingContent = '';
                 d.streamingPartitions.clear();
+                projectConversationStream(d, ROOT_RUNTIME_PARTITION);
                 d.messagePartitionKeys.clear();
                 d.activeToolCalls.clear();
                 d.tokenBudgetState = null;

@@ -10,6 +10,7 @@ describe('MessageStore', () => {
             streamingMessageId: null,
             streamingContent: '',
             thinkingContent: '',
+            conversationPartitionKey: 'root',
             streamingPartitions: new Map(),
             messagePartitionKeys: new Map(),
             activeToolCalls: new Map(),
@@ -115,6 +116,30 @@ describe('MessageStore', () => {
         }, 'sourceRun:run-a');
         expect(useMessageStore.getState().streamingPartitions.has('sourceRun:run-a')).toBe(false);
         expect(useMessageStore.getState().streamingPartitions.has('sourceRun:run-b')).toBe(true);
+    });
+
+    it.each([true, false])('keeps recovered tools separate from the next answer (segment in snapshot: %s)', withOwner => {
+        const store = useMessageStore.getState();
+        const run = 'sourceRun:run-a';
+        const call = { toolUseId: 'shared-id', toolName: 'Read', input: { file_path: 'example.txt' } };
+        const segment: Message = {
+            type: 'assistant', uuid: 'owner', timestamp: 1, stopReason: 'tool_use',
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+            content: [{ type: 'tool_use', ...call }],
+        };
+        store.restoreSessionSnapshot(withOwner ? [segment] : [], [{ ...call, runtimePartitionKey: run }]);
+        store.startToolCall(call.toolUseId, 'Read', {}, run, true);
+        expect(useMessageStore.getState().streamingMessageId).toBeNull();
+        store.startToolCall(call.toolUseId, 'Edit', {}, 'sourceRun:child');
+        store.completeToolCall(call.toolUseId, { content: 'ok', isError: false }, run);
+        store.appendStreamDelta('answer', run, true);
+        const state = useMessageStore.getState();
+        expect(state.messages).toHaveLength(3);
+        expect(state.messages[0]).toMatchObject({ content: [{ ...call, result: { content: 'ok' } }] });
+        expect(state.messages[1]).toMatchObject({ content: [{ toolName: 'Edit' }] });
+        expect(state.activeToolCalls.get('sourceRun:child\u0000shared-id')?.status).toBe('preparing');
+        expect(state.streamingMessageId).toBe(state.messages[2].uuid);
+        expect(state.streamingContent).toBe('answer');
     });
 
     it('rewindToMessage removes messages after specified ID', () => {

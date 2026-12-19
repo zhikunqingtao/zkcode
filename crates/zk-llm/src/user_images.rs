@@ -161,7 +161,10 @@ async fn prepare_inline_images_uncancelled(
         .clear();
     let capabilities = crate::capabilities_for(&request.model);
     if provider != "kimi-code"
-        && request.model != "kimi-k3"
+        && !matches!(
+            request.model.as_str(),
+            "kimi-k3" | "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed"
+        )
         && capabilities.image_input_mode != crate::models::ImageInputMode::Base64Only
     {
         return Ok(request);
@@ -648,6 +651,37 @@ mod tests {
             }
         });
         (url, paths, task)
+    }
+
+    #[tokio::test]
+    async fn kimi_pro_direct_and_subscription_inline_remote_images() {
+        let (base, paths, server) = server().await;
+        for (provider, model) in [
+            ("moonshot", "kimi-k3.1-pro-highspeed"),
+            ("kimi-code", "k3.1-pro-highspeed"),
+            ("moonshot", "kimi-k3.1-pro"),
+            ("kimi-code", "k3.1-pro"),
+        ] {
+            let mut input = request(model);
+            input.model = model.into();
+            input
+                .messages
+                .push(message(model, vec![remote(&format!("{base}/valid"))]));
+            let prepared = prepare_inline_images(input.clone(), provider)
+                .await
+                .unwrap();
+            assert!(input.messages[0].images[0].data.is_none());
+            let image = &prepared.messages[0].images[0];
+            assert!(image.url.is_none());
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(image.data.as_ref().unwrap())
+                    .unwrap(),
+                png()
+            );
+        }
+        assert_eq!(paths.lock().unwrap().as_slice(), ["/valid"; 4]);
+        server.abort();
     }
 
     #[tokio::test]

@@ -2,12 +2,12 @@
 """S9 真实模型 e2e 冒烟：chat 上行 → LLM 流式 → WS 下行 → 落库读回。
 
 前置：zk-server 真实进程已启动（ZK_LLM_BASE_URL / ZK_LLM_API_KEY 已配置）。
-用法：ZK_E2E_BASE=http://127.0.0.1:<port> ZK_E2E_MODEL=kimi-k3 python3 scripts/e2e_chat_smoke.py
+用法：ZK_E2E_BASE=http://127.0.0.1:<port> ZK_E2E_MODEL=kimi-k3.1-pro-highspeed python3 scripts/e2e_chat_smoke.py
 
 断言链：POST /api/sessions（model 指定）→ /ws bind_session → session_restored
 → user_message 上行 → stream_delta*（可含 thinking_delta*）→ message_complete
 （usage/stopReason/runId/committedMessages）→ session_list_updated →
-GET messages 读回 user+assistant 两条。密钥不经过本脚本，帧内容截断打印。
+GET messages 读回 v4 的任务边界、用户消息和助手回复，核对顺序、ID 和正文。
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import urllib.request
 import websockets
 
 BASE = os.environ.get("ZK_E2E_BASE", "http://127.0.0.1:8082")
-MODEL = os.environ.get("ZK_E2E_MODEL", "kimi-k3")
+MODEL = os.environ.get("ZK_E2E_MODEL", "kimi-k3.1-pro-highspeed")
 WS_URL = BASE.replace("http://", "ws://") + "/ws"
 SCENARIO_TIMEOUT_SECONDS = 90
 
@@ -37,6 +37,24 @@ def http_json(method: str, path: str, body: dict | None = None) -> dict:
 
 def trunc(s: str, n: int = 160) -> str:
     return s if len(s) <= n else s[:n] + f"…(+{len(s) - n})"
+
+
+def check_turn(messages: list[dict], run_id: str, text: str) -> list[str]:
+    """Check the single plain-text turn expected from this fresh v4 session."""
+    roles = [m["type"] for m in messages]
+    assert roles == ["system", "user", "assistant"], roles
+    boundary, _, assistant = messages
+    assert boundary.get("subtype") == "task_boundary", "missing task boundary"
+    metadata = boundary.get("metadata") or {}
+    assert metadata.get("boundary_kind") == "run" and metadata.get("task_id") == run_id, (
+        "task boundary does not belong to the completed Run"
+    )
+    ids = [m["uuid"] for m in messages]
+    assert all(ids) and len(set(ids)) == len(ids), "missing or duplicate message ID"
+    assert assistant.get("stopReason") == "end_turn", "incomplete assistant message"
+    body = "".join(b["text"] for b in assistant["content"] if b["type"] == "text")
+    assert body == text, "assistant message != streamed text"
+    return ids
 
 
 async def main() -> int:
@@ -78,8 +96,8 @@ async def main() -> int:
                 thinking_chars += len(frame.get("delta", ""))
             elif kind == "message_complete":
                 complete = frame
-            elif kind == "error":
-                print("    ERROR frame:", json.dumps(frame, ensure_ascii=False))
+            elif kind in ("error", "protocol_error"):
+                raise AssertionError(f"{kind}: {frame.get('code', 'unknown')}")
             elif kind == "session_list_updated":
                 break
 
@@ -99,7 +117,7 @@ async def main() -> int:
     if thinking_chars:
         print(f"    thinking chars: {thinking_chars}")
     assert complete is not None, "no message_complete received"
-    assert "stream_delta" in kinds, "no stream_delta received"
+    assert full_text.strip(), "no assistant text received"
     usage = complete.get("usage") or {}
     committed = complete.get("committedMessages") or []
     print(f"[4] message_complete: stopReason={complete.get('stopReason')} "
@@ -108,17 +126,14 @@ async def main() -> int:
     assert complete.get("stopReason") == "end_turn", complete.get("stopReason")
     assert complete.get("runId"), "runId missing"
     assert usage.get("outputTokens", 0) > 0, usage
-    assert len(committed) == 2, committed
+    ids = check_turn(committed, complete["runId"], full_text)
 
     page = http_json("GET", f"/api/sessions/{sid}/messages?limit=10")
     msgs = page["messages"]
-    roles = [m["type"] for m in msgs]
-    print(f"[5] persisted messages: roles={roles} "
-          f"assistant.stopReason={msgs[-1].get('stopReason')}")
-    assert roles == ["user", "assistant"], roles
-    stored_text = "".join(
-        b.get("text", "") for b in msgs[-1]["content"] if b.get("type") == "text")
-    assert stored_text == full_text, "persisted text != streamed text"
+    assert check_turn(msgs, complete["runId"], full_text) == ids, (
+        "persisted message IDs differ from committedMessages"
+    )
+    print(f"[5] verified v4 task boundary and persisted messages: count={len(msgs)}")
     print("[6] persisted assistant text matches streamed concatenation ✓")
     print("E2E SMOKE PASSED")
     return 0

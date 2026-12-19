@@ -89,6 +89,47 @@ async fn models_shape_matches_sample() {
     }
 }
 
+#[tokio::test]
+async fn kimi_upgrade_catalog_exposes_both_new_routes() {
+    let mut router = app();
+    let (status, _, body) = call(&mut router, local_get("/api/models")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&body);
+    let models = body["models"].as_array().unwrap();
+    for (id, name, input, output) in [
+        (
+            "kimi-k3.1-pro-highspeed",
+            "Kimi K3.1 Pro Highspeed",
+            0.004,
+            0.020,
+        ),
+        (
+            "k3.1-pro-highspeed",
+            "Kimi K3.1 Pro Highspeed（订阅）",
+            0.0,
+            0.0,
+        ),
+    ] {
+        let model = models
+            .iter()
+            .find(|m| m["id"] == id)
+            .expect("upgraded route");
+        assert_eq!(model["displayName"], name);
+        assert_eq!(model["contextWindow"], 1_048_576);
+        assert_eq!(model["maxOutputTokens"], 131_072);
+        assert_eq!(model["supportsStreaming"], true);
+        assert_eq!(model["supportsThinking"], true);
+        assert_eq!(model["supportsImages"], true);
+        assert_eq!(model["maxImages"], 8);
+        assert_eq!(model["supportsToolUse"], true);
+        assert_eq!(model["costPer1kInput"], input);
+        assert_eq!(model["costPer1kOutput"], output);
+    }
+    for legacy in ["kimi-k3", "k3", "kimi-k3.1-pro", "k3.1-pro"] {
+        assert!(!models.iter().any(|m| m["id"] == legacy));
+    }
+}
+
 /// 百炼版本和视觉实验版必须使用已登记的展示名与能力，不能退回动态兜底值。
 #[tokio::test]
 async fn models_expose_registered_deepseek_metadata() {
@@ -122,8 +163,11 @@ async fn models_expose_registered_deepseek_metadata() {
 #[tokio::test]
 async fn models_known_model_id_passes() {
     let mut router = app();
-    let (status, _headers, body) =
-        call(&mut router, local_get("/api/models?modelId=kimi-k3")).await;
+    let (status, _headers, body) = call(
+        &mut router,
+        local_get("/api/models?modelId=kimi-k3.1-pro-highspeed"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         json_body(&body)["models"].as_array().expect("arr").len(),

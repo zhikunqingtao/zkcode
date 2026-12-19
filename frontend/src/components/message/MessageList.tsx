@@ -144,9 +144,17 @@ const MessageList = React.forwardRef<MessageListHandle, { keyboardHeight?: numbe
     const streamingContent = useMessageStore(s => s.streamingContent);
     const thinkingContent = useMessageStore(s => s.thinkingContent);
     const messagePartitionKeys = useMessageStore(s => s.messagePartitionKeys);
+    const conversationKey = useMessageStore(s => s.conversationPartitionKey);
     const allToolCalls = useMessageStore(s => s.activeToolCalls);
-    const activeToolCalls = useMemo(() => new Map([...allToolCalls].filter(([, call]) => !call.runtimePartitionKey || call.runtimePartitionKey === 'root')), [allToolCalls]);
-    const rootMessages = useMemo(() => messages.filter(message => !messagePartitionKeys.get(message.uuid) || messagePartitionKeys.get(message.uuid) === 'root'), [messages, messagePartitionKeys]);
+    // Store keys include the Run partition. DOM/tool_use blocks use the provider's
+    // bare ID, which is only unique inside that partition.
+    const activeToolCalls = useMemo(() => new Map([...allToolCalls]
+        .filter(([, call]) => (call.runtimePartitionKey ?? 'root') === conversationKey)
+        .map(([key, call]) => [call.toolUseId ?? key, call])), [allToolCalls, conversationKey]);
+    const rootMessages = useMemo(() => messages.filter(message => {
+        const key = messagePartitionKeys.get(message.uuid);
+        return !key || key === 'root' || key === conversationKey;
+    }), [messages, messagePartitionKeys, conversationKey]);
     const pendingMessageId = useMessageNavigationStore(s => s.pendingMessageId);
     const consumePendingMessage = useMessageNavigationStore(s => s.consumePendingMessage);
 
@@ -299,7 +307,7 @@ const MessageList = React.forwardRef<MessageListHandle, { keyboardHeight?: numbe
             streamingMessageId={streamingMessageId}
             streamingContent={streamingContent}
             thinkingContent={thinkingContent}
-            activeToolCalls={activeToolCalls}
+            activeToolCalls={turn.status === 'active' ? activeToolCalls : undefined}
             onAfterToggle={handleAfterTurnToggle}
         />
     ), [

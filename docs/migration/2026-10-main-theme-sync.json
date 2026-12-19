@@ -1,0 +1,1632 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-10-12",
+  "scope": "Three fixed upstream main commits; source Python has no delta",
+  "baseline": "03c19f1843309bd925347dd877c5900d8587ec5c",
+  "branch": "main",
+  "upstreamRange": {
+    "from": "053adf9071dc1996aa1ebfa30c0a23d587ffad5c",
+    "to": "81b1363e71da6c763b7b4abf7c10e969d4e724ef",
+    "commits": [
+      "08dea03d36e0bbc701769798e450942ce531ac85",
+      "0f9e7af1cbb7ed9cf49d4a013c019d83fd562947",
+      "81b1363e71da6c763b7b4abf7c10e969d4e724ef"
+    ]
+  },
+  "state": "historical_snapshot",
+  "changedFileCounts": {
+    "production": 62,
+    "validation": 31,
+    "documentation": 1,
+    "dependency": 2
+  },
+  "inventoryNote": "All file hashes (including the Markdown record), build identities, checks and unchanged contracts describe the original 2026-10-12 snapshot only. This JSON is excluded from its own inventory. Log and manifest names are historical labels, not bundled artifacts. See the Markdown record for subsequent changes.",
+  "recordPath": "docs/migration/2026-10-main-theme-sync.json",
+  "files": [
+    {
+      "path": "crates/zk-llm/src/openai_compat.rs",
+      "kind": "production",
+      "sha256": "6c93c0d599074539c43d9790b8726c640dbd1c8438ecd7cde3b935f4e99794a6",
+      "bytes": 94300
+    },
+    {
+      "path": "crates/zk-llm/src/registry.rs",
+      "kind": "production",
+      "sha256": "254dc54cc97d0bfce208ccc0236a84b6228fd6d66abb5033a5dfd9b0ff59a28b",
+      "bytes": 178839
+    },
+    {
+      "path": "crates/zk-llm/src/stream_diagnostics_tests.rs",
+      "kind": "validation",
+      "sha256": "870f062fffe092aa91cd22f8606b021f19abcc742e15e9b67889e22cedc67a7a",
+      "bytes": 14369
+    },
+    {
+      "path": "docs/migration/2026-10-main-theme-sync.md",
+      "kind": "documentation",
+      "sha256": "0a52ab5a3d12939e17108d93ea1b3651fb78cabb23b6f5e44ef62bc21d9eaf61",
+      "bytes": 8865
+    },
+    {
+      "path": "frontend/e2e/support/scripted-openai-provider.mjs",
+      "kind": "validation",
+      "sha256": "2f57c2645e340875ccd6081998ed5722cc5b96735fe59a6d194586ee497c3523",
+      "bytes": 4655
+    },
+    {
+      "path": "frontend/e2e/theme-editor.spec.ts",
+      "kind": "validation",
+      "sha256": "eff77ca09e3a82b2fd8492e3b07f05ed378943f234070f4e7813610ec90e7a5f",
+      "bytes": 4091
+    },
+    {
+      "path": "frontend/e2e/theme-effects.spec.ts",
+      "kind": "validation",
+      "sha256": "f350517fff60265901f63e309a5017bc4fca8d4709f2ccd4ea5928e4f3eff55c",
+      "bytes": 17813
+    },
+    {
+      "path": "frontend/package-lock.json",
+      "kind": "dependency",
+      "sha256": "58c5034942f1f1d3efa7b07092c4124490b2a209ca667cf35fd86cf60220c2e0",
+      "bytes": 321276
+    },
+    {
+      "path": "frontend/package.json",
+      "kind": "dependency",
+      "sha256": "1f2f39e9dc48330cc5383482b18c29e9f034ff94afab07cd309ffebac04db556",
+      "bytes": 3582
+    },
+    {
+      "path": "frontend/playwright.production.config.ts",
+      "kind": "validation",
+      "sha256": "0cf0f0324b4a5c8008f07da28fa8f7fe66e3b15d13d56559d024504b80de266f",
+      "bytes": 2671
+    },
+    {
+      "path": "frontend/src/App.tsx",
+      "kind": "production",
+      "sha256": "85bfc149773d5920d83b37a49c8893bec360a6df4ae6fe66da7adf30b7a644d0",
+      "bytes": 24173
+    },
+    {
+      "path": "frontend/src/components/common/TerminalOutput.tsx",
+      "kind": "production",
+      "sha256": "8e8b95ed6d8ece0d90b7588c2062f8cf77989057efc3974324a7a46fe19bcb5c",
+      "bytes": 3355
+    },
+    {
+      "path": "frontend/src/components/input/PromptInput/MobileComposerNavigation.tsx",
+      "kind": "production",
+      "sha256": "be3eef2bcc9c18263a9b9b62d5f40baed9edb0a007467a5b8e48e747bf06f358",
+      "bytes": 8600
+    },
+    {
+      "path": "frontend/src/components/input/PromptInput/index.tsx",
+      "kind": "production",
+      "sha256": "05378da7f43471e63ef5b960191d2f41aba0ee79aeb3b40345a823a67458192e",
+      "bytes": 9656
+    },
+    {
+      "path": "frontend/src/components/layout/Header.tsx",
+      "kind": "production",
+      "sha256": "014707f454283b51bafdb79a3f62327c7c73342596011658dd2b74f464694325",
+      "bytes": 15412
+    },
+    {
+      "path": "frontend/src/components/layout/Sidebar.tsx",
+      "kind": "production",
+      "sha256": "fe14ae906b1506494c0b77a4c4a55f2d832e7070849539c67d3bb5c01f8b10cf",
+      "bytes": 56300
+    },
+    {
+      "path": "frontend/src/components/message/AssistantMessage.tsx",
+      "kind": "production",
+      "sha256": "623af2ee401c34f773f03a896515f93bb5c86fac7f1bc0a5425292098ce61478",
+      "bytes": 8174
+    },
+    {
+      "path": "frontend/src/components/message/CodeBlock.test.tsx",
+      "kind": "validation",
+      "sha256": "3feda4f66ae9a5eda7b04f628eab6af88e0605236f27f2390d1852cd1ab8171c",
+      "bytes": 4133
+    },
+    {
+      "path": "frontend/src/components/message/CodeBlock.tsx",
+      "kind": "production",
+      "sha256": "238d716f0a16f6bcfd0d4a1a1a1cac66959cd7ca59bb728910b92af5bdf4ab8b",
+      "bytes": 7811
+    },
+    {
+      "path": "frontend/src/components/message/EmptyHero.tsx",
+      "kind": "production",
+      "sha256": "cba42d662011515195f2144accef695ae6054b88fc94bd3478287713ed72d9ef",
+      "bytes": 6761
+    },
+    {
+      "path": "frontend/src/components/message/TextBlock.tsx",
+      "kind": "production",
+      "sha256": "9ba977e972e14a417f95212a2bc6c23b4f6e73b3a54ac2a24c17d004a2edf7c1",
+      "bytes": 11631
+    },
+    {
+      "path": "frontend/src/components/message/ToolCallBlock.tsx",
+      "kind": "production",
+      "sha256": "bdaf3d8c0bb87598bae57dbae03ce7428052b0e53ec31297dc2a856edd60b314",
+      "bytes": 22735
+    },
+    {
+      "path": "frontend/src/components/message/renderers/DiffRenderer.tsx",
+      "kind": "production",
+      "sha256": "8cf9ad868687c2e2827afbf2adbf45505545fa479c3464bbfee41148793dd2bd",
+      "bytes": 4711
+    },
+    {
+      "path": "frontend/src/components/message/renderers/SearchResultRenderer.tsx",
+      "kind": "production",
+      "sha256": "897afc06fbbae2c4575310140a8de91490977efc9243ccd680d7b0691621fef6",
+      "bytes": 2621
+    },
+    {
+      "path": "frontend/src/components/message/turn/TaskSection.tsx",
+      "kind": "production",
+      "sha256": "97a72d91ad77fc7ffdee248aa2fe434a2b02405692131c426a2a6a5ea32cf17c",
+      "bytes": 15268
+    },
+    {
+      "path": "frontend/src/components/message/turn/ToolRunBlock.tsx",
+      "kind": "production",
+      "sha256": "0dff58bf279ebb6b494756f1595905ea38b9e81b842dbf56b5acbf0097e97f76",
+      "bytes": 13359
+    },
+    {
+      "path": "frontend/src/components/message/turn/TurnProcessArea.tsx",
+      "kind": "production",
+      "sha256": "31337f10817dc69744b396df2c2cc549959f68b4140bd6d8e0dfa115f3acad63",
+      "bytes": 19034
+    },
+    {
+      "path": "frontend/src/components/message/turn/__tests__/ToolRunBlock.test.tsx",
+      "kind": "validation",
+      "sha256": "890b31728552832a80c14a99d587c361a1f3f79016e4443ee6447ad1eb9e7dbc",
+      "bytes": 9396
+    },
+    {
+      "path": "frontend/src/components/theme/GalaxyFxLayer.tsx",
+      "kind": "production",
+      "sha256": "00a1e5ac78b3e3dee1d4dd2ca169f601be039a3466f4d1752db1280ec2a2de87",
+      "bytes": 1016
+    },
+    {
+      "path": "frontend/src/components/theme/SceneFxControls.tsx",
+      "kind": "production",
+      "sha256": "aa680c7f5a8749e159c2674d3f44bde7d115d9671ba364554ea5541c424aa374",
+      "bytes": 1300
+    },
+    {
+      "path": "frontend/src/components/theme/SpiderFxLayer.tsx",
+      "kind": "production",
+      "sha256": "1564494d6c694ced3c29984f0f7b4e58802767d4713d59f6f7db10dba8b9dc51",
+      "bytes": 1084
+    },
+    {
+      "path": "frontend/src/components/theme/ThemePicker.tsx",
+      "kind": "production",
+      "sha256": "b763121ba7c086cf016138715313af23775dfed62cb012ad642a815721a6e473",
+      "bytes": 6834
+    },
+    {
+      "path": "frontend/src/components/theme/ThemeProvider.tsx",
+      "kind": "production",
+      "sha256": "55c7144cd43f33213a78d69ea5c44353464ab75db612baae9a783a82298d8664",
+      "bytes": 10252
+    },
+    {
+      "path": "frontend/src/components/theme/__tests__/GalaxyFxLayer.lifecycle.test.tsx",
+      "kind": "validation",
+      "sha256": "d1fc8eabedea81428460d3fde78aa3910c48881f6fd648fbab70df567fcb426f",
+      "bytes": 1905
+    },
+    {
+      "path": "frontend/src/components/theme/__tests__/SceneFx.preferences.test.tsx",
+      "kind": "validation",
+      "sha256": "7f3a19e58f57f14423bed09467d1b82749c1404c9530aa8cc2ad602700418e26",
+      "bytes": 4637
+    },
+    {
+      "path": "frontend/src/components/theme/__tests__/SpiderFxLayer.lifecycle.test.tsx",
+      "kind": "validation",
+      "sha256": "dca4cf96554f010dc9980cb1d3268988c5cf0de82916c614c19fb59267e22837",
+      "bytes": 1898
+    },
+    {
+      "path": "frontend/src/components/theme/__tests__/ThemeProvider.galaxy.test.tsx",
+      "kind": "validation",
+      "sha256": "43fb139e73e20ae3dc9166392f27f302198cdb07f260cef2573586e8b3d8314b",
+      "bytes": 5568
+    },
+    {
+      "path": "frontend/src/components/theme/__tests__/ThemeProvider.spider.test.tsx",
+      "kind": "validation",
+      "sha256": "84b39745a52d852da63d91229aab1b4001896cbb8e66e5044a3c0bc0dd9f1b4e",
+      "bytes": 5565
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/anchors.test.ts",
+      "kind": "validation",
+      "sha256": "b91e0ba6d17293b0f3adbe288fbf3033b69f3999a991044dc5b5d587865f4e77",
+      "bytes": 4816
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/anchors.ts",
+      "kind": "production",
+      "sha256": "62346682d10af19ca83a381790e6a7bad637b58ac723584795177cf918444c26",
+      "bytes": 7062
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/controller.test.ts",
+      "kind": "validation",
+      "sha256": "8b080f0fb445c525ed0829c1f47905ce25b7fd216c9630493ff4883986d54ba6",
+      "bytes": 10402
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/controller.ts",
+      "kind": "production",
+      "sha256": "acf22ac3c594b9bae8314ccda447e4b377b496cf1d1cf64b7ce952ffa87d644c",
+      "bytes": 17750
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/limits.ts",
+      "kind": "production",
+      "sha256": "a5a5992158867cfec4c60d77af0512ab1c3cd95f564dffc69b9857e5d3f6e3d3",
+      "bytes": 38
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/projection.test.ts",
+      "kind": "validation",
+      "sha256": "f01a595d7ec86626fc0222d538b3a2444fc7a77af66a7368b0e72a2941a95e47",
+      "bytes": 6061
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/projection.ts",
+      "kind": "production",
+      "sha256": "60802648d24855a30dba568b5857981f76fd22cc699f724b513790a2f9c4a9fc",
+      "bytes": 5811
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/scene.ts",
+      "kind": "production",
+      "sha256": "af441eabdc94525262515dcde41563b8fc22b84cb6f4acf38a1a74456426d81c",
+      "bytes": 76640
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/taskGlow.test.ts",
+      "kind": "validation",
+      "sha256": "7f7ac3d08cf91f71b160844045f9afdb4c2e5ef389268e6b880bffae17948802",
+      "bytes": 3204
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/taskGlow.ts",
+      "kind": "production",
+      "sha256": "980f43ada5559fd76b780fb412e97c1d072bba778ffedf3d2b0d2c1004955e04",
+      "bytes": 5193
+    },
+    {
+      "path": "frontend/src/components/theme/galaxy/textDust.ts",
+      "kind": "production",
+      "sha256": "960556e4456cd62a39385262d23c1079e55aa8941cd183e8b4abe15484c04aec",
+      "bytes": 17229
+    },
+    {
+      "path": "frontend/src/components/theme/runtime/observer.ts",
+      "kind": "production",
+      "sha256": "d38d6ec8ca5af3310c2c186a3f58b641b53933b8faea94873fde09f474959bd0",
+      "bytes": 19138
+    },
+    {
+      "path": "frontend/src/components/theme/runtime/state.ts",
+      "kind": "production",
+      "sha256": "49e36fff333ffb8dea0a3763cb763a558a93f445a258a10db2e63872ca3cdf1a",
+      "bytes": 6418
+    },
+    {
+      "path": "frontend/src/components/theme/runtime/types.ts",
+      "kind": "production",
+      "sha256": "7ead175305097867d3c300d96a1232a4a0c29792302f17eba77883c817c3fe05",
+      "bytes": 504
+    },
+    {
+      "path": "frontend/src/components/theme/spider/anchorRegistry.test.ts",
+      "kind": "validation",
+      "sha256": "c087d382ae95e6bfabb443b67f8b0c8b7b5243fcf5062b609fc258054b26390e",
+      "bytes": 28689
+    },
+    {
+      "path": "frontend/src/components/theme/spider/anchorRegistry.ts",
+      "kind": "production",
+      "sha256": "03fa17a645e72cdd8fd816f83e71ef30ece1c96c7b7ddc117a1bcfd1fca85f1f",
+      "bytes": 28426
+    },
+    {
+      "path": "frontend/src/components/theme/spider/choreography.test.ts",
+      "kind": "validation",
+      "sha256": "bbd5bd24c4f970703558e959e7c9631a18fe25efb16c9f1dcbd65321b868fa4e",
+      "bytes": 2429
+    },
+    {
+      "path": "frontend/src/components/theme/spider/choreography.ts",
+      "kind": "production",
+      "sha256": "be5cd62dac8cf274a826c6065e7683c0f4f0b07c88e7f88aa21f13d16e2dab80",
+      "bytes": 1801
+    },
+    {
+      "path": "frontend/src/components/theme/spider/contactPlanner.test.ts",
+      "kind": "validation",
+      "sha256": "071c9e29b8ad86fdc6f51eb3d114023eaf46905ae3c6e32d32817bedb2f779f3",
+      "bytes": 4080
+    },
+    {
+      "path": "frontend/src/components/theme/spider/contactPlanner.ts",
+      "kind": "production",
+      "sha256": "91bfd8ee9cd289c0284dc3e83f636c5219a292b937484767d3931e581c8ff877",
+      "bytes": 3442
+    },
+    {
+      "path": "frontend/src/components/theme/spider/exclusionMask.test.ts",
+      "kind": "validation",
+      "sha256": "ecde9290bdeba07cb22dc047153fee0f6744a534f76cf4e3d09a0ff26cd9a734",
+      "bytes": 3464
+    },
+    {
+      "path": "frontend/src/components/theme/spider/exclusionMask.ts",
+      "kind": "production",
+      "sha256": "80f8f17e57ceced2a88bfba1c4ad3a5e48112feecf19b3a6407396c7efee426b",
+      "bytes": 2724
+    },
+    {
+      "path": "frontend/src/components/theme/spider/gait.test.ts",
+      "kind": "validation",
+      "sha256": "9ddd5d131101bff9579e7b3818b4a63c30bdb6aa30354f5dfa290c20833aa0b5",
+      "bytes": 9171
+    },
+    {
+      "path": "frontend/src/components/theme/spider/gait.ts",
+      "kind": "production",
+      "sha256": "72c53fb401b423d64f1271a9a15c3529c067ff1a4f4652f5f7f4d7694c5218d9",
+      "bytes": 11117
+    },
+    {
+      "path": "frontend/src/components/theme/spider/renderer.ts",
+      "kind": "production",
+      "sha256": "982196a732c45d23c560c7fbdc5f9a103028142bdb5a10bc77cd191893d59291",
+      "bytes": 42680
+    },
+    {
+      "path": "frontend/src/components/theme/spider/resourceScope.test.ts",
+      "kind": "validation",
+      "sha256": "06cc98dc2a1b12919c7ad093df8401205da8d9d25afb8bb04327ac342a9f1328",
+      "bytes": 2243
+    },
+    {
+      "path": "frontend/src/components/theme/spider/resourceScope.ts",
+      "kind": "production",
+      "sha256": "69c4f214393ae22c54068c48f51c102e8bc72f907418d5349e97762e31b26c63",
+      "bytes": 1320
+    },
+    {
+      "path": "frontend/src/components/theme/spider/rig.test.ts",
+      "kind": "validation",
+      "sha256": "4e4ba079190ef210f70599abdbf70866f7111b0c37136a50e15e0b6c7c3ca3aa",
+      "bytes": 7034
+    },
+    {
+      "path": "frontend/src/components/theme/spider/rig.ts",
+      "kind": "production",
+      "sha256": "13036f66fa9505241bfcdfd4b562a4174bf21a985beea88dd2c16657fefc77c7",
+      "bytes": 11517
+    },
+    {
+      "path": "frontend/src/components/theme/spider/runtimeAdapter.test.ts",
+      "kind": "validation",
+      "sha256": "4a99b07a3569cf2e5aa6d8c1b351a03e0bcc7fb85e696498fe15ef6d962e04ee",
+      "bytes": 25603
+    },
+    {
+      "path": "frontend/src/components/theme/spider/runtimeAdapter.ts",
+      "kind": "production",
+      "sha256": "4171c68edb77bbd73161fac7b57d49f463032d5718e854f0cbdc7d0a78c83725",
+      "bytes": 186
+    },
+    {
+      "path": "frontend/src/components/theme/spider/runtimeState.test.ts",
+      "kind": "validation",
+      "sha256": "1bd36b6e9707c13b6b4be42acdeac5734fad7bdf81f14239e6ebffcfb63ed7a9",
+      "bytes": 6386
+    },
+    {
+      "path": "frontend/src/components/theme/spider/runtimeState.ts",
+      "kind": "production",
+      "sha256": "116bc4c28ae58521f98ea7029be63c6e6fd5bb60787fabc784316e72de873941",
+      "bytes": 252
+    },
+    {
+      "path": "frontend/src/components/theme/spider/shaders.ts",
+      "kind": "production",
+      "sha256": "4ee97ecfee28725658162e7d4eeb8f4495518868f9f453802184ca3dacf749f6",
+      "bytes": 8005
+    },
+    {
+      "path": "frontend/src/components/theme/spider/types.ts",
+      "kind": "production",
+      "sha256": "d2430f10df734f6cb58f53905c9454453ade87f0b7725ad1df99442caa866b96",
+      "bytes": 641
+    },
+    {
+      "path": "frontend/src/components/theme/spider/webDynamics.test.ts",
+      "kind": "validation",
+      "sha256": "f474eeaa3f401b4c0cea49e032cbe71fce5e6dae9c818d7cac5a0e0fffbf95cd",
+      "bytes": 2976
+    },
+    {
+      "path": "frontend/src/components/theme/spider/webDynamics.ts",
+      "kind": "production",
+      "sha256": "e2606efa99ba28885378c2f77e8a0fe738ba07474e5dc2a9e47f2c53093b6d71",
+      "bytes": 2506
+    },
+    {
+      "path": "frontend/src/components/theme/useSceneFx.ts",
+      "kind": "production",
+      "sha256": "ee56e3f6f6f7575fb4d69869a179675292d95ff1573a6b7481331701be72b6b4",
+      "bytes": 1076
+    },
+    {
+      "path": "frontend/src/components/visualization/backend/ChangeImpactGraph.tsx",
+      "kind": "production",
+      "sha256": "677fb6475844474dc98f8ffb278e355ba650e051ec3efc82824bb1c4e2b62024",
+      "bytes": 23553
+    },
+    {
+      "path": "frontend/src/components/visualization/backend/CodePathTracer.tsx",
+      "kind": "production",
+      "sha256": "2314f35a678e72eecfe55669e72207fd07ebcb232fa1ddd015839365b53ec1de",
+      "bytes": 25933
+    },
+    {
+      "path": "frontend/src/components/visualization/shared/AgentDAGChart.tsx",
+      "kind": "production",
+      "sha256": "30f8fe5a3f99e4395afa366999e70fa7b7e34c81468ca30f6dc9ec79255d209f",
+      "bytes": 18505
+    },
+    {
+      "path": "frontend/src/components/visualization/shared/MermaidBlock.tsx",
+      "kind": "production",
+      "sha256": "c091a62ac94934b04a8d78fca6d315b033d95a298dbc8085ba3e3c6467c50dfd",
+      "bytes": 8705
+    },
+    {
+      "path": "frontend/src/design/DesignGallery.tsx",
+      "kind": "production",
+      "sha256": "ed38c049088bbb08ccc208850caaea6cf30021db6d026179df7ce186a7254dac",
+      "bytes": 20895
+    },
+    {
+      "path": "frontend/src/store/__tests__/configStore.broadcastActions.test.ts",
+      "kind": "validation",
+      "sha256": "27d1ca333abd88903d929dc4456f8f021492222628f0a3283ec8c7679825e6a8",
+      "bytes": 2098
+    },
+    {
+      "path": "frontend/src/store/__tests__/configStore.galaxyBroadcast.test.ts",
+      "kind": "validation",
+      "sha256": "6fac13218e271a54a06ccefdb934314ab10a947d5d498e1419ab1e4bd505ab00",
+      "bytes": 2365
+    },
+    {
+      "path": "frontend/src/store/__tests__/configStore.spiderBroadcast.test.ts",
+      "kind": "validation",
+      "sha256": "11c80d432aba0bd7df7db3c497abff3f18ca95319b0404c9ff37ba090c4076b3",
+      "bytes": 2365
+    },
+    {
+      "path": "frontend/src/store/broadcastMiddleware.ts",
+      "kind": "production",
+      "sha256": "a6a860e5b7349d8711d2dd78a0f916eb1859f4d1a18f35d9d58224a429f10fc9",
+      "bytes": 3677
+    },
+    {
+      "path": "frontend/src/store/configStore.ts",
+      "kind": "production",
+      "sha256": "591fbd468e0a0f128fe33c25f99b20b0d7e37f504db59fc8d94435d797bd9f6e",
+      "bytes": 15710
+    },
+    {
+      "path": "frontend/src/styles/design-tokens.ts",
+      "kind": "production",
+      "sha256": "2c733b239615b908ea1b3c0879fcbfb1d0e302f310df51818024b78970d6aefd",
+      "bytes": 18827
+    },
+    {
+      "path": "frontend/src/styles/galaxy.css",
+      "kind": "production",
+      "sha256": "10c7c072aa6faa44917b49720b6e4fb24b429b71a173af43ed9007eb073b4fa3",
+      "bytes": 6813
+    },
+    {
+      "path": "frontend/src/styles/globals.css",
+      "kind": "production",
+      "sha256": "72877e46c3899a65ac2f561ab3275df899bc515edcd940a2ae40d4b74db06ce2",
+      "bytes": 16211
+    },
+    {
+      "path": "frontend/src/styles/spider.css",
+      "kind": "production",
+      "sha256": "ef417f024607ba45bbd282e4d16c6034daecd61b59e5c625a132daf1dc6f4804",
+      "bytes": 7143
+    },
+    {
+      "path": "frontend/src/styles/zkMonaco.ts",
+      "kind": "production",
+      "sha256": "8ad62ae7c42b5e7a6e983697a873f693b18dcc7664659b51f513bcafc005e2b5",
+      "bytes": 3337
+    },
+    {
+      "path": "frontend/src/theme/accents.ts",
+      "kind": "production",
+      "sha256": "43c272876538738f4b6792491b824e80c4ef5abf08889ac636f83f912a970de8",
+      "bytes": 11310
+    },
+    {
+      "path": "frontend/src/types/index.ts",
+      "kind": "production",
+      "sha256": "6046d388a1e8429d543d5dbe8e0fc473687b187277cd36d87e0bd7ffeb51bc3c",
+      "bytes": 30497
+    },
+    {
+      "path": "frontend/src/utils/mermaid-config.ts",
+      "kind": "production",
+      "sha256": "2a3dfd7dfdfe40f1dce8988a2ff6686d7b6f6df4a6f21ed89322db5b7cec762d",
+      "bytes": 4222
+    },
+    {
+      "path": "frontend/tests/browser/theme-regression.mjs",
+      "kind": "validation",
+      "sha256": "319ca603bf5b13e813a261f467629fac1bd96e5a5f7d85b0fbb8a87d0cce09fc",
+      "bytes": 18188
+    },
+    {
+      "path": "scripts/testing/start-production-e2e-server.sh",
+      "kind": "validation",
+      "sha256": "2f95f7df8dddafb28420bd7a946fa1358afcf414128523041b99f0c74a79fcfb",
+      "bytes": 3878
+    }
+  ],
+  "sourceIdentity": {
+    "sha256": "65d7b9b96f9d5f02d78c47f6e7828c58a31c30630b3370938963a2e2ac51c224",
+    "files": 1511,
+    "manifest": "source-manifest-final.json",
+    "excludes": [
+      "docs/migration/2026-10-main-theme-sync.json",
+      "docs/migration/2026-10-main-theme-sync.md"
+    ]
+  },
+  "builds": {
+    "rustServer": {
+      "path": "target/debug/zk-server",
+      "sha256": "a51b1f885143ba42fbf1ac0c85c577da499d80e02f360ae5659526a6a8ad1994",
+      "e2eBeforeAndAfterMatched": true
+    },
+    "frontend": {
+      "path": "frontend/dist",
+      "sha256": "36339d9bb378ab7fc9ff1a4cd8f985627890d76748e4cb0d088c508432a07a7d",
+      "files": 77,
+      "manifest": "frontend-build-manifest-final.json"
+    }
+  },
+  "checks": [
+    {
+      "log": "cargo-format.log",
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "command": "cargo fmt --all -- --check",
+      "result": "passed",
+      "passed": null,
+      "ignored": 0
+    },
+    {
+      "log": "rust-diagnostic-clippy-frozen.log",
+      "logSha256": "65ee459aa106d412ea07fc6ac0d8b76a5f13185f64d2a2a7d8ff11993c38ed93",
+      "command": "cargo clippy -p zk-llm --all-targets --locked -- -D warnings",
+      "result": "passed",
+      "passed": null,
+      "ignored": 0
+    },
+    {
+      "log": "rust-llm-all-frozen.log",
+      "logSha256": "0c93a79424bd3a43f7b9d843b897276eca879735c40597bc3547797f83ea8607",
+      "command": "cargo test -p zk-llm --locked",
+      "result": "passed",
+      "passed": 257,
+      "ignored": 4
+    },
+    {
+      "log": "rust-executor-equivalence.log",
+      "logSha256": "1e5b00f20e2df922696fcaaba42d027bb4e7d66202583a50498d7e83f1c8f359",
+      "command": "cargo test -p zk-tools executor::tests --lib --locked",
+      "result": "passed",
+      "passed": 20,
+      "ignored": 0
+    },
+    {
+      "log": "rust-runtime-equivalence.log",
+      "logSha256": "4f9054a032a9b3ac14fb447f4410d96869045299ff9c31948956bf8d4830d3d4",
+      "command": "cargo test -p zk-engine task::runtime::tests --lib --locked",
+      "result": "passed",
+      "passed": 40,
+      "ignored": 0
+    },
+    {
+      "log": "rust-root-cancel-equivalence.log",
+      "logSha256": "ca08ce267b778d7ed50eedc8863d8c1542593ca41e5caf9a956a873b246c93c5",
+      "command": "cargo test -p zk-engine cancellation_before_run_creation_is_synchronous_and_scoped_to_lease --lib --locked",
+      "result": "passed",
+      "passed": 1,
+      "ignored": 0
+    },
+    {
+      "log": "rust-db-result-equivalence.log",
+      "logSha256": "e25ad72e0099def9f3351ff0fa10921dec0796c6a7269098bdf15860371c01e3",
+      "command": "cargo test -p zk-db terminal_invocation_and_tool_result_roll_back_together_at_kill_window --lib --locked",
+      "result": "passed",
+      "passed": 1,
+      "ignored": 0
+    },
+    {
+      "log": "cargo-server-build-final.log",
+      "logSha256": "79f3887c647c2196485d144e8a8a445a7cfc518ab1ec7e776e92f3e98ccf857f",
+      "command": "cargo build -p zk-server --locked",
+      "result": "passed",
+      "passed": null,
+      "ignored": 0
+    },
+    {
+      "log": "frontend-lint-frozen.log",
+      "logSha256": "b60802a2486a38abed82876ac6a1e311e4fc7c1c79b586671b867ae4dab4a448",
+      "command": "npm run lint",
+      "result": "passed",
+      "passed": null,
+      "ignored": 0
+    },
+    {
+      "log": "frontend-full-tests-frozen.log",
+      "logSha256": "cf2ef71a87793dd5530ac48a2dda8abf59186e065da7994fd1679bd99900e7c7",
+      "command": "npm run test:run",
+      "result": "passed",
+      "passed": 1542,
+      "ignored": 0
+    },
+    {
+      "log": "frontend-build-frozen.log",
+      "logSha256": "97ef19bceadcce1d86320074009ab51427020651c18c885bace09b02e1d6d1b1",
+      "command": "npm run build",
+      "result": "passed",
+      "passed": null,
+      "ignored": 0
+    },
+    {
+      "log": "theme-browser-final.log",
+      "logSha256": "d49119b1223ced29d7648048134754207fccfe16b5b2049324a842d94f5da63f",
+      "command": "npm run test:theme-regression",
+      "result": "passed",
+      "passed": 24,
+      "ignored": 0
+    },
+    {
+      "log": "jelly-browser-frozen.log",
+      "logSha256": "0f3f5e13033729148a98c05e331562f7811337abdc593f9d59c43e47caf43ca2",
+      "command": "npm run test:jelly-regression",
+      "result": "passed",
+      "passed": 42,
+      "ignored": 0
+    },
+    {
+      "log": "e2e-frozen-final.log",
+      "logSha256": "5c1c8a3adba3a48ad8d6a7d20367f59831f1cdd8b55c83a55994d242e4431664",
+      "command": "npm run test:e2e:production -- --reporter=list,json --output=<isolated evidence>",
+      "result": "passed",
+      "passed": 20,
+      "ignored": 0
+    },
+    {
+      "log": "contracts.log",
+      "logSha256": "dd7dca9f28ae775b866302044d05a2c4700f78b16d8efd9ce8ec2ee7f9173de5",
+      "command": "scripts/parity/check-contracts.sh",
+      "result": "passed",
+      "passed": null,
+      "ignored": 0
+    },
+    {
+      "log": "npm-audit.json",
+      "logSha256": "85fc6d262e70a20ea811b2b34261b540c71035915563ed4102268670b9635d73",
+      "command": "npm audit --json",
+      "result": "passed",
+      "passed": 0,
+      "ignored": 0
+    }
+  ],
+  "e2eStats": {
+    "startTime": "2026-10-12T07:57:39.666Z",
+    "duration": 85801.807,
+    "expected": 20,
+    "skipped": 0,
+    "unexpected": 0,
+    "flaky": 0
+  },
+  "resourceMeasurements": [
+    {
+      "theme": "spider",
+      "activeResourcesAcrossThreeCycles": [
+        49,
+        49,
+        49
+      ],
+      "sampledFrames": 81,
+      "frameIntervalMedianMs": 16.7,
+      "frameIntervalP95Ms": 16.8,
+      "pendingThemeRAFAtEnd": 0,
+      "contextsAtEnd": [
+        {
+          "connected": false,
+          "lost": true,
+          "resources": 0
+        },
+        {
+          "connected": false,
+          "lost": true,
+          "resources": 0
+        },
+        {
+          "connected": false,
+          "lost": true,
+          "resources": 0
+        },
+        {
+          "connected": false,
+          "lost": true,
+          "resources": 0
+        }
+      ],
+      "boundary": "Actual Chrome RAF/WebGL instrumentation, short controlled run under test load; deliberate pause intervals excluded. Not a hardware-wide benchmark."
+    },
+    {
+      "theme": "galaxy",
+      "activeResourcesAcrossThreeCycles": [
+        64,
+        64,
+        64
+      ],
+      "sampledFrames": 150,
+      "frameIntervalMedianMs": 16.7,
+      "frameIntervalP95Ms": 49.94,
+      "pendingThemeRAFAtEnd": 0,
+      "contextsAtEnd": [
+        {
+          "connected": false,
+          "lost": true,
+          "resources": 0
+        },
+        {
+          "connected": false,
+          "lost": true,
+          "resources": 0
+        },
+        {
+          "connected": false,
+          "lost": true,
+          "resources": 0
+        },
+        {
+          "connected": false,
+          "lost": true,
+          "resources": 0
+        }
+      ],
+      "boundary": "Actual Chrome RAF/WebGL instrumentation, short controlled run under test load; deliberate pause intervals excluded. Not a hardware-wide benchmark."
+    }
+  ],
+  "upstreamPaths": [
+    {
+      "sourcePath": "README.md",
+      "status": "not_applicable",
+      "targetPaths": [
+        "docs/migration/2026-10-main-theme-sync.md"
+      ],
+      "reason": "Source product README/Java deployment description not copied; Rust-applicable capabilities documented here."
+    },
+    {
+      "sourcePath": "backend/src/main/java/com/aicodeassistant/llm/impl/OpenAiCompatibleProvider.java",
+      "status": "migrated",
+      "targetPaths": [
+        "crates/zk-llm/src/openai_compat.rs",
+        "crates/zk-llm/src/registry.rs",
+        "crates/zk-llm/src/stream_diagnostics_tests.rs"
+      ],
+      "reason": "Narrow Rust stream-tail diagnostic; existing physical call ID, no public protocol/schema/settlement change."
+    },
+    {
+      "sourcePath": "backend/src/main/java/com/aicodeassistant/tool/StreamingToolExecutor.java",
+      "status": "rust_equivalent",
+      "targetPaths": [
+        "crates/zk-tools/src/executor.rs",
+        "crates/zk-engine/src/task/runtime.rs",
+        "crates/zk-engine/src/engine.rs",
+        "crates/zk-db/src"
+      ],
+      "reason": "Existing Rust admission, cancellation, supervised cleanup, panic settlement and atomic result commit verified. Java thread/queue/context mechanics and blanket high-risk sibling cancellation are not ported."
+    },
+    {
+      "sourcePath": "backend/src/test/java/com/aicodeassistant/engine/QueryEngineErrorRecoveryTest.java",
+      "status": "rust_equivalent",
+      "targetPaths": [
+        "crates/zk-tools/src/executor.rs",
+        "crates/zk-engine/src/task/runtime.rs",
+        "crates/zk-engine/src/engine.rs",
+        "crates/zk-db/src"
+      ],
+      "reason": "Existing Rust admission, cancellation, supervised cleanup, panic settlement and atomic result commit verified. Java thread/queue/context mechanics and blanket high-risk sibling cancellation are not ported."
+    },
+    {
+      "sourcePath": "backend/src/test/java/com/aicodeassistant/llm/OpenAiCompatibleProviderToolCallStreamingTest.java",
+      "status": "migrated",
+      "targetPaths": [
+        "crates/zk-llm/src/openai_compat.rs",
+        "crates/zk-llm/src/registry.rs",
+        "crates/zk-llm/src/stream_diagnostics_tests.rs"
+      ],
+      "reason": "Narrow Rust stream-tail diagnostic; existing physical call ID, no public protocol/schema/settlement change."
+    },
+    {
+      "sourcePath": "backend/src/test/java/com/aicodeassistant/tool/StreamingToolExecutorConcurrencyTest.java",
+      "status": "rust_equivalent",
+      "targetPaths": [
+        "crates/zk-tools/src/executor.rs",
+        "crates/zk-engine/src/task/runtime.rs",
+        "crates/zk-engine/src/engine.rs",
+        "crates/zk-db/src"
+      ],
+      "reason": "Existing Rust admission, cancellation, supervised cleanup, panic settlement and atomic result commit verified. Java thread/queue/context mechanics and blanket high-risk sibling cancellation are not ported."
+    },
+    {
+      "sourcePath": "backend/src/test/java/com/aicodeassistant/tool/StreamingToolExecutorErrorTest.java",
+      "status": "rust_equivalent",
+      "targetPaths": [
+        "crates/zk-tools/src/executor.rs",
+        "crates/zk-engine/src/task/runtime.rs",
+        "crates/zk-engine/src/engine.rs",
+        "crates/zk-db/src"
+      ],
+      "reason": "Existing Rust admission, cancellation, supervised cleanup, panic settlement and atomic result commit verified. Java thread/queue/context mechanics and blanket high-risk sibling cancellation are not ported."
+    },
+    {
+      "sourcePath": "backend/src/test/java/com/aicodeassistant/tool/StreamingToolExecutorLifecycleTest.java",
+      "status": "rust_equivalent",
+      "targetPaths": [
+        "crates/zk-tools/src/executor.rs",
+        "crates/zk-engine/src/task/runtime.rs",
+        "crates/zk-engine/src/engine.rs",
+        "crates/zk-db/src"
+      ],
+      "reason": "Existing Rust admission, cancellation, supervised cleanup, panic settlement and atomic result commit verified. Java thread/queue/context mechanics and blanket high-risk sibling cancellation are not ported."
+    },
+    {
+      "sourcePath": "docs/README_EN.md",
+      "status": "not_applicable",
+      "targetPaths": [
+        "docs/migration/2026-10-main-theme-sync.md"
+      ],
+      "reason": "Source product README/Java deployment description not copied; Rust-applicable capabilities documented here."
+    },
+    {
+      "sourcePath": "frontend/package-lock.json",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/package-lock.json"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/package.json",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/package.json"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/App.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/App.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/common/TerminalOutput.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/common/TerminalOutput.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/dialog/SettingsPanel.tsx",
+      "status": "rust_equivalent",
+      "targetPaths": [
+        "frontend/src/components/dialog/SettingsPanel.tsx",
+        "frontend/src/components/theme/ThemePicker.tsx"
+      ],
+      "reason": "Retain complete zkcode settings; existing ThemePicker entry carries themes and switches."
+    },
+    {
+      "sourcePath": "frontend/src/components/input/PromptInput/MobileComposerNavigation.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/input/PromptInput/MobileComposerNavigation.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/input/PromptInput/index.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/input/PromptInput/index.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/layout/Header.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/layout/Header.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/layout/Sidebar.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/layout/Sidebar.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/AssistantMessage.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/AssistantMessage.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/CodeBlock.test.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/CodeBlock.test.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/CodeBlock.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/CodeBlock.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/EmptyHero.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/EmptyHero.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/TextBlock.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/TextBlock.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/ToolCallBlock.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/ToolCallBlock.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/renderers/DiffRenderer.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/renderers/DiffRenderer.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/renderers/SearchResultRenderer.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/renderers/SearchResultRenderer.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/turn/TaskSection.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/turn/TaskSection.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/turn/ToolRunBlock.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/turn/ToolRunBlock.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/turn/TurnProcessArea.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/turn/TurnProcessArea.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/message/turn/__tests__/ToolRunBlock.test.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/message/turn/__tests__/ToolRunBlock.test.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/GalaxyFxLayer.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/GalaxyFxLayer.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/SpiderFxLayer.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/SpiderFxLayer.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/ThemePicker.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/ThemePicker.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/ThemeProvider.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/ThemeProvider.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/__tests__/GalaxyFxLayer.lifecycle.test.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/__tests__/GalaxyFxLayer.lifecycle.test.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/__tests__/SpiderFxLayer.lifecycle.test.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/__tests__/SpiderFxLayer.lifecycle.test.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/__tests__/ThemeProvider.galaxy.test.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/__tests__/ThemeProvider.galaxy.test.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/__tests__/ThemeProvider.spider.test.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/__tests__/ThemeProvider.spider.test.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/anchors.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/anchors.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/anchors.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/anchors.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/controller.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/controller.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/controller.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/controller.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/limits.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/limits.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/projection.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/projection.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/projection.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/projection.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/scene.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/scene.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/taskGlow.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/taskGlow.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/taskGlow.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/taskGlow.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/galaxy/textDust.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/galaxy/textDust.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/runtime/observer.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/runtime/observer.ts"
+      ],
+      "reason": "Adapted to Rust owner, local seq, actual event schemas, cleanup/partial/needs-attention and recovery."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/runtime/state.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/runtime/state.ts"
+      ],
+      "reason": "Adapted to Rust owner, local seq, actual event schemas, cleanup/partial/needs-attention and recovery."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/runtime/types.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/runtime/types.ts"
+      ],
+      "reason": "Adapted to Rust owner, local seq, actual event schemas, cleanup/partial/needs-attention and recovery."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/anchorRegistry.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/anchorRegistry.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/anchorRegistry.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/anchorRegistry.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/choreography.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/choreography.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/choreography.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/choreography.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/contactPlanner.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/contactPlanner.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/contactPlanner.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/contactPlanner.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/exclusionMask.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/exclusionMask.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/exclusionMask.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/exclusionMask.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/gait.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/gait.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/gait.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/gait.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/renderer.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/renderer.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/resourceScope.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/resourceScope.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/resourceScope.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/resourceScope.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/rig.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/rig.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/rig.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/rig.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/runtimeAdapter.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/runtimeAdapter.test.ts"
+      ],
+      "reason": "Adapted to Rust owner, local seq, actual event schemas, cleanup/partial/needs-attention and recovery."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/runtimeAdapter.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/runtimeAdapter.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/runtimeState.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/runtimeState.test.ts"
+      ],
+      "reason": "Adapted to Rust owner, local seq, actual event schemas, cleanup/partial/needs-attention and recovery."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/runtimeState.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/runtimeState.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/shaders.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/shaders.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/types.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/types.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/webDynamics.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/webDynamics.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/theme/spider/webDynamics.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/theme/spider/webDynamics.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/visualization/backend/ChangeImpactGraph.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/visualization/backend/ChangeImpactGraph.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/visualization/backend/CodePathTracer.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/visualization/backend/CodePathTracer.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/visualization/shared/AgentDAGChart.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/visualization/shared/AgentDAGChart.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/components/visualization/shared/MermaidBlock.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/components/visualization/shared/MermaidBlock.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/design/DesignGallery.tsx",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/design/DesignGallery.tsx"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/store/__tests__/configStore.galaxyBroadcast.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/store/__tests__/configStore.galaxyBroadcast.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/store/__tests__/configStore.spiderBroadcast.test.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/store/__tests__/configStore.spiderBroadcast.test.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/store/broadcastMiddleware.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/store/broadcastMiddleware.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/store/configStore.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/store/configStore.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/styles/design-tokens.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/styles/design-tokens.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/styles/galaxy.css",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/styles/galaxy.css"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/styles/globals.css",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/styles/globals.css"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/styles/spider.css",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/styles/spider.css"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/styles/zkMonaco.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/styles/zkMonaco.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/theme/accents.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/theme/accents.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/types/index.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/types/index.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    },
+    {
+      "sourcePath": "frontend/src/utils/mermaid-config.ts",
+      "status": "migrated",
+      "targetPaths": [
+        "frontend/src/utils/mermaid-config.ts"
+      ],
+      "reason": "Incremental fixed-main migration; retain newer target structure/dependencies and opt-in motion."
+    }
+  ],
+  "notRun": [
+    "4 live provider tests (no paid calls)",
+    "Full unrelated workspace Rust suite",
+    "Python/Office/LSP/Keychain/native installer gates",
+    "OS-native visibility/IME manual acceptance; controlled Chromium visibility/composition fixtures used"
+  ],
+  "excluded": [
+    "Muse",
+    "SideChat",
+    "simple workbench",
+    "ceremonial/export modes",
+    "previously excluded publishing/deployment features"
+  ],
+  "unchangedContracts": [
+    "SQLite schema",
+    "public ChatRequest and ProviderEvent",
+    "ledger settlement and retries",
+    "task execution/admission permissions"
+  ],
+  "validationFailuresRetained": [
+    "frontend-broadcast-red.log",
+    "runtime-source-counterexample-verified.log",
+    "frontend-theme-tests-first.log",
+    "frontend-full-tests-first.log",
+    "frontend-code-colors-red.log",
+    "theme-browser-first.log",
+    "theme-browser-second.log",
+    "theme-browser-third-diagnostic.log",
+    "theme-browser-fourth.log",
+    "theme-browser-fifth.log",
+    "theme-browser-code-counterfactual.log",
+    "rust-diagnostic-http-debug.log",
+    "e2e-theme-second.log",
+    "e2e-final.log",
+    "e2e-frozen.log"
+  ],
+  "testInfrastructureBoundaries": [
+    "Monaco ESM palette fixture disables trace in its own test file to avoid trace shutdown stall; assertions and screenshots remain, all other E2E trace policy unchanged."
+  ]
+}

@@ -114,6 +114,17 @@ pub trait EngineHook: Send + Sync {
     /// `set_model` 等 13 种）。`bind_session` / `ping` / `interaction_ack`
     /// 由 ws 层本地处理，不经此接口。
     fn on_client_message(&self, session_id: &str, message: ClientMessage);
+
+    /// Return a submission rejection to this connection without publishing it
+    /// as a failure of the session's current Run.
+    fn try_on_client_message(
+        &self,
+        session_id: &str,
+        message: ClientMessage,
+    ) -> Option<zk_protocol::ServerMessage> {
+        self.on_client_message(session_id, message);
+        None
+    }
 }
 
 /// Phase 1 空实现（S9 前的占位挂点）。

@@ -159,6 +159,23 @@ impl ModelCapabilities {
             supports_cache: false,
         }
     }
+
+    // K3.1 shares a 1M context window and a bounded application output budget.
+    // The subscription and metered routes have distinct rates and cache flags.
+    const fn kimi_pro(
+        id: &'static str,
+        name: &'static str,
+        input: f64,
+        output: f64,
+        supports_cache: bool,
+    ) -> Self {
+        let mut caps = Self::caps(
+            id, name, 131_072, 1_048_576, true, true, true, 8, true, input, output,
+        );
+        caps.image_input_mode = ImageInputMode::Base64Only;
+        caps.supports_cache = supports_cache;
+        caps
+    }
 }
 
 /// 未知模型的保守默认能力（逐字对照旧 `ModelCapabilities.DEFAULT`）。
@@ -225,6 +242,14 @@ pub static BUILTIN_MODELS: &[ModelCapabilities] = &[
         caps.supports_cache = true;
         caps
     },
+    ModelCapabilities::kimi_pro(
+        "k3.1-pro-highspeed",
+        "Kimi K3.1 Pro Highspeed（订阅）",
+        0.0,
+        0.0,
+        true,
+    ),
+    ModelCapabilities::kimi_pro("k3.1-pro", "Kimi K3.1 Pro（订阅）", 0.0, 0.0, false),
     {
         let mut caps = ModelCapabilities::caps(
             "k3",
@@ -257,6 +282,7 @@ pub static BUILTIN_MODELS: &[ModelCapabilities] = &[
             0.0,
         );
         caps.image_input_mode = ImageInputMode::Base64Only;
+        caps.supports_cache = true;
         caps
     },
     ModelCapabilities::caps(
@@ -526,7 +552,15 @@ pub static BUILTIN_MODELS: &[ModelCapabilities] = &[
         0.0005,
         0.002,
     ),
-    // Moonshot
+    // Estimated USD / 1k tokens, following zhikuncode ModelRegistry@64fdef64.
+    ModelCapabilities::kimi_pro(
+        "kimi-k3.1-pro-highspeed",
+        "Kimi K3.1 Pro Highspeed",
+        0.004,
+        0.020,
+        false,
+    ),
+    ModelCapabilities::kimi_pro("kimi-k3.1-pro", "Kimi K3.1 Pro", 0.002, 0.010, false),
     ModelCapabilities::caps(
         "kimi-k3", "Kimi K3", 131_072, 1_000_000, true, true, true, 8, true, 0.002, 0.012,
     ),
@@ -1013,12 +1047,61 @@ mod tests {
     fn subscription_model_capabilities_retain_wire_and_cache_contracts() {
         let registry = ModelRegistry::builtin_only();
         assert!(registry.capabilities("bailian/glm-5.3").supports_cache);
-        for model in ["k3", "kimi-for-coding"] {
+        for model in ["k3.1-pro-highspeed", "kimi-for-coding"] {
+            assert!(registry.capabilities(model).supports_cache);
+        }
+        for model in ["k3.1-pro-highspeed", "k3.1-pro", "k3", "kimi-for-coding"] {
             assert_eq!(
                 registry.capabilities(model).image_input_mode,
                 ImageInputMode::Base64Only
             );
         }
+    }
+
+    #[test]
+    fn kimi_k31_pro_capabilities_preserve_transport_and_context_contracts() {
+        let registry = ModelRegistry::builtin_only();
+        for (id, display_name, image_input_mode) in [
+            (
+                "kimi-k3.1-pro-highspeed",
+                "Kimi K3.1 Pro Highspeed",
+                ImageInputMode::Base64Only,
+            ),
+            (
+                "k3.1-pro-highspeed",
+                "Kimi K3.1 Pro Highspeed（订阅）",
+                ImageInputMode::Base64Only,
+            ),
+            ("kimi-k3.1-pro", "Kimi K3.1 Pro", ImageInputMode::Base64Only),
+            (
+                "k3.1-pro",
+                "Kimi K3.1 Pro（订阅）",
+                ImageInputMode::Base64Only,
+            ),
+        ] {
+            let caps = registry.capabilities(id);
+            assert_eq!(caps.model_id, id);
+            assert_eq!(caps.display_name, display_name);
+            assert_eq!(caps.max_output_tokens, 131_072);
+            assert_eq!(caps.context_window, 1_048_576);
+            assert!(caps.supports_streaming);
+            assert!(caps.supports_thinking);
+            assert!(caps.supports_images);
+            assert!(caps.supports_tool_use);
+            assert_eq!(caps.image_input_mode, image_input_mode);
+            assert_eq!(caps.max_images, 8);
+        }
+        for model in ["k3.1-pro-highspeed", "k3.1-pro"] {
+            let subscription = registry.capabilities(model);
+            assert!(subscription.cost_per_1k_input.abs() < f64::EPSILON);
+            assert!(subscription.cost_per_1k_output.abs() < f64::EPSILON);
+        }
+        let highspeed = registry.capabilities("kimi-k3.1-pro-highspeed");
+        assert!((highspeed.cost_per_1k_input - 0.004).abs() < f64::EPSILON);
+        assert!((highspeed.cost_per_1k_output - 0.020).abs() < f64::EPSILON);
+        let direct = registry.capabilities("kimi-k3.1-pro");
+        assert!((direct.cost_per_1k_input - 0.002).abs() < f64::EPSILON);
+        assert!((direct.cost_per_1k_output - 0.010).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1084,8 +1167,8 @@ mod tests {
                 caps.model_id
             );
         }
-        // 当前内置能力表包含 ZenMux GPT-6 Astra。
-        assert_eq!(BUILTIN_MODELS.len(), 37);
+        // 两个渠道都保留显式配置的 Pro，并登记 Highspeed。
+        assert_eq!(BUILTIN_MODELS.len(), 41);
         // 键唯一。
         let mut ids: Vec<&str> = BUILTIN_MODELS
             .iter()

@@ -131,6 +131,78 @@ async fn run(provider: &OpenAiCompatProvider, request: ChatRequest) -> Vec<Provi
     .unwrap()
 }
 
+#[tokio::test]
+async fn interrupted_chat_never_replays_even_before_the_first_text_delta() {
+    use std::sync::Arc;
+    use zk_llm::{ProviderError, ProviderRegistry, RetryPolicy};
+
+    let done = "data: [DONE]\n\n";
+    let usage =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":3}}\n\n";
+    let blank = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\" \"}]}\n\n";
+    for (body, truncated) in [
+        (done.to_owned(), false),
+        (usage.to_owned(), false),
+        (format!("{usage}{done}"), false),
+        (format!("{blank}{done}"), false),
+        (usage.to_owned(), true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mut registry = ProviderRegistry::new()
+            .with_retry_policy(RetryPolicy::immediate(2))
+            .with_fallback_chain(vec!["deepseek-chat".into()]);
+        for (name, model) in [
+            ("dashscope", "qwen3.8-flash"),
+            ("deepseek", "deepseek-chat"),
+        ] {
+            registry.register(
+                name,
+                Arc::new(provider(name, &url, model)),
+                vec![model.into()],
+            );
+        }
+        let request = ChatRequest::new("qwen3.8-flash").with_message(ChatMessage::user("ping"));
+        let stream = registry
+            .chat_stream(request, CancellationToken::new())
+            .unwrap();
+        let fixture = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let received = read_request(&mut socket).await;
+            assert_eq!(received.body["model"], "qwen3.8-flash");
+            let length = body.len() + usize::from(truncated);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            drop(socket);
+            listener.accept().await.unwrap();
+            panic!("interrupted generation was retried or sent to another provider");
+        };
+        let events = tokio::select! {
+            () = fixture => unreachable!(),
+            events = stream.collect::<Vec<_>>() => events,
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("stream did not finish"),
+        };
+        let expected = if truncated {
+            "INTERRUPTED_CHAT_STREAM"
+        } else {
+            "INCOMPLETE_CHAT_STREAM"
+        };
+        assert!(
+            matches!(events.last(), Some(ProviderEvent::Error {
+            error: ProviderError::Stream { code, .. }
+        }) if code == expected),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Finish { .. }))
+        );
+    }
+}
+
 fn assert_completed(events: &[ProviderEvent]) {
     assert!(
         events
@@ -149,23 +221,21 @@ fn assert_completed(events: &[ProviderEvent]) {
 
 #[tokio::test]
 async fn kimi_subscription_and_moonshot_respect_thinking_without_losing_tool_history() {
-    let (url, captured) = server(vec![(200, completed()); 5]).await;
-    for model in ["k3", "kimi-for-coding"] {
-        for thinking in [ThinkingMode::Disabled, ThinkingMode::Adaptive] {
-            assert_completed(
-                &run(
-                    &provider("kimi-code", &url, model),
-                    continuation(model, thinking),
-                )
-                .await,
-            );
-        }
+    let (url, captured) = server(vec![(200, completed()); 3]).await;
+    for thinking in [ThinkingMode::Disabled, ThinkingMode::Adaptive] {
+        assert_completed(
+            &run(
+                &provider("kimi-code", &url, "k3"),
+                continuation("k3", thinking),
+            )
+            .await,
+        );
     }
     let mut direct = continuation("kimi-k3", ThinkingMode::Disabled);
     direct.max_tokens = 512;
     assert_completed(&run(&provider("moonshot", &url, "kimi-k3"), direct).await);
     let requests = captured.await.unwrap();
-    for (index, request) in requests[..4].iter().enumerate() {
+    for (index, request) in requests[..2].iter().enumerate() {
         assert!(request.headers.starts_with("POST /v1/chat/completions "));
         assert!(
             request
@@ -176,7 +246,7 @@ async fn kimi_subscription_and_moonshot_respect_thinking_without_losing_tool_his
         let body = &request.body;
         assert_eq!(body["max_tokens"], 131_072);
         assert!(body.get("max_completion_tokens").is_none());
-        if index % 2 == 0 {
+        if index == 0 {
             assert_eq!(body["thinking"]["type"], "disabled");
             assert!(body.get("reasoning_effort").is_none());
         } else {
@@ -194,12 +264,190 @@ async fn kimi_subscription_and_moonshot_respect_thinking_without_losing_tool_his
         );
         assert_eq!(body["messages"][2]["tool_call_id"], "call-add");
     }
-    let direct = &requests[4].body;
+    let direct = &requests[2].body;
     assert_eq!(direct["model"], "kimi-k3");
     assert_eq!(direct["max_completion_tokens"], 512);
     assert!(direct.get("max_tokens").is_none());
     assert_eq!(direct["thinking"]["type"], "disabled");
     assert!(direct.get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn kimi_highspeed_streams_and_summaries_use_the_correct_channel_contract() {
+    use zk_llm::SummaryThinkingMode::{Low, Max, Off};
+    let summary_response = json!({
+        "choices":[{"message":{"content":"summary"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":11,"completion_tokens":2}
+    })
+    .to_string();
+    let options = [
+        (ThinkingMode::Disabled, None),
+        (ThinkingMode::Adaptive, None),
+        (ThinkingMode::Enabled, None),
+        (ThinkingMode::Disabled, Some(Off)),
+        (ThinkingMode::Disabled, Some(Low)),
+        (ThinkingMode::Disabled, Some(Max)),
+    ];
+    for (name, model) in [
+        ("moonshot", "kimi-k3.1-pro-highspeed"),
+        ("kimi-code", "k3.1-pro-highspeed"),
+        ("kimi-code", "kimi-for-coding"),
+    ] {
+        let responses = options
+            .iter()
+            .map(|(_, summary)| {
+                let body = if summary.is_some() {
+                    summary_response.clone()
+                } else {
+                    completed()
+                };
+                (200, body)
+            })
+            .collect();
+        let (url, captured) = server(responses).await;
+        let client = provider(name, &url, model);
+        for (thinking, summary) in options {
+            let mut request = continuation(model, thinking);
+            request.summary_thinking = summary;
+            let events = run(&client, request).await;
+            assert_completed(&events);
+            if summary.is_none() {
+                assert!(events.iter().any(|event| matches!(
+                    event, ProviderEvent::ThinkingDelta { thinking } if thinking == "Checked"
+                )));
+            }
+        }
+        for (request, (_, summary)) in captured.await.unwrap().into_iter().zip(options) {
+            let body = request.body;
+            assert_eq!(body["model"], model);
+            assert_eq!(body["reasoning_effort"], "max");
+            if name == "moonshot" {
+                assert_eq!(body["max_completion_tokens"], 131_072);
+                assert!(body.get("max_tokens").is_none());
+                assert!(body.get("thinking").is_none());
+            } else {
+                assert_eq!(body["max_tokens"], 131_072);
+                assert!(body.get("max_completion_tokens").is_none());
+                assert_eq!(body["thinking"]["type"], "enabled");
+            }
+            assert_eq!(body["stream"], summary.is_none());
+            if summary.is_some() {
+                assert!(body.get("stream_options").is_none());
+            } else {
+                assert_eq!(body["stream_options"]["include_usage"], true);
+            }
+            assert_eq!(
+                body["messages"][1]["reasoning_content"],
+                "Use the addition result"
+            );
+            assert_eq!(body["messages"][2]["tool_call_id"], "call-add");
+        }
+    }
+}
+
+#[tokio::test]
+async fn kimi_pro_routes_always_think_with_supported_efforts_and_preserve_tool_history() {
+    use zk_llm::ReasoningEffort::{High, Low, Max};
+    let options = [
+        (ThinkingMode::Disabled, None),
+        (ThinkingMode::Adaptive, None),
+        (ThinkingMode::Disabled, Some(Low)),
+        (ThinkingMode::Enabled, Some(High)),
+        (ThinkingMode::Enabled, Some(Max)),
+    ];
+    let routes = [("moonshot", "kimi-k3.1-pro"), ("kimi-code", "k3.1-pro")];
+    let (url, captured) = server(vec![(200, completed()); routes.len() * options.len()]).await;
+    for (name, model) in routes {
+        for (thinking, effort) in options {
+            let mut request = continuation(model, thinking);
+            request.reasoning_effort = effort;
+            let events = run(&provider(name, &url, model), request).await;
+            assert_completed(&events);
+            assert!(events.iter().any(|event| matches!(
+                event, ProviderEvent::ThinkingDelta { thinking } if thinking == "Checked"
+            )));
+        }
+    }
+    let requests = captured.await.unwrap();
+    for ((name, model), batch) in routes.into_iter().zip(requests.chunks(options.len())) {
+        for ((_, effort), request) in options.into_iter().zip(batch) {
+            assert!(request.headers.starts_with("POST /v1/chat/completions "));
+            let body = &request.body;
+            assert_eq!(body["model"], model);
+            assert_eq!(body["thinking"]["type"], "enabled");
+            assert_eq!(body["reasoning_effort"], effort.unwrap_or(Max).as_str());
+            let (token_key, absent_key) = if name == "kimi-code" {
+                ("max_tokens", "max_completion_tokens")
+            } else {
+                ("max_completion_tokens", "max_tokens")
+            };
+            assert_eq!(body[token_key], 131_072);
+            assert!(body.get(absent_key).is_none());
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            assert_eq!(
+                body["messages"][1]["reasoning_content"],
+                "Use the addition result"
+            );
+            assert_eq!(
+                body["messages"][1]["tool_calls"][0]["function"]["arguments"],
+                r#"{"a":2,"b":3}"#
+            );
+            assert_eq!(body["messages"][2]["tool_call_id"], "call-add");
+        }
+    }
+}
+
+#[tokio::test]
+async fn kimi_pro_summaries_keep_thinking_and_honor_low_effort() {
+    use zk_llm::SummaryThinkingMode::{Low, Max, Off};
+    let response = json!({"choices":[{"message":{"content":"summary"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":11,"completion_tokens":2}})
+    .to_string();
+    let routes = [("moonshot", "kimi-k3.1-pro"), ("kimi-code", "k3.1-pro")];
+    let (url, captured) = server(vec![(200, response); routes.len() * 3]).await;
+    for (name, model) in routes {
+        for summary in [Off, Low, Max] {
+            let mut request = ChatRequest::new(model)
+                .with_message(ChatMessage::user("public summary test"))
+                .with_thinking(ThinkingMode::Disabled);
+            request.summary_thinking = Some(summary);
+            assert_completed(&run(&provider(name, &url, model), request).await);
+        }
+    }
+    for batch in captured.await.unwrap().chunks(3) {
+        for (request, effort) in batch.iter().zip(["max", "low", "max"]) {
+            assert_eq!(request.body["thinking"]["type"], "enabled");
+            assert_eq!(request.body["reasoning_effort"], effort);
+            assert_eq!(request.body["stream"], false);
+            assert!(request.body.get("stream_options").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn kimi_pro_rejects_unsupported_effort_before_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    for (name, model) in [("moonshot", "kimi-k3.1-pro"), ("kimi-code", "k3.1-pro")] {
+        for effort in [
+            zk_llm::ReasoningEffort::Medium,
+            zk_llm::ReasoningEffort::XHigh,
+        ] {
+            let mut request = ChatRequest::new(model).with_thinking(ThinkingMode::Disabled);
+            request.reasoning_effort = Some(effort);
+            let result = provider(name, &url, model).chat_stream(request, CancellationToken::new());
+            assert!(
+                matches!(result, Err(zk_llm::ProviderError::Preflight { message })
+                if message.starts_with("UNSUPPORTED_REASONING_EFFORT:"))
+            );
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err(),
+        "unsupported effort must fail before opening any HTTP connection"
+    );
 }
 
 #[tokio::test]

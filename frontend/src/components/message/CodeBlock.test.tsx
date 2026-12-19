@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe('CodeBlock ink 配色与交互回归', () => {
-    it.each(['ink-havoc', 'ink-havoc-night'] as const)('%s：标题、控件与长代码使用代码块本地色域', mode => {
+    it.each(['ink-havoc', 'ink-havoc-night', 'spider', 'galaxy'] as const)('%s：标题、控件与长代码使用代码块本地色域', mode => {
         setMode(mode);
         const { container } = render(
             <div className="user-message"><div className="bg-surfacev2">
@@ -27,6 +27,7 @@ describe('CodeBlock ink 配色与交互回归', () => {
             </div></div>,
         );
         const block = container.querySelector<HTMLElement>('.code-block')!;
+        expect(block).toHaveAttribute('data-spider-exclude', 'code-block');
         const style = resolveZkSyntaxStyle(mode);
         expect(block.style.getPropertyValue('--code-ink-text')).toBe(style['pre[class*="language-"]'].color);
         expect(block.style.getPropertyValue('--code-ink-muted')).toBe(style.comment.color);
@@ -58,7 +59,7 @@ describe('CodeBlock ink 配色与交互回归', () => {
         expect(container.querySelector('pre')).toHaveClass('text-t1');
     });
 
-    it.each(['ink-havoc', 'ink-havoc-night'] as const)('%s：复制保留完整文本及绿色成功反馈', async mode => {
+    it.each(['ink-havoc', 'ink-havoc-night', 'spider', 'galaxy'] as const)('%s：复制保留完整文本及绿色成功反馈', async mode => {
         vi.useFakeTimers();
         const writeText = vi.fn().mockResolvedValue(undefined);
         vi.stubGlobal('navigator', { clipboard: { writeText } });

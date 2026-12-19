@@ -44,14 +44,47 @@ const server = http.createServer((request, response) => {
     }
     const isSummary = body.messages.some(message => message.role === 'system' && typeof message.content === 'string' && message.content.includes('历史交接整理器'));
     if (isSummary && body.tools?.length) { writeJson(response, 422, { error: { message: 'summary must be tool-free' } }); return; }
+    const isThemeTool = !isSummary && body.messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes('theme-tool-regression'));
+    const themeToolResult = body.messages.find(message => message.role === 'tool' && message.tool_call_id === 'theme_read_1');
+    if (isThemeTool && themeToolResult && !JSON.stringify(themeToolResult.content).includes('isolated-theme-evidence')) {
+      writeJson(response, 422, { error: { message: 'theme fixture requires a real successful Read result' } }); return;
+    }
+    if (isThemeTool && !themeToolResult && !body.tools?.some(tool => tool.function?.name === 'Read')) {
+      writeJson(response, 422, { error: { message: 'theme fixture requires the authorized Read tool' } }); return;
+    }
     const isVisual = body.messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes('visual-regression-chart'));
     const visualAnswer = '图表与公式回归\n\n```mermaid\nflowchart LR\n A[输入] --> B["$$x^2$$"] --> C[完成]\n```';
-    const output = isSummary ? JSON.stringify({ schemaVersion: 2, items: [{ section: 'changes', content: '脚本 Provider 验证的历史摘要', status: 'recorded', evidence: ['i1'] }] }) : isVisual ? visualAnswer : answer;
+    const output = isSummary ? JSON.stringify({ schemaVersion: 2, items: [{ section: 'changes', content: '脚本 Provider 验证的历史摘要', status: 'recorded', evidence: ['i1'] }] }) : isThemeTool ? '主题工具验证完成' : isVisual ? visualAnswer : answer;
     response.writeHead(200, {
       'cache-control': 'no-cache',
       'content-type': 'text/event-stream; charset=utf-8',
       connection: 'keep-alive',
     });
+    // A prompt can request both fixtures. First require the real Read result,
+    // then keep the subsequent assistant text streaming for browser assertions.
+    if (!isSummary && (!isThemeTool || themeToolResult)
+        && body.messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes('theme-stream-regression'))) {
+      // Keep the stream open through multiple paints and runtime observation ticks.
+      let index = 0;
+      const timer = setInterval(() => {
+        index += 1;
+        const content = index === 14 ? '回复结束。' : `分段消息${index}。`;
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\n`);
+        if (index === 14) {
+          clearInterval(timer);
+          response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 13, completion_tokens: 83 } })}\n\n`);
+          response.end('data: [DONE]\n\n');
+        }
+      }, 300);
+      response.once('close', () => clearInterval(timer));
+      return;
+    }
+    if (isThemeTool && !themeToolResult) {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'theme_read_1', type: 'function', function: { name: 'Read', arguments: JSON.stringify({ file_path: 'theme-evidence.txt' }) } }] }, finish_reason: null }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 13, completion_tokens: 8 } })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
     response.write(`data: ${JSON.stringify({
       choices: [{ delta: { content: output }, finish_reason: null }],
     })}\n\n`);

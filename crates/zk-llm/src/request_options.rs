@@ -44,13 +44,17 @@ pub fn supported_reasoning_efforts(model: &str) -> &'static [ReasoningEffort] {
         | "deepseek-flash"
         | "deepseek-v4.1-flash"
         | "deepseek-v4-pro-0813"
-        | "deepseek-v4-flash-0731" => &[Low, High, Max],
+        | "deepseek-v4-flash-0731"
+        | "kimi-k3.1-pro"
+        | "k3.1-pro" => &[Low, High, Max],
         "openai/gpt-5.6-sol" | "openai/gpt-6-astra" => &[XHigh],
         "google/gemini-3.8-flash" | "x-ai/grok-4.6" => &[High],
         // OpenRouter's namespaced routes are deliberately exact: custom routes
         // must not inherit a claim of support from an arbitrary string prefix.
         "gpt-5.6-sol"
         | "gpt-6-astra"
+        | "kimi-k3.1-pro-highspeed"
+        | "k3.1-pro-highspeed"
         | "kimi-k3"
         | "kimi-for-coding"
         | "k3"
@@ -104,6 +108,25 @@ fn validate_effort(
     }
 }
 
+/// Explicit, non-Highspeed Pro routes still support low/high/max overrides.
+pub(crate) fn is_kimi_pro_with_effort_levels(model: &str) -> bool {
+    matches!(model, "kimi-k3.1-pro" | "k3.1-pro")
+}
+
+/// The built-in subscription IDs use a fixed effort on Kimi Code.
+pub(crate) fn is_kimi_code_max_model(model: &str) -> bool {
+    matches!(model, "k3.1-pro-highspeed" | "kimi-for-coding")
+}
+
+/// Kimi routes whose wire protocol keeps thinking enabled even when disabled
+/// in the caller's preferences. Query preflight and the adapter must agree.
+#[must_use]
+pub fn kimi_always_thinks(provider: &str, model: &str) -> bool {
+    is_kimi_pro_with_effort_levels(model)
+        || model == "kimi-k3.1-pro-highspeed"
+        || (provider == "kimi-code" && is_kimi_code_max_model(model))
+}
+
 /// Validate explicit options before reserving a physical call or opening HTTP.
 ///
 /// # Errors
@@ -133,7 +156,9 @@ pub fn validate_request_options(
         ));
     }
     if let Some(effort) = request.reasoning_effort {
-        if !request.thinking.requires_support() || request.summary_thinking.is_some() {
+        if (!request.thinking.requires_support() && !kimi_always_thinks(provider, &request.model))
+            || request.summary_thinking.is_some()
+        {
             return Err(reject("REASONING_OPTIONS_CONFLICT: explicit effort requires enabled thinking and cannot override independent summary settings".into()));
         }
         validate_effort(
@@ -177,6 +202,64 @@ mod tests {
         assert!(validate_request_options(&request, "deepseek").is_ok());
         request.reasoning_effort = Some(ReasoningEffort::Medium);
         assert!(validate_request_options(&request, "deepseek").is_err());
+    }
+
+    #[test]
+    fn highspeed_routes_only_allow_max_and_do_not_match_custom_ids() {
+        for (provider, model) in [
+            ("moonshot", "kimi-k3.1-pro-highspeed"),
+            ("kimi-code", "k3.1-pro-highspeed"),
+            ("kimi-code", "kimi-for-coding"),
+        ] {
+            assert_eq!(supported_reasoning_efforts(model), &[ReasoningEffort::Max]);
+            let mut request = ChatRequest::new(model).with_thinking(ThinkingMode::Disabled);
+            request.reasoning_effort = Some(ReasoningEffort::Max);
+            assert!(validate_request_options(&request, provider).is_ok());
+            request.reasoning_effort = Some(ReasoningEffort::Low);
+            assert!(matches!(
+                validate_request_options(&request, provider),
+                Err(ProviderError::Preflight { message })
+                if message.starts_with("UNSUPPORTED_REASONING_EFFORT:")
+            ));
+        }
+        assert!(!kimi_always_thinks("custom", "k3.1-pro-highspeed"));
+        assert!(!kimi_always_thinks("custom", "kimi-for-coding"));
+        assert!(supported_reasoning_efforts("custom-kimi-k3.1-pro-highspeed").is_empty());
+    }
+
+    #[test]
+    fn kimi_pro_efforts_keep_thinking_enabled_but_reject_unsupported_levels() {
+        for (provider, model) in [("moonshot", "kimi-k3.1-pro"), ("kimi-code", "k3.1-pro")] {
+            let mut request = ChatRequest::new(model).with_thinking(ThinkingMode::Disabled);
+            assert!(validate_request_options(&request, provider).is_ok());
+            for effort in [
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ] {
+                request.reasoning_effort = Some(effort);
+                assert!(validate_request_options(&request, provider).is_ok());
+            }
+            for effort in [ReasoningEffort::Medium, ReasoningEffort::XHigh] {
+                request.reasoning_effort = Some(effort);
+                assert!(matches!(
+                    validate_request_options(&request, provider),
+                    Err(ProviderError::Preflight { message })
+                    if message.starts_with("UNSUPPORTED_REASONING_EFFORT:")
+                ));
+            }
+            request.reasoning_effort = Some(ReasoningEffort::Low);
+            request.summary_thinking = Some(crate::SummaryThinkingMode::Low);
+            assert!(matches!(
+                validate_request_options(&request, provider),
+                Err(ProviderError::Preflight { message })
+                if message.starts_with("REASONING_OPTIONS_CONFLICT:")
+            ));
+        }
+        for model in ["kimi-k3", "k3", "kimi-for-coding"] {
+            assert_eq!(supported_reasoning_efforts(model), &[ReasoningEffort::Max]);
+        }
+        assert!(supported_reasoning_efforts("custom-kimi-k3.1-pro").is_empty());
     }
 
     #[test]

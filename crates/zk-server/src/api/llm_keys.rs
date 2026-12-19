@@ -707,7 +707,10 @@ mod tests {
             Some("sk-moonshot-handler-test-123456")
         );
         assert_eq!(
-            state.providers.load().resolve_provider("kimi-k3"),
+            state
+                .providers
+                .load()
+                .model_owner("kimi-k3.1-pro-highspeed"),
             Some("moonshot")
         );
         let stored = state
@@ -765,8 +768,39 @@ mod tests {
         };
         assert_eq!(mirrored, durable);
         let registry = state.providers.load();
-        assert_eq!(registry.model_owner("kimi-k3"), Some("moonshot"));
+        assert_eq!(
+            registry.model_owner("kimi-k3.1-pro-highspeed"),
+            Some("moonshot")
+        );
         assert_eq!(registry.model_owner("glm-5.3"), Some("zhipu"));
+    }
+
+    #[test]
+    fn kimi_catalog_only_registers_routes_with_their_own_credentials() {
+        let config = crate::config::Config::test_config();
+        let catalog = crate::demo_credentials::load_catalog(&config.demo_credentials_path)
+            .expect("tracked public demo catalog");
+        for (direct, subscription) in [(true, false), (false, true), (true, true)] {
+            let mut keys = BTreeMap::new();
+            if direct {
+                keys.insert("moonshot".into(), "synthetic-moonshot-key".into());
+            }
+            if subscription {
+                keys.insert("kimi-code".into(), "synthetic-subscription-key".into());
+            }
+            let registry = build_provider_registry_with_lookup(&config, &catalog, &keys, |_| None)
+                .expect("synthetic Kimi registry");
+            assert_eq!(
+                registry.model_owner("kimi-k3.1-pro-highspeed"),
+                direct.then_some("moonshot")
+            );
+            for model in ["k3.1-pro-highspeed", "kimi-for-coding"] {
+                assert_eq!(
+                    registry.model_owner(model),
+                    subscription.then_some("kimi-code")
+                );
+            }
+        }
     }
 
     #[tokio::test]

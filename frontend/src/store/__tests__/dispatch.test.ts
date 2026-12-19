@@ -15,15 +15,7 @@ beforeEach(() => {
     useToolPresentationStore.getState().activate(null);
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => [] }));
     // Reset stores between tests
-    useMessageStore.setState({
-        messages: [],
-        streamingMessageId: null,
-        streamingContent: '',
-        thinkingContent: '',
-        streamingPartitions: new Map(),
-        messagePartitionKeys: new Map(),
-        activeToolCalls: new Map(),
-    });
+    useMessageStore.getState().clearMessages();
     useSessionStore.setState({
         sessionId: null,
         model: null,
@@ -37,6 +29,7 @@ beforeEach(() => {
     });
     useTaskStore.getState().clearTasks();
     useCoordinatorStore.getState().clearAll();
+    useNotificationStore.getState().clearAll();
 });
 
 describe('dispatch 消息分发', () => {
@@ -60,13 +53,115 @@ describe('dispatch 消息分发', () => {
         expect(JSON.stringify(useMessageStore.getState().messages)).toContain('actual failure');
         expect(JSON.stringify(messages)).not.toContain('hookPresentation');
     });
-    test('stream_delta → appendStreamDelta (external store)', () => {
-        // stream_delta now goes to external streaming store, not messageStore
-        // Verify it doesn't throw
-        expect(() => {
-            dispatch({
-            ...runtimeEnvelope(), type: 'stream_delta', delta: 'hello', messageId: 'msg-1', ts: 1 } as never);
-        }).not.toThrow();
+    test('a final frame preserves its sealed reply and cannot clear a newer root Run', async () => {
+        const usage = { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 };
+        const first = { runId: 'r1', sourceRunId: 'r1' };
+        const second = { runId: 'r2', sourceRunId: 'r2' };
+        dispatch({ ...runtimeEnvelope(first), type: 'stream_delta', delta: 'first', messageId: 'msg-1' });
+        dispatch({ ...runtimeEnvelope(first), type: 'message_complete', stopReason: 'end_turn', usage });
+        await Promise.resolve();
+        expect(useMessageStore.getState().messages[0]).toMatchObject({ content: [{ type: 'text', text: 'first' }] });
+        expect(useMessageStore.getState().streamingMessageId).toBeNull();
+        useSessionStore.getState().setStatus('streaming');
+        dispatch({ ...runtimeEnvelope(second), type: 'stream_delta', delta: 'second', messageId: 'msg-2' });
+        dispatch({ ...runtimeEnvelope(first), type: 'message_complete', stopReason: 'end_turn', usage,
+            committedMessages: [{ type: 'user', uuid: 'stale', timestamp: 0, content: [] }] });
+        await Promise.resolve();
+        const state = useMessageStore.getState();
+        expect(state.messages).toHaveLength(2);
+        expect(state.streamingContent).toBe('second');
+        expect(state.streamingMessageId).toBe(state.messages[1].uuid);
+        expect(useSessionStore.getState().status).toBe('streaming');
+    });
+
+    test('terminal root errors temporarily retain partial replies and stale errors cannot stop the next run', () => {
+        const first = { runId: 'r1', sourceRunId: 'r1' };
+        const second = { runId: 'r2', sourceRunId: 'r2' };
+        dispatch({ ...runtimeEnvelope(first), type: 'stream_delta', delta: 'partial', messageId: 'msg-1' });
+        dispatch({ ...runtimeEnvelope(first), type: 'error', code: 'INTERNAL_ERROR', message: 'interrupted' });
+        const closed = useMessageStore.getState();
+        expect(closed.messages[0]).toMatchObject({ content: [{ type: 'text', text: 'partial' }] });
+        expect(closed.messagePartitionKeys.has(closed.messages[0].uuid)).toBe(false);
+        expect(closed.streamingMessageId).toBeNull();
+        expect(closed.messages[1]).toMatchObject({ type: 'system', content: 'interrupted' });
+        useSessionStore.getState().setStatus('streaming');
+        dispatch({ ...runtimeEnvelope(second), type: 'stream_delta', delta: 'second', messageId: 'msg-2' });
+        dispatch({ ...runtimeEnvelope(first), type: 'error', code: 'INTERNAL_ERROR', message: 'late error' });
+        const state = useMessageStore.getState();
+        expect(state.messages).toHaveLength(3);
+        expect(state.streamingContent).toBe('second');
+        expect(useSessionStore.getState().status).toBe('streaming');
+    });
+
+    test('canonical completion after an error replaces text that was never committed', async () => {
+        const actor = { runId: 'failed', sourceRunId: 'failed' };
+        dispatch({ ...runtimeEnvelope(actor), type: 'stream_delta', delta: 'partial', messageId: 'part' });
+        dispatch({ ...runtimeEnvelope(actor), type: 'error', code: 'INTERNAL_ERROR', message: 'interrupted' });
+        expect(useMessageStore.getState().messages[0]).toMatchObject({ content: [{ type: 'text', text: 'partial' }] });
+        dispatch({
+            ...runtimeEnvelope(actor), type: 'message_complete', stopReason: 'error',
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+            replaceAfterMessageId: null,
+            committedMessages: [
+                { type: 'system', uuid: 'boundary', timestamp: 1, subtype: 'task_boundary', content: '' },
+                { type: 'user', uuid: 'question', timestamp: 2, content: [{ type: 'text', text: 'request' }] },
+            ],
+        });
+        await Promise.resolve();
+        expect(useMessageStore.getState().messages.map(message => message.uuid)).toEqual(['boundary', 'question']);
+        expect(useSessionStore.getState().status).toBe('idle');
+    });
+
+    test('a legacy query_busy broadcast leaves the active reply and tool intact', () => {
+        const actor = { runId: 'active', sourceRunId: 'active' };
+        useSessionStore.getState().setStatus('streaming');
+        dispatch({
+            ...runtimeEnvelope({ ...actor, toolUseId: 'read' }), type: 'tool_use_start',
+            toolUseId: 'read', toolName: 'Read', input: {},
+        });
+        dispatch({ ...runtimeEnvelope(actor), type: 'stream_delta', delta: 'progress', messageId: 'msg' });
+        const before = useMessageStore.getState();
+        expect(before.activeToolCalls.size).toBe(1);
+        dispatch({ ...runtimeEnvelope(actor), type: 'error', code: 'query_busy', message: '当前会话正在处理中' });
+        const after = useMessageStore.getState();
+        expect(useSessionStore.getState().status).toBe('streaming');
+        expect(after.streamingContent).toBe('progress');
+        expect(after.activeToolCalls).toEqual(before.activeToolCalls);
+        expect(after.messages).toEqual(before.messages);
+        expect(useNotificationStore.getState().notifications).toContainEqual(expect.objectContaining({ key: 'query-busy' }));
+    });
+
+    test('snapshot covers buffered and delayed old frames without discarding out-of-order live events', async () => {
+        const sessionId = 'replay-session';
+        let binding!: Parameters<Parameters<typeof bindSessionAndWait>[1]>[0];
+        const bound = bindSessionAndWait(sessionId, payload => { binding = payload; });
+        const previous = { sessionId, runId: 'old', sourceRunId: 'old' };
+        dispatch({
+            ...runtimeEnvelope({ ...previous, toolUseId: 'read', eventId: '660' }), type: 'tool_use_start',
+            toolUseId: 'read', toolName: 'Read', input: {},
+        });
+        dispatch({
+            ...runtimeEnvelope({ sessionId }), type: 'session_restored', ...binding, protocolVersion: 4,
+            messages: [{ type: 'user', uuid: 'q', content: [{ type: 'text', text: 'new' }], timestamp: 1 }],
+            metadata: { sessionId, model: 'm', permissionMode: 'DEFAULT', status: 'running' },
+            snapshotEventSeq: 661,
+            runSnapshot: { id: 'new', status: 'running', verificationStatus: 'notRequested' },
+        });
+        await expect(bound).resolves.toBe(true);
+        dispatch({
+            ...runtimeEnvelope({ ...previous, eventId: '661' }), type: 'message_complete', stopReason: 'end_turn',
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+            replaceAfterMessageId: null,
+            committedMessages: [{ type: 'user', uuid: 'old-q', content: [{ type: 'text', text: 'old' }], timestamp: 0 }],
+        });
+        await Promise.resolve();
+        expect(useMessageStore.getState().activeToolCalls.size).toBe(0);
+        expect(useMessageStore.getState().messages.map(message => message.uuid)).toEqual(['q']);
+        expect(useSessionStore.getState().status).toBe('streaming');
+        const current = { sessionId, runId: 'new', sourceRunId: 'new' };
+        dispatch({ ...runtimeEnvelope({ ...current, eventId: '664' }), type: 'stream_delta', delta: 'A', messageId: 'a' });
+        dispatch({ ...runtimeEnvelope({ ...current, eventId: '663' }), type: 'stream_delta', delta: 'B', messageId: 'a' });
+        expect(useMessageStore.getState().streamingContent).toBe('AB');
     });
 
     test('v4 eventId is idempotent and child streams stay out of the root conversation', () => {

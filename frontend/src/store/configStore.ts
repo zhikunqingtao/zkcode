@@ -11,7 +11,7 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import { subscribeWithSelector } from 'zustand/middleware';
 import { broadcastMiddleware } from './broadcastMiddleware';
 import { DEFAULT_ACCENT_HEX } from '@/theme/accents';
-import type { ThemeConfig, SpaceshipFxConfig, InkHavocFxConfig, JellyFxConfig, OutputStyleDef, Config } from '@/types';
+import type { ThemeConfig, SpaceshipFxConfig, InkHavocFxConfig, JellyFxConfig, SceneFxConfig, OutputStyleDef, Config } from '@/types';
 
 export interface ConfigStoreState {
     // 状态
@@ -46,13 +46,15 @@ const DEFAULT_THEME: ThemeConfig = {
     spaceshipFx: defaultSpaceshipFx(),
     inkHavocFx: defaultInkHavocFx(),
     jellyFx: defaultJellyFx(),
+    spiderFx: { enabled: false },
+    galaxyFx: { enabled: false },
 };
 
 export const DEFAULT_MODEL = 'qwen3.8-max-0902';
 /** 旧 system 偏好按当前系统外观迁移一次；未知值回退浅色。 */
 export function normalizeThemeMode(mode: unknown): ThemeConfig['mode'] {
     if (mode === 'system' || mode === 'light' || mode === 'dark' || mode === 'glass' || mode === 'spaceship'
-        || mode === 'ink-havoc' || mode === 'ink-havoc-night' || mode === 'jelly') return mode;
+        || mode === 'ink-havoc' || mode === 'ink-havoc-night' || mode === 'jelly' || mode === 'spider' || mode === 'galaxy') return mode;
     if (mode === 'system' && typeof window !== 'undefined'
         && typeof window.matchMedia === 'function'
         && window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark';
@@ -121,6 +123,12 @@ export function normalizeJellyFx(value: unknown, base: JellyFxConfig = defaultJe
     };
 }
 
+export function normalizeSceneFx(value: unknown, base: SceneFxConfig = { enabled: false }): SceneFxConfig {
+    const update = value && typeof value === 'object' && !Array.isArray(value)
+        ? value as Partial<SceneFxConfig> : {};
+    return { enabled: typeof update.enabled === 'boolean' ? update.enabled : base.enabled };
+}
+
 export function normalizeTheme(value: unknown, base: ThemeConfig = DEFAULT_THEME): ThemeConfig {
     const raw = value && typeof value === 'object' && !Array.isArray(value) ? value as Partial<ThemeConfig> : {};
     // 字符串形式的 mode 先断言进联合类型，合法性由下方 normalizeThemeMode 白名单兜底
@@ -132,6 +140,8 @@ export function normalizeTheme(value: unknown, base: ThemeConfig = DEFAULT_THEME
         spaceshipFx: normalizeSpaceshipFx(raw.spaceshipFx, base.spaceshipFx ?? defaultSpaceshipFx()),
         inkHavocFx: normalizeInkHavocFx(raw.inkHavocFx, base.inkHavocFx ?? defaultInkHavocFx()),
         jellyFx: normalizeJellyFx(raw.jellyFx, base.jellyFx ?? defaultJellyFx()),
+        spiderFx: normalizeSceneFx(raw.spiderFx, base.spiderFx),
+        galaxyFx: normalizeSceneFx(raw.galaxyFx, base.galaxyFx),
     };
 }
 

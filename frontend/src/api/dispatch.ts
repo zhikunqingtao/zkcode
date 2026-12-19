@@ -14,7 +14,7 @@ import { openCommandPanel } from './commandPanels';
 import { isPermissionMode, WS_PROTOCOL_VERSION } from '@/types';
 import type { Message, MessageCompletePayload, ServerMessage, ServerMessagePayload, RuntimeServerEnvelope, PermissionRequest, TokenWarningPayload, ToolPermissionDeniedPayload, InteractionUpdatedPayload, InteractionTerminalPayload, RuntimeEventContext, RuntimeRunSnapshot, RuntimeTaskSnapshot, TaskState, Usage, PricingStatus } from '@/types';
 import type { ActivityData } from '@/types/apos';
-import { useMessageStore } from '@/store/messageStore';
+import { belongsToRun, useMessageStore } from '@/store/messageStore';
 import { useActivityStore } from '@/store/activityStore';
 import { useSessionStore } from '@/store/sessionStore';
 import { usePermissionStore } from '@/store/permissionStore';
@@ -44,6 +44,15 @@ const seenEventIds = new Set<string>();
 const seenEventOrder: string[] = [];
 const MAX_SEEN_EVENT_IDS = 20_000;
 const durableEventHighWaterBySession = new Map<string, number>();
+// Unlike the reconnect cursor, this is fixed for the lifetime of a binding.
+// A live event may arrive ahead of another event from the same Run.
+let boundSnapshotThrough = 0;
+const snapshotConversationTypes = new Set([
+    'task_boundary', 'system_message', 'assistant_segment_complete',
+    'stream_delta', 'thinking_delta', 'tool_use_start', 'tool_use_input',
+    'tool_use_progress', 'tool_result', 'message_complete', 'cost_update',
+    'run_input_applied', 'error',
+]);
 const completedCancellationRuns = new Set<string>();
 function cancellationKey(sessionId: string, runId: string): string { return `${sessionId}:${runId}`; }
 function completeCancellationNotice(sessionId: string, runId: string): void {
@@ -93,6 +102,15 @@ function isRootRuntimeEvent(context: RuntimeEventContext): boolean {
     return true;
 }
 
+/** A delayed completion or error can only close its own conversation stream. */
+function conversationTerminalPartition(context: RuntimeEventContext): string | null {
+    const owner = useMessageStore.getState().conversationPartitionKey;
+    if (context.runId && (owner.startsWith('run:') || owner.startsWith('sourceRun:'))) {
+        return belongsToRun(owner, context.runId) ? owner : null;
+    }
+    return runtimePartitionKey(context);
+}
+
 function acceptV4Event(data: Partial<ServerMessage>): boolean {
     const context = data.eventContext;
     const completeContext = context !== undefined
@@ -116,6 +134,12 @@ function acceptV4Event(data: Partial<ServerMessage>): boolean {
         });
         return false;
     }
+    // Traffic can race the bind response and be buffered locally before the
+    // server drains its pending queue. Controls and interaction ACKs are separate.
+    if (boundSnapshotThrough > 0 && context.sessionId === boundSessionId && context.runId
+            && data.type && snapshotConversationTypes.has(data.type)
+            && !(data.type === 'error' && data.requestId)
+            && /^[1-9]\d*$/.test(context.eventId) && Number(context.eventId) <= boundSnapshotThrough) return false;
     if (seenEventIds.has(context.eventId)) return false;
     seenEventIds.add(context.eventId);
     seenEventOrder.push(context.eventId);
@@ -275,6 +299,7 @@ function handleInteractionCreated(interaction: InteractionView): void {
 
 /** 标记会话已绑定 */
 export function markSessionBound(sessionId: string): void {
+    if (boundSessionId !== sessionId) boundSnapshotThrough = 0;
     boundSessionId = sessionId;
     notifySessionBinding();
     // 切换 Session 后不保留其他 Session 的前端 ACK；再次进入时由服务端 pending
@@ -298,6 +323,7 @@ export function resetBoundSession(): void {
     if (activeRecoveryId) finishBind(activeRecoveryId, false, false);
     usePermissionStore.getState().clearModeChange();
     boundSessionId = null;
+    boundSnapshotThrough = 0;
     notifySessionBinding();
     boundBindingEpoch = 0;
     boundBindRequestId = null;
@@ -477,7 +503,7 @@ const handlers: Record<string, (data: any) => void> = {
             content: d.content, usage: d.usage ?? EMPTY_USAGE, stopReason: d.stopReason ?? '',
         };
         if (message.type !== 'assistant' || !message.uuid || !Array.isArray(message.content)) return;
-        useMessageStore.getState().finalizeAssistantSegment(message, runtimePartitionKey(d.eventContext));
+        useMessageStore.getState().finalizeAssistantSegment(message, runtimePartitionKey(d.eventContext), true);
     },
     'system_message': d => {
         if (!isRootRuntimeEvent(d.eventContext) || d.message?.type !== 'system' || !d.message.uuid || typeof d.message.content !== 'string') return;
@@ -520,17 +546,17 @@ const handlers: Record<string, (data: any) => void> = {
     'stream_delta':       (d) => {
         if (!isRootRuntimeEvent(d.eventContext)) return;
         useMessageStore.getState().appendStreamDelta(
-            d.delta, runtimePartitionKey(d.eventContext));
+            d.delta, runtimePartitionKey(d.eventContext), true);
     },
     'thinking_delta':     (d) => {
         if (!isRootRuntimeEvent(d.eventContext)) return;
         useMessageStore.getState().appendThinkingDelta(
-            d.delta, runtimePartitionKey(d.eventContext));
+            d.delta, runtimePartitionKey(d.eventContext), true);
     },
     'tool_use_start':     (d) => {
         if (!isRootRuntimeEvent(d.eventContext)) return;
         useMessageStore.getState().startToolCall(
-            d.toolUseId, d.toolName, d.input, runtimePartitionKey(d.eventContext));
+            d.toolUseId, d.toolName, d.input, runtimePartitionKey(d.eventContext), true);
     },
     'tool_use_input':     (d) => {
         if (!isRootRuntimeEvent(d.eventContext)) return;
@@ -575,10 +601,12 @@ const handlers: Record<string, (data: any) => void> = {
         });
     },
     'run_input_applied':  (d: {
+        eventContext: RuntimeEventContext;
         requestId: string;
         text: string;
         appliedAt: number;
     }) => {
+        if (!isRootRuntimeEvent(d.eventContext)) return;
         const key = `run-input-${d.requestId}`;
         const messageStore = useMessageStore.getState();
         const alreadyApplied = messageStore.messages.some(
@@ -587,7 +615,7 @@ const handlers: Record<string, (data: any) => void> = {
         // 先结束当前 assistant 段，再插入 steering user 消息；Run 本身仍保持运行中。
         // 重连后可能重放同一 applied receipt；此时快照已含该 user 消息，
         // 不得再次封口随后正在生成的 assistant 段。
-        if (!alreadyApplied) messageStore.finalizeAssistantSegment();
+        if (!alreadyApplied) messageStore.finalizeAssistantSegment(runtimePartitionKey(d.eventContext));
         messageStore.addMessage({
             type: 'user',
             uuid: d.requestId,
@@ -1097,19 +1125,19 @@ function handleMessageComplete(
     // terminal state and result into taskStore/coordinatorStore.
     if (!rootEvent) return;
     if (context.sessionId && context.runId && data.stopReason !== 'tool_use') completeCancellationNotice(context.sessionId, context.runId);
-    const partitionKey = runtimePartitionKey(context);
+    const epoch = boundBindingEpoch;
     // 延迟 finalizeStream，确保最后的 stream_delta 已渲染
     queueMicrotask(() => {
         const currentSessionId = useSessionStore.getState().sessionId;
         const hasCommittedMessages = rootEvent && Array.isArray(data.committedMessages);
-        const sessionMatches = !data.sessionId || data.sessionId === currentSessionId;
-        // A late completion from a session the user has already left must never
-        // overwrite or reload the newly selected session.
-        if (hasCommittedMessages && !sessionMatches) return;
+        if (epoch !== boundBindingEpoch || (context.sessionId && context.sessionId !== currentSessionId)
+            || (data.sessionId && data.sessionId !== currentSessionId)) return;
+        const partitionKey = conversationTerminalPartition(context);
+        if (partitionKey === null) return;
         if (hasCommittedMessages && currentSessionId && context.runId) {
             useToolPresentationStore.getState().bindCommitted(currentSessionId, context.runId, data.committedMessages ?? []);
         }
-        const reconciled = hasCommittedMessages && sessionMatches
+        const reconciled = hasCommittedMessages
             ? useMessageStore.getState().reconcileCommittedRun(
                 data.replaceAfterMessageId ?? null,
                 data.committedMessages ?? [],
@@ -1120,7 +1148,9 @@ function handleMessageComplete(
                 recoverAuthoritativeSession(currentSessionId);
                 return;
             }
-            useMessageStore.getState().finalizeStream(data.usage, partitionKey);
+            useMessageStore.getState().finalizeStream(data.usage, partitionKey, {
+                endConversationRun: data.stopReason !== 'tool_use',
+            });
         }
         // ★ 回合结束时清除 token budget 状态
         if (rootEvent) useMessageStore.getState().clearTokenBudgetState();
@@ -1174,6 +1204,27 @@ function handleError(
     // Child failures are surfaced by agent_failed/task_update. Projecting the
     // same error here would insert a global system message into the root chat.
     if (!isRootRuntimeEvent(context)) return;
+    if (data.code === 'query_busy') {
+        useNotificationStore.getState().addNotification({
+            key: 'query-busy', level: 'warning', message: data.message, timeout: 8000,
+        });
+        // A direct refusal has no Run. Replace only the sender's optimistic
+        // transcript with a fresh snapshot. Never resend the rejected input.
+        // Older servers may instead broadcast the error on the active Run.
+        const session = context.sessionId;
+        const epoch = boundBindingEpoch;
+        if (session && !context.runId && epoch) {
+            void import('./stompClient').then(({ sendToServer }) => {
+                if (activeRecoveryId || boundBindingEpoch !== epoch || boundSessionId !== session
+                        || useSessionStore.getState().sessionId !== session) return;
+                return bindSessionAndWait(session, payload => sendToServer('/app/bind-session', payload))
+                    .then(restored => {
+                        if (!restored && !activeRecoveryId && boundBindingEpoch === epoch) bindingFailed();
+                    });
+            }).catch(bindingFailed);
+        }
+        return;
+    }
     if (data.code === 'CANCELLATION_PERSISTENCE_PENDING') {
         useNotificationStore.getState().addNotification({ key: `cancellation-pending:${context.runId ?? 'unknown'}`, level: 'warning', message: data.message, timeout: 0 });
         return;
@@ -1188,11 +1239,13 @@ function handleError(
         useMessageStore.getState().addMessage({ type: 'system', uuid: generateUUID(), timestamp: Date.now(), subtype: 'command_result', content: `命令执行失败：${data.message}`, errorCode: data.code, retryable: false });
         return;
     }
+    const partition = conversationTerminalPartition(context);
+    if (partition === null) return;
     if (data.errorCode) {
         useNotificationStore.getState().addNotification({ key: `provider-error-${data.errorCode}`, level: 'error', message: data.message, timeout: 0 });
     }
-    useMessageStore.getState().failAllRunningToolCalls(data.message);
-    useMessageStore.getState().finalizeAssistantSegment();
+    useMessageStore.getState().failAllRunningToolCalls(data.message, partition);
+    useMessageStore.getState().finalizeStream(EMPTY_USAGE, partition, { endConversationRun: true });
     useMessageStore.getState().addMessage({
         type: 'system',
         uuid: generateUUID(),
@@ -1365,7 +1418,9 @@ function handleSessionRestore(data: {
     useMessageStore.getState().restoreSessionSnapshot(
         data.messages,
         runCanHaveActiveTools ? (data.activeToolCalls ?? [])
-            .filter(call => !call.eventContext || isRootRuntimeEvent(call.eventContext))
+            .filter(call => !call.eventContext || (isRootRuntimeEvent(call.eventContext)
+                && (!call.eventContext.sessionId || call.eventContext.sessionId === data.metadata.sessionId)
+                && (!call.eventContext.runId || call.eventContext.runId === restoredRunId)))
             .map(call => ({
                 ...call,
                 runtimePartitionKey: call.eventContext
@@ -1402,6 +1457,8 @@ function handleSessionRestore(data: {
     usePermissionStore.getState().setPermissionMode(restoredPermissionMode);
     // session_restored 是服务端 bind-session 的确认；只有收到它才记为已绑定。
     markSessionBound(data.metadata.sessionId);
+    const snapshotSeq = data.snapshotEventSeq ?? 0;
+    boundSnapshotThrough = Number.isSafeInteger(snapshotSeq) ? snapshotSeq : 0;
     boundBindingEpoch = data.bindingEpoch;
     boundBindRequestId = data.bindRequestId;
 

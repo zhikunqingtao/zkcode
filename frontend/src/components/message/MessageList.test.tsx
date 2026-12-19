@@ -2,6 +2,9 @@
 
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { VirtuosoMockContext } from 'react-virtuoso';
+import { dispatch, resetBoundSession } from '@/api/dispatch';
+import { runtimeEnvelope } from '@/test/runtimeEnvelope';
 import type { ContentBlock, Message } from '@/types';
 import { useMessageStore } from '@/store/messageStore';
 import { useSessionStore } from '@/store/sessionStore';
@@ -37,6 +40,8 @@ function assistantMsg(uuid: string, timestamp: number): Message {
 
 beforeEach(() => {
     localStorage.clear();
+    resetBoundSession();
+    useMessageStore.getState().clearMessages();
     useMessageNavigationStore.setState({ pendingMessageId: null });
     useTurnViewStore.setState({ density: 'compact', expandOverrides: {} });
     useMessageStore.setState({
@@ -48,6 +53,72 @@ beforeEach(() => {
         steeringMessageIds: {},
     });
     useSessionStore.setState({ sessionId: 'sess-1', status: 'idle' });
+});
+
+it('renders only the v4 root reply before completion and swaps its DOM identity exactly once', async () => {
+    useTurnViewStore.setState({ density: 'detailed' });
+    useSessionStore.setState({ status: 'streaming' });
+    useMessageStore.setState({ messages: [userText('query', 1)] });
+    const root = { runId: 'r1', sourceRunId: 'r1', taskId: 'task', sourceTaskId: 'task' };
+    const first = { ...runtimeEnvelope(root), type: 'stream_delta' as const, messageId: 'temp', delta: '根回复' };
+    render(<VirtuosoMockContext.Provider value={{ viewportHeight: 800, itemHeight: 120 }}>
+        <MessageList />
+    </VirtuosoMockContext.Provider>);
+    act(() => {
+        dispatch({ ...runtimeEnvelope(root), type: 'thinking_delta', messageId: 'temp', delta: '推理' });
+        dispatch(first);
+        dispatch(first);
+        dispatch({ ...runtimeEnvelope({ ...root, sourceRunId: 'child' }), type: 'stream_delta', messageId: 'child', delta: '子任务' });
+        useMessageStore.getState().appendStreamDelta('其他分区', 'sourceRun:other');
+    });
+    const live = await screen.findByText('根回复');
+    const state = useMessageStore.getState();
+    expect(state.thinkingContent).toBe('推理');
+    expect(live.closest('[data-galaxy-streaming="true"]')).not.toBeNull();
+    expect(live.closest('[data-message-uuid]')).toHaveAttribute('data-message-uuid', state.streamingMessageId!);
+    expect(screen.queryByText(/子任务|其他分区/)).toBeNull();
+    act(() => {
+        dispatch({ ...runtimeEnvelope(root), type: 'stream_delta', messageId: 'temp', delta: '全文' });
+        useMessageStore.getState().finalizeAssistantSegment('sourceRun:other');
+    });
+    expect(await screen.findByText('根回复全文')).toBeVisible();
+    act(() => {
+        dispatch({ ...runtimeEnvelope(root), type: 'assistant_segment_complete', messageId: 'durable',
+            content: [{ type: 'text', text: '根回复全文' }] });
+    });
+    const sealed = await screen.findByText('根回复全文');
+    expect(sealed.closest('[data-message-uuid]')).toHaveAttribute('data-message-uuid', 'durable');
+    expect(screen.queryByText('其他分区')).toBeNull();
+    expect(document.querySelector('[data-galaxy-streaming="true"]')).toBeNull();
+});
+
+describe('MessageList 工具与后续回复', () => {
+    it('shows one tool and streams the next reply after the native segment-before-start sequence', async () => {
+        useTurnViewStore.setState({ density: 'detailed' });
+        useSessionStore.setState({ status: 'streaming' });
+        useMessageStore.setState({ messages: [userText('query', 1)] });
+        const root = { runId: 'run', sourceRunId: 'run', taskId: 'task', sourceTaskId: 'task' };
+        const tool = { toolUseId: 'read-1', toolName: 'Read', input: { file_path: 'example.txt' } };
+        const actor = { ...root, toolUseId: tool.toolUseId };
+        render(<VirtuosoMockContext.Provider value={{ viewportHeight: 800, itemHeight: 120 }}>
+            <MessageList />
+        </VirtuosoMockContext.Provider>);
+        act(() => {
+            dispatch({ ...runtimeEnvelope(root), type: 'assistant_segment_complete', messageId: 'segment',
+                content: [{ type: 'tool_use', ...tool }], stopReason: 'tool_use' });
+            dispatch({ ...runtimeEnvelope(actor), type: 'tool_use_start', ...tool, input: {} });
+            dispatch({ ...runtimeEnvelope(actor), type: 'tool_use_input', ...tool });
+        });
+        expect(await screen.findAllByText('Read')).toHaveLength(1);
+        act(() => {
+            dispatch({ ...runtimeEnvelope(actor), type: 'tool_result', toolUseId: tool.toolUseId, content: 'done', isError: false });
+            dispatch({ ...runtimeEnvelope(root), type: 'stream_delta', messageId: 'answer', delta: '工具后的正文' });
+        });
+        expect(await screen.findByText('工具后的正文')).toBeVisible();
+        expect(useMessageStore.getState().messages[1]).toMatchObject({
+            uuid: 'segment', content: [{ ...tool, result: { content: 'done' } }],
+        });
+    });
 });
 
 describe('MessageList 详细档导航', () => {

@@ -516,11 +516,23 @@ fn validate_model_options(
                 Err(error)
             }
         })?;
-    let thinking = request
+    let mut thinking = request
         .thinking
         .as_deref()
         .map(parse_thinking_mode)
         .transpose()?;
+    let registry = state.providers.load();
+    // Keep the service's disabled + effort guard for switchable models. On
+    // mandatory-thinking routes the adapter already enables reasoning, so
+    // validate and execute that same mode before saving a model preference.
+    if thinking == Some(zk_llm::ThinkingMode::Disabled)
+        && request.effort.is_some()
+        && registry
+            .resolve_provider(&model)
+            .is_some_and(|provider| zk_llm::request_options::kimi_always_thinks(provider, &model))
+    {
+        thinking = Some(zk_llm::ThinkingMode::Enabled);
+    }
     if thinking.is_some_and(zk_llm::ThinkingMode::requires_support)
         && !zk_llm::capabilities_for(&model).supports_thinking
     {
@@ -529,7 +541,6 @@ fn validate_model_options(
             "The selected model does not support the requested thinking mode",
         ));
     }
-    let registry = state.providers.load();
     let mut option_check = zk_llm::ChatRequest::new(&model);
     option_check.thinking =
         thinking.unwrap_or(if zk_llm::capabilities_for(&model).supports_thinking {

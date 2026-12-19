@@ -49,9 +49,10 @@ const CodeBlock: React.FC<CodeBlockProps> = ({
     // configStore 订阅保证主题切换即时重渲染
     const themeMode = useConfigStore(s => s.theme.mode);
     const syntaxStyle = resolveZkSyntaxStyle(themeMode);
-    // 深区代码块（ink 双主题 / jelly 黑巧丝绒）：块内使用本地色域，标题、控件和纯文本
+    // 专属皮肤代码块：块内使用本地色域，标题、控件和纯文本
     // 一并跟随代码块自身背景（黑巧底上不能继承外层深色文字，否则不可读）
-    const deepCodeTheme = themeMode === 'ink-havoc' || themeMode === 'ink-havoc-night' || themeMode === 'jelly';
+    const deepCodeTheme = themeMode === 'ink-havoc' || themeMode === 'ink-havoc-night' || themeMode === 'jelly'
+        || themeMode === 'spider' || themeMode === 'galaxy';
     const inkColors = deepCodeTheme ? {
         '--code-ink-text': syntaxStyle['pre[class*="language-"]'].color,
         '--code-ink-muted': syntaxStyle.comment.color,
@@ -87,7 +88,7 @@ const CodeBlock: React.FC<CodeBlockProps> = ({
     }, [highlightLines]);
 
     return (
-        <div className="code-block relative rounded-[10px] border border-hairline bg-sunken2 overflow-hidden" style={inkColors}>
+        <div data-spider-exclude="code-block" className="code-block relative rounded-[10px] border border-hairline bg-sunken2 overflow-hidden" style={inkColors}>
             {/* Header：文件名或语言 + 复制 */}
             <div className="flex items-center gap-2 border-b border-hairline px-3 py-1.5">
                 <span className={`min-w-0 flex-1 truncate font-mono text-[13px] ${deepCodeTheme ? 'text-[color:var(--code-ink-muted)]' : 'text-t3'}`}>

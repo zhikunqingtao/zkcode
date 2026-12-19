@@ -323,7 +323,7 @@ async fn http_error_status_maps_to_classified_error_and_terminates() {
 // ═══════════ Fixture 9：网络错误注入 → Error 事件 + 流终止 ═══════════
 
 #[tokio::test]
-async fn network_error_yields_single_retryable_error_event() {
+async fn network_error_during_generation_yields_one_terminal_error() {
     let source = futures::stream::iter(vec![
         Ok(Bytes::from_static(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"partial \"}}]}\n\n",
@@ -343,13 +343,14 @@ async fn network_error_yields_single_retryable_error_event() {
                 text: "partial ".into()
             },
             ProviderEvent::Error {
-                error: ProviderError::Network {
+                error: ProviderError::Stream {
+                    code: "INTERRUPTED_CHAT_STREAM".into(),
                     message: "connection reset by peer".into()
                 },
             },
         ]
     );
-    assert!(matches!(&events[1], ProviderEvent::Error { error } if error.is_retryable()));
+    assert!(matches!(&events[1], ProviderEvent::Error { error } if !error.is_retryable()));
 }
 
 // ═══════════ Fixture 10：流耗尽无 [DONE] 仍正常终止（旧 Java 容错语义） ═══════════
@@ -452,8 +453,9 @@ async fn slow_consumer_with_delay_preserves_sequence() {
 
 fn incomplete_error() -> ProviderEvent {
     ProviderEvent::Error {
-        error: ProviderError::Network {
-            message: "INCOMPLETE_CHAT_STREAM: finish_reason missing".into(),
+        error: ProviderError::Stream {
+            code: "INCOMPLETE_CHAT_STREAM".into(),
+            message: "finish_reason missing".into(),
         },
     }
 }

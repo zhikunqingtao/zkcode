@@ -9,16 +9,15 @@
 //! # 路由规则
 //!
 //! 1. `model` 命中 [`ProviderRegistry::model_owner`] → 该 provider；
-//! 2. 未命中（未知模型 / Phase 1 单 provider 回退）→ 默认模型归属 provider，
-//!    再退化为首个注册 provider（[`ProviderRegistry::resolve_provider`]）——
-//!    保住「仅配 `ZK_LLM_BASE_URL` + `ZK_LLM_API_KEY`」时的 S9 行为不变；
+//! 2. 未命中 → 只在旧版单一 provider 且无模型清单时透传自定义模型。
+//!    已声明清单时，过期 ID 不能借默认模型归属访问其他 provider；
 //! 3. 熔断 `Degraded` 的候选在存在其他候选时被跳过；**全部降级则 fail-open**
 //!    （宁可打一次可能失败的请求，也不凭空拒绝用户对话）。
 //!
 //! # 模型降级链（`ZK_MODEL_FALLBACK_CHAIN`）
 //!
-//! 链是**模型**序列（如 `kimi-k3:qwen3.8-max-0902:deepseek-chat`）。候选序 =
-//! 请求模型 + 链中其后继（请求模型不在链中时接整条链），去重后截断到
+//! 链是**模型**序列（如 `kimi-k3.1-pro-highspeed:qwen3.8-max-0902:deepseek-chat`）。候选序 =
+//! 请求模型 + 可路由的后继（请求模型不在链中时从头查找），去重后截断到
 //! [`MAX_FALLBACK_DEPTH`]。降级触发条件（三者同时成立）：
 //!
 //! - 错误可重试（[`crate::error::ProviderError::is_retryable`]：429 / 5xx /
@@ -86,6 +85,30 @@ pub const UNKNOWN_PROVIDER_CONCURRENCY: usize = 2;
 /// a final durable reconciliation of any call which is still `started`.
 const COMPLETION_PERSIST_ATTEMPTS: usize = 4;
 const COMPLETION_RETRY_DELAYS_MS: [u64; COMPLETION_PERSIST_ATTEMPTS - 1] = [10, 25, 50];
+
+tokio::task_local! {
+    // Diagnostic attribution only. The ledger remains the sole allocator and owner.
+    static PHYSICAL_CALL_ID: Option<Arc<str>>;
+}
+
+pub(crate) fn diagnostic_call_id() -> Option<Arc<str>> {
+    PHYSICAL_CALL_ID.try_with(Clone::clone).ok().flatten()
+}
+
+fn attributed_provider_stream(
+    provider: &dyn ChatProvider,
+    request: ChatRequest,
+    cancel: CancellationToken,
+    call_id: Option<&str>,
+) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+    let call_id = call_id.map(Arc::<str>::from);
+    let mut stream =
+        PHYSICAL_CALL_ID.sync_scope(call_id.clone(), || provider.chat_stream(request, cancel))?;
+    Ok(futures::stream::poll_fn(move |cx| {
+        PHYSICAL_CALL_ID.sync_scope(call_id.clone(), || stream.as_mut().poll_next(cx))
+    })
+    .boxed())
+}
 
 /// Observer persistence must outlive short-lived caller runtimes (notably the
 /// current-thread runtime used by summarization). A single process-lifetime
@@ -423,14 +446,13 @@ impl ProviderRegistry {
         self.model_index.get(model).map(String::as_str)
     }
 
-    /// 模型的路由归属（严格命中 → 默认模型归属 → 首个注册 provider）。
+    /// 声明了模型目录时严格匹配。旧式单网关无目录时保留自定义模型透传。
     #[must_use]
     pub fn resolve_provider(&self, model: &str) -> Option<&str> {
-        if let Some(name) = self.model_owner(model) {
-            return Some(name);
+        if self.model_order.is_empty() && self.order.len() == 1 && !model.trim().is_empty() {
+            return Some(self.order[0].as_str());
         }
-        self.model_owner(self.effective_default_model())
-            .or_else(|| self.order.first().map(String::as_str))
+        self.model_owner(model)
     }
 
     /// 某 provider 的熔断器（诊断 / 单测入口）。
@@ -445,7 +467,7 @@ impl ProviderRegistry {
         self.providers.get(name).map(|slot| slot.breaker.state())
     }
 
-    /// 候选模型序（请求模型 + 降级链后继，去重截断到 [`MAX_FALLBACK_DEPTH`]）。
+    /// 候选模型序（请求模型 + 可路由的降级链后继，去重截断到 [`MAX_FALLBACK_DEPTH`]）。
     #[must_use]
     pub fn candidate_models(&self, model: &str) -> Vec<String> {
         let mut models = vec![model.to_owned()];
@@ -458,7 +480,8 @@ impl ProviderRegistry {
             if models.len() >= MAX_FALLBACK_DEPTH {
                 break;
             }
-            if !models.contains(next) {
+            // Check before taking a slot so stale IDs cannot crowd out a valid fallback.
+            if self.resolve_provider(next).is_some() && !models.contains(next) {
                 models.push(next.clone());
             }
         }
@@ -468,8 +491,7 @@ impl ProviderRegistry {
     /// Resolve an explicit request chain without changing the global defaults.
     ///
     /// # Errors
-    /// Explicit fallback models must be registered; typos never inherit the
-    /// legacy unknown-primary-model fallback to the first provider.
+    /// Explicit fallback models must be registered, even on a legacy gateway.
     pub fn request_candidate_models(
         &self,
         request: &ChatRequest,
@@ -658,10 +680,12 @@ impl Candidate {
             )
         } else {
             (
-                Some(
-                    self.provider
-                        .chat_stream(physical_request, cancel.clone())?,
-                ),
+                Some(attributed_provider_stream(
+                    self.provider.as_ref(),
+                    physical_request,
+                    cancel.clone(),
+                    call_id.as_deref(),
+                )?),
                 None,
             )
         };
@@ -778,10 +802,12 @@ impl Attempt {
         }
         if let Some(pending) = self.pending_provider_start.take() {
             self.stream = Some(
-                match pending
-                    .provider
-                    .chat_stream(pending.request, pending.cancel)
-                {
+                match attributed_provider_stream(
+                    pending.provider.as_ref(),
+                    pending.request,
+                    pending.cancel,
+                    self.call_id.as_deref(),
+                ) {
                     Ok(stream) => stream,
                     Err(error) => {
                         futures::stream::once(async move { ProviderEvent::Error { error } }).boxed()
@@ -1680,6 +1706,90 @@ mod tests {
     use crate::secret::{ApiKey, ApiKeyRing};
     use tokio::sync::Notify;
 
+    type ScopeObservation = (String, &'static str, Option<Arc<str>>);
+
+    #[derive(Default)]
+    struct DiagnosticScopeProbe {
+        seen: Arc<Mutex<Vec<ScopeObservation>>>,
+    }
+
+    impl ChatProvider for DiagnosticScopeProbe {
+        fn provider_name(&self) -> &'static str {
+            "scope-fixture"
+        }
+
+        fn chat_stream(
+            &self,
+            request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+            let run_id = request
+                .execution
+                .map_or_else(|| "unobserved".into(), |owner| owner.run_id);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((run_id.clone(), "construct", diagnostic_call_id()));
+            let seen = self.seen.clone();
+            Ok(futures::stream::once(async move {
+                seen.lock()
+                    .unwrap()
+                    .push((run_id.clone(), "poll", diagnostic_call_id()));
+                tokio::task::yield_now().await;
+                seen.lock()
+                    .unwrap()
+                    .push((run_id, "resume", diagnostic_call_id()));
+                ProviderEvent::Finish {
+                    finish_reason: FinishReason::EndTurn,
+                    usage: None,
+                }
+            })
+            .boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn physical_call_diagnostic_scope_covers_constructor_and_each_poll_without_leaking() {
+        let provider = Arc::new(DiagnosticScopeProbe::default());
+        let mut registry = ProviderRegistry::new();
+        registry.register(
+            "scope-fixture",
+            provider.clone(),
+            vec!["scope-model".into()],
+        );
+        let observer = Arc::new(RecordingCallObserver::default());
+        let request = |run| {
+            ChatRequest::new("scope-model").with_execution(
+                LlmExecutionAttribution::new(run, run, "conversation"),
+                observer.clone(),
+            )
+        };
+        let first = registry
+            .chat_stream(request("first"), CancellationToken::new())
+            .unwrap();
+        let second = registry
+            .chat_stream(request("second"), CancellationToken::new())
+            .unwrap();
+        let _ = tokio::join!(first.collect::<Vec<_>>(), second.collect::<Vec<_>>());
+        let _ = registry
+            .chat_stream(ChatRequest::new("scope-model"), CancellationToken::new())
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let started = observer.started.lock().unwrap();
+        assert_eq!(started.len(), 2);
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 9);
+        for (run, _, id) in seen.iter() {
+            let expected = started
+                .iter()
+                .find(|call| call.attribution.run_id == *run)
+                .map(|call| call.call_id.as_str());
+            assert_eq!(id.as_deref(), expected);
+        }
+        assert!(diagnostic_call_id().is_none());
+    }
+
     /// 脚本化 provider：按固定事件序回放，并记录每次请求的模型。
     struct ScriptedProvider {
         name: String,
@@ -2180,7 +2290,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_provider_falls_back_to_default_model_owner_then_first() {
+    fn unregistered_primary_cannot_borrow_default_or_first_provider() {
         let mut registry = ProviderRegistry::new();
         registry.register(
             "moonshot",
@@ -2192,24 +2302,30 @@ mod tests {
             Arc::new(ScriptedProvider::new("dashscope", Vec::new())),
             vec!["qwen3.8-max-0902".into()],
         );
-        // 默认模型归属者接管未知模型。
         let registry = registry.with_default_model("qwen3.8-max-0902");
-        assert_eq!(registry.resolve_provider("nope"), Some("dashscope"));
-        // 默认模型也未注册时退到首个注册 provider。
+        assert_eq!(registry.resolve_provider("nope"), None);
+        assert_eq!(registry.resolve_provider("kimi-k3"), Some("moonshot"));
+        assert!(registry.isolated_provider("dashscope", "k3").is_none());
         let registry = registry.with_default_model("not-registered");
-        assert_eq!(registry.resolve_provider("nope"), Some("moonshot"));
+        assert_eq!(registry.resolve_provider("nope"), None);
+        assert_eq!(registry.effective_default_model(), "kimi-k3");
         // 空注册表无从路由。
         assert_eq!(ProviderRegistry::new().resolve_provider("any"), None);
     }
 
     #[test]
     fn candidate_models_follow_chain_suffix_and_depth_cap() {
-        let registry = ProviderRegistry::new().with_fallback_chain(vec![
+        let mut registry = ProviderRegistry::new().with_fallback_chain(vec![
             "kimi-k3".into(),
             "qwen3.8-max-0902".into(),
             "deepseek-chat".into(),
             "glm-5.3".into(),
         ]);
+        registry.register(
+            "fixture",
+            Arc::new(ScriptedProvider::new("fixture", text_then_finish("ok"))),
+            registry.fallback_chain().to_vec(),
+        );
         // 请求模型在链中 → 取其后继（含自身共 MAX_FALLBACK_DEPTH 个）。
         assert_eq!(
             registry.candidate_models("kimi-k3"),
@@ -2228,6 +2344,66 @@ mod tests {
         assert_eq!(
             ProviderRegistry::new().candidate_models("kimi-k3"),
             ["kimi-k3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_global_fallbacks_never_reach_the_default_provider() {
+        let default = ScriptedProvider::new("deepseek", text_then_finish("wrong provider"));
+        let seen = default.seen_models.clone();
+        let primary = ScriptedProvider::new("zhipu", vec![error_event(503)]);
+        let fallback = ScriptedProvider::new("dashscope", text_then_finish("ok"));
+        let fallback_seen = fallback.seen_models.clone();
+        let mut registry = ProviderRegistry::new()
+            .with_default_model("deepseek-chat")
+            .with_retry_policy(RetryPolicy::immediate(1))
+            .with_fallback_chain(vec![
+                "kimi-k3".into(),
+                "k3".into(),
+                "qwen3.8-max-0902".into(),
+            ]);
+        registry.register("deepseek", Arc::new(default), vec!["deepseek-chat".into()]);
+        registry.register("zhipu", Arc::new(primary), vec!["glm-5.3".into()]);
+        registry.register(
+            "moonshot",
+            Arc::new(ScriptedProvider::new("moonshot", vec![])),
+            vec!["kimi-k3.1-pro".into()],
+        );
+        assert_eq!(registry.candidate_models("glm-5.3"), ["glm-5.3"]);
+        for stale in ["kimi-k3", "k3", "k3.1-pro"] {
+            assert!(registry.isolated_provider("deepseek", stale).is_none());
+            assert!(matches!(
+                drain(&registry, stale).await,
+                Err(ProviderError::Config { .. })
+            ));
+        }
+        registry.register(
+            "dashscope",
+            Arc::new(fallback),
+            vec!["qwen3.8-max-0902".into()],
+        );
+        let mut explicit = ChatRequest::new("glm-5.3").with_thinking(crate::ThinkingMode::Enabled);
+        let events: Vec<_> = registry
+            .chat_stream(explicit.clone(), CancellationToken::new())
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(events.last(), Some(ProviderEvent::Finish { .. })));
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(
+            fallback_seen.lock().unwrap().as_slice(),
+            ["qwen3.8-max-0902"]
+        );
+
+        explicit.fallback_models = Some(vec!["kimi-k3".into()]);
+        assert!(matches!(
+            registry.request_candidate_models(&explicit),
+            Err(ProviderError::Preflight { .. })
+        ));
+        explicit.fallback_models = Some(vec![]);
+        assert_eq!(
+            registry.request_candidate_models(&explicit).unwrap(),
+            ["glm-5.3"]
         );
     }
 
@@ -2352,6 +2528,25 @@ mod tests {
             assert_eq!(finished[0].status, LlmCallStatus::Failed);
             assert_eq!(finished[0].usage, expected_usage);
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_single_gateway_preserves_configured_global_fallback() {
+        let gateway = SequencedProvider::new(
+            "openai-compat",
+            vec![vec![error_event(503)], text_then_finish("ok")],
+        );
+        let seen = gateway.seen_models.clone();
+        let mut registry = ProviderRegistry::new()
+            .with_retry_policy(RetryPolicy::none())
+            .with_fallback_chain(vec!["custom-main".into(), "custom-backup".into()]);
+        registry.register("openai-compat", Arc::new(gateway), Vec::new());
+        let events = drain(&registry, "custom-main").await.unwrap();
+        assert!(matches!(events.last(), Some(ProviderEvent::Finish { .. })));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["custom-main", "custom-backup"]
+        );
     }
 
     #[tokio::test]

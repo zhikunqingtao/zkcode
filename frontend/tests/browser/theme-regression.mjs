@@ -73,18 +73,57 @@ async function readColors(locator) {
             return [r, g, b, a / 255];
         };
         const over = (fg, bg) => fg.slice(0, 3).map((v, i) => v * fg[3] + bg[i] * (1 - fg[3]));
+        const bounds = colors => [
+            [0, 1, 2].map(i => Math.min(...colors.map(color => color[i]))),
+            [0, 1, 2].map(i => Math.max(...colors.map(color => color[i]))),
+        ];
+        const backgroundLayers = image => {
+            const layers = [];
+            let start = 0, depth = 0;
+            for (let i = 0; i < image.length; i++) {
+                if (image[i] === '(') depth++;
+                if (image[i] === ')') depth--;
+                if (image[i] === ',' && depth === 0) { layers.push(image.slice(start, i)); start = i + 1; }
+            }
+            layers.push(image.slice(start));
+            return layers;
+        };
         const luminance = rgb => rgb.map(v => v / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4)
             .reduce((sum, v, i) => sum + v * [.2126, .7152, .0722][i], 0);
         return elements.map(el => {
             const ancestors = [];
             for (let node = el; node; node = node.parentElement) ancestors.unshift(node);
-            let bg = [255, 255, 255];
-            for (const node of ancestors) bg = over(rgba(getComputedStyle(node).backgroundColor), bg);
+            let backgrounds = [[255, 255, 255]];
+            for (const node of ancestors) {
+                const nodeStyle = getComputedStyle(node);
+                backgrounds = backgrounds.map(bg => over(rgba(nodeStyle.backgroundColor), bg));
+                // Gradient skins use a transparent background-color. Bound all
+                // computed colour stops instead of mistaking their painted dark
+                // surfaces for the white canvas below. Channel bounds are
+                // conservative across interpolation and layered transparency.
+                for (const layer of backgroundLayers(nodeStyle.backgroundImage).reverse()) {
+                    if (!/gradient\(/.test(layer)) continue;
+                    const stops = [...layer.matchAll(/(?:rgba?|color|oklch|oklab|lab|lch)\([^()]*\)/g)].map(match => rgba(match[0]));
+                    if (!stops.length) throw new Error(`Unsupported gradient colour: ${layer}`);
+                    const [low, high] = bounds(stops);
+                    const alphas = [Math.min(...stops.map(color => color[3])), Math.max(...stops.map(color => color[3]))];
+                    backgrounds = bounds(backgrounds.flatMap(bg => [low, high].flatMap(color => alphas.map(alpha => over([...color, alpha], bg)))));
+                }
+            }
             const style = getComputedStyle(el);
-            const fg = over(rgba(style.color), bg);
-            const a = luminance(fg), b = luminance(bg);
-            return { text: el.textContent?.slice(0, 45), foreground: fg, background: bg,
-                ratio: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) };
+            const samples = backgrounds.map(bg => {
+                const fg = over(rgba(style.color), bg);
+                const a = luminance(fg), b = luminance(bg);
+                return { text: el.textContent?.slice(0, 45), foreground: fg, background: bg,
+                    ratio: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) };
+            });
+            // A foreground luminance inside the possible background interval
+            // has an unreadable crossing even if both endpoints look readable.
+            const differences = samples.map(sample => luminance(sample.foreground) - luminance(sample.background));
+            if (Math.min(...differences) <= 0 && Math.max(...differences) >= 0) {
+                return { ...samples[0], ratio: 1 };
+            }
+            return samples.reduce((worst, sample) => sample.ratio < worst.ratio ? sample : worst);
         });
     });
 }
@@ -121,12 +160,15 @@ try {
             if (/\/api\/|\/ws\//.test(route.request().url())) businessRequests.push(route.request().url());
             return route.abort();
         });
-        await page.setContent(`<html><head><style>${css}</style></head><body><div id="root"></div></body></html>`);
+        // Match index.html's standards mode: quirks mode gives tables a different
+        // colour-inheritance path and can retain the preceding theme's text colour.
+        await page.setContent(`<!DOCTYPE html><html><head><style>${css}</style></head><body><div id="root"></div></body></html>`);
+        assert.equal(await page.evaluate(() => document.compatMode), 'CSS1Compat');
         await page.addScriptTag({ content: bundle.outputFiles[0].text });
         for (const [mode, rich] of [
             ['ink-havoc', true], ['ink-havoc', false], ['ink-havoc-night', true], ['ink-havoc-night', false],
             ['light', false], ['dark', false], ['glass', false], ['spaceship', false],
-            ['jelly', true], ['jelly', false],
+            ['jelly', true], ['jelly', false], ['spider', false], ['galaxy', false],
         ]) {
             const label = `${mode}-${rich ? 'rich' : 'calm'}-${width}`;
             try {
@@ -137,7 +179,7 @@ try {
                 await expect(page.locator('#diagram [role="region"] svg')).toBeVisible();
                 await expect(page.locator('#error')).toContainText('Mermaid 渲染失败');
                 await expect(page.locator('#loading')).toContainText('Mermaid 图表加载中');
-                if (mode.startsWith('ink-') || mode === 'jelly') {
+                if (mode.startsWith('ink-') || ['jelly', 'spider', 'galaxy'].includes(mode)) {
                     await sameCodeColors(page, '#short', '#standalone-short');
                     await sameCodeColors(page, '#long', '#standalone-long');
                     for (const selector of ['#prose .text-block > p', '#prose a', '#prose code', '#table th', '#table td',
@@ -198,10 +240,10 @@ try {
                 }
                 await page.locator('#long button', { hasText: 'Enable highlighting' }).click();
                 await expect(page.locator('#long .react-syntax-highlighter-line-number')).toHaveCount(100);
-                if (mode.startsWith('ink-') || mode === 'jelly') await readable(page, '#long .token, #long .react-syntax-highlighter-line-number');
+                if (mode.startsWith('ink-') || ['jelly', 'spider', 'galaxy'].includes(mode)) await readable(page, '#long .token, #long .react-syntax-highlighter-line-number');
                 await page.locator('#long button[aria-label="Copy code"]').click();
                 assert.ok((await page.evaluate(() => window.copiedText)).startsWith('// A readable explanation'));
-                if (mode.startsWith('ink-') || mode === 'jelly') await readable(page, '#long .lucide-check', 3);
+                if (mode.startsWith('ink-') || ['jelly', 'spider', 'galaxy'].includes(mode)) await readable(page, '#long .lucide-check', 3);
                 await page.locator('#diagram button[title="复制 SVG"]').click();
                 assert.ok((await page.evaluate(() => window.copiedText)).includes('<svg'));
                 const download = page.waitForEvent('download');
@@ -215,7 +257,7 @@ try {
                 const box = await overlay.boundingBox();
                 assert.ok(box && box.x === 0 && box.y === 0 && box.width === width && box.height === 900,
                     `${label}: image preview does not fill the viewport`);
-                if (mode.startsWith('ink-') || mode === 'jelly') {
+                if (mode.startsWith('ink-') || ['jelly', 'spider', 'galaxy'].includes(mode)) {
                     await readable(page, '[aria-label="Close zoom"], [aria-label="Copy image"]', 3);
                 }
                 const previousCopies = await page.evaluate(() => window.copiedImages);
@@ -235,7 +277,7 @@ try {
         }
         await context.close();
     }
-    console.log(`Theme regression passed: 20 scenarios, ${assertions} color/isolation assertions; no business requests.`);
+    console.log(`Theme regression passed: 24 scenarios, ${assertions} color/isolation assertions; no business requests.`);
 } finally {
     try { await browser.close(); } finally { esbuild.stop(); }
 }

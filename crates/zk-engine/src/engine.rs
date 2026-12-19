@@ -4366,14 +4366,39 @@ impl Engine {
     /// run 并推送 `interrupt_ack`；其余 14 类上行 Phase 2.3+ 接管，当前仅
     /// debug 记录。
     pub fn handle_client_message(self: &Arc<Self>, session_id: &str, message: ClientMessage) {
+        if let Some(rejection) = self.try_handle_client_message(session_id, message) {
+            let sink = Arc::clone(&self.sink);
+            let session_id = session_id.to_owned();
+            drop(tokio::spawn(async move {
+                sink.push(&session_id, rejection).await;
+            }));
+        }
+    }
+
+    /// Reserve before spawning. A rejected submission belongs to its sender,
+    /// never to the Run which already owns the session.
+    #[must_use]
+    pub fn try_handle_client_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        message: ClientMessage,
+    ) -> Option<ServerMessage> {
         match message {
             ClientMessage::UserMessage {
                 text,
                 attachments,
                 references,
             } => {
-                drop(tokio::spawn(Arc::clone(self).run_user_content(
-                    session_id.to_owned(),
+                let Some(lease) = self.reserve_conversation(session_id) else {
+                    return Some(ServerMessage::Error {
+                        request_id: None,
+                        code: "query_busy".into(),
+                        message: QUERY_BUSY_MESSAGE.into(),
+                        retryable: false,
+                    });
+                };
+                drop(tokio::spawn(Arc::clone(self).run_reserved_user_content(
+                    lease,
                     UserContentInput {
                         text,
                         attachments: attachments.unwrap_or_default(),
@@ -4412,6 +4437,7 @@ impl Engine {
                 );
             }
         }
+        None
     }
 
     async fn enqueue_steering(
@@ -4741,18 +4767,7 @@ impl Engine {
     /// busy 语义对齐旧 handleUserMessage：同会话已有进行中 run 时立即回
     /// `query_busy`（retryable=false），不排队不抢占。
     pub async fn run_user_message(self: Arc<Self>, session_id: String, text: String) {
-        Box::pin(self.run_user_content(
-            session_id,
-            UserContentInput {
-                text,
-                ..UserContentInput::default()
-            },
-        ))
-        .await;
-    }
-
-    async fn run_user_content(self: Arc<Self>, session_id: String, input: UserContentInput) {
-        let Some((guard, run)) = self.try_begin_run(&session_id) else {
+        let Some(lease) = self.reserve_conversation(&session_id) else {
             self.push_error(
                 &session_id,
                 "query_busy",
@@ -4762,14 +4777,28 @@ impl Engine {
             .await;
             return;
         };
+        Box::pin(self.run_reserved_user_content(
+            lease,
+            UserContentInput {
+                text,
+                ..UserContentInput::default()
+            },
+        ))
+        .await;
+    }
+
+    async fn run_reserved_user_content(
+        self: Arc<Self>,
+        lease: ConversationLease,
+        input: UserContentInput,
+    ) {
         self.with_cancellation_notice(
-            &session_id,
-            &run,
-            Box::pin(self.execute_turns(&session_id, input, &run)),
+            &lease.session_id,
+            &lease.run,
+            Box::pin(self.execute_turns(&lease.session_id, input, &lease.run)),
         )
         .await;
-        // 槽位守卫显式活到 run 终点（含内部提前 return 的全部路径）。
-        drop(guard);
+        drop(lease);
     }
 
     /// Reserve the same slot as a query while a local command changes session files.

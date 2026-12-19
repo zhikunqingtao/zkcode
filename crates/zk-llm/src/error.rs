@@ -35,15 +35,15 @@ pub enum ProviderError {
         /// 是否可重试（429 / 5xx 为 `true`）。
         retryable: bool,
     },
-    /// Provider-declared stream failure, distinct from an HTTP response status.
+    /// Stream failure declared by the provider or detected by the protocol adapter.
     #[error("provider stream error ({code}): {message}")]
     Stream {
-        /// Exact provider error code; unknown codes never imply retryability.
+        /// Provider or adapter code; unknown codes never imply retryability.
         code: String,
         /// Bounded provider diagnostic.
         message: String,
     },
-    /// 网络层错误：连接失败、连接超时、读超时、流中断。
+    /// 通用网络层错误。Chat Completions 适配器将无法排除已发送的中断转为 Stream。
     ///
     /// 恒为可重试（对齐旧 Java：`OkHttp` `IOException` → `retryable = true`）。
     #[error("provider network error: {message}")]

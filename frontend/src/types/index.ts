@@ -685,8 +685,13 @@ export interface JellyFxConfig {
     motion: 'full' | 'reduced' | 'off';
 }
 
+/** Optional decorative graphics. Disabled unless explicitly enabled. */
+export interface SceneFxConfig {
+    enabled: boolean;
+}
+
 export interface ThemeConfig {
-    mode: 'system' | 'light' | 'dark' | 'glass' | 'spaceship' | 'ink-havoc' | 'ink-havoc-night' | 'jelly';
+    mode: 'system' | 'light' | 'dark' | 'glass' | 'spaceship' | 'ink-havoc' | 'ink-havoc-night' | 'jelly' | 'spider' | 'galaxy';
     accentColor: string;
     fontSize?: string;
     fontFamily?: string;
@@ -694,6 +699,8 @@ export interface ThemeConfig {
     spaceshipFx?: SpaceshipFxConfig;
     inkHavocFx?: InkHavocFxConfig;
     jellyFx?: JellyFxConfig;
+    spiderFx?: SceneFxConfig;
+    galaxyFx?: SceneFxConfig;
 }
 
 export interface OutputStyleDef {

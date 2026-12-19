@@ -37,6 +37,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 mkdir -p "$FIXTURE_ROOT/workspace" "$FIXTURE_ROOT/snapshots"
+printf 'isolated-theme-evidence\n' > "$FIXTURE_ROOT/workspace/theme-evidence.txt"
 
 if [ "${ZK_E2E_SERVER_BINARY+x}" = x ]; then
   SERVER_BINARY=$ZK_E2E_SERVER_BINARY

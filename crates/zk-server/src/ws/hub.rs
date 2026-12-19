@@ -170,6 +170,33 @@ fn is_critical_envelope_message(message: &ServerMessage) -> bool {
     ) || is_critical_message(message.kind())
 }
 
+// Only discard durable conversation facts already represented by the bind
+// snapshot. Interaction deliveries, request replies and ephemeral controls
+// have independent acknowledgement rules.
+fn covered_by_snapshot(envelope: &ServerEnvelope, through: i64) -> bool {
+    let context = &envelope.event_context;
+    context.run_id.is_some()
+        && context
+            .event_id
+            .parse::<i64>()
+            .is_ok_and(|id| id > 0 && id <= through)
+        && matches!(
+            envelope.msg,
+            ServerMessage::TaskBoundary { .. }
+                | ServerMessage::SystemMessage { .. }
+                | ServerMessage::AssistantSegmentComplete { .. }
+                | ServerMessage::ToolUseStart { .. }
+                | ServerMessage::ToolResult { .. }
+                | ServerMessage::MessageComplete { .. }
+                | ServerMessage::Error {
+                    request_id: None,
+                    ..
+                }
+                | ServerMessage::CostUpdate { .. }
+                | ServerMessage::RunInputApplied { .. }
+        )
+}
+
 /// 写循环出站帧（协议层心跳 Ping 由写循环定时器直接发，不经此通道）。
 pub(crate) enum OutboundFrame {
     /// 已序列化的下行 JSON 文本帧。
@@ -844,17 +871,20 @@ impl WsHub {
     ///
     /// 内部锁中毒时 panic（进程级故障，fail fast）。
     pub async fn replay_pending(&self, session_id: &str) -> usize {
-        let drained: Vec<ServerEnvelope> = {
+        self.replay_pending_after(session_id, 0).await
+    }
+
+    pub(crate) async fn replay_pending_after(&self, session_id: &str, through: i64) -> usize {
+        let mut drained = {
             let mut pending = self.inner.pending.lock().expect("pending lock");
-            pending
-                .remove(session_id)
-                .map_or_else(Vec::new, |queue| queue.into_iter().collect())
+            pending.remove(session_id).unwrap_or_default()
         };
+        ws_metrics::set_pending_depth(self.pending_depth_total());
+        drained.retain(|envelope| !covered_by_snapshot(envelope, through));
         if drained.is_empty() {
             return 0;
         }
         let count = drained.len();
-        ws_metrics::set_pending_depth(self.pending_depth_total());
         self.inner
             .stats
             .pending_replayed
@@ -935,9 +965,16 @@ impl WsHub {
     }
 
     /// S9 挂点调用入口（inbound 层转发非通道类上行）。
-    pub(crate) fn dispatch_to_engine(&self, session_id: &str, message: zk_protocol::ClientMessage) {
+    pub(crate) fn dispatch_to_engine(
+        &self,
+        conn_id: &str,
+        session_id: &str,
+        message: zk_protocol::ClientMessage,
+    ) {
         let engine = Arc::clone(&self.inner.engine.read().expect("engine lock"));
-        engine.on_client_message(session_id, message);
+        if let Some(rejection) = engine.try_on_client_message(session_id, message) {
+            self.push_direct(conn_id, rejection);
+        }
     }
 
     // ── cleanup（旧 cleanupStaleEntries） ─────────────────────────────────
@@ -1424,6 +1461,35 @@ mod tests {
             hub.delta_dropped_total()
         );
         assert_eq!(hub.pending_len("session-a"), 0, "delta never pends");
+    }
+
+    #[tokio::test]
+    async fn snapshot_skips_covered_run_errors_but_keeps_controls_and_later_events() {
+        let (hub, mut rx) = setup_with_capacity(test_config(), 8);
+        for (id, code) in [(40, "old"), (41, "boundary"), (43, "new")] {
+            let context = RuntimeEventContext::durable(id.to_string()).with_actor(
+                Some("session-a".into()),
+                Some("task".into()),
+                Some("run".into()),
+                Some("task".into()),
+                Some("run".into()),
+                None,
+            );
+            hub.push_with_event_context("session-a", critical_msg(code), context)
+                .await;
+        }
+        hub.push("session-a", critical_msg("control")).await;
+        bind_ok(&hub, 1);
+        assert_eq!(hub.replay_pending_after("session-a", 41).await, 2);
+        for expected in ["new", "control"] {
+            let OutboundFrame::Text(frame) = rx.try_recv().unwrap() else {
+                panic!("expected a replayed frame");
+            };
+            let value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(value["code"], expected);
+        }
+        assert_eq!(hub.pending_len("session-a"), 0);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

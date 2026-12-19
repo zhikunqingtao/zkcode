@@ -3,6 +3,8 @@
 @import './spaceship.css';
 @import './ink-havoc.css';
 @import './jelly.css';
+@import './spider.css';
+@import './galaxy.css';
 @config "../../tailwind.config.ts";
 
 @layer base {

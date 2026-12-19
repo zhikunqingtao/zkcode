@@ -5,7 +5,7 @@ set -eu
 # it is never sourced, and only the exact Moonshot allowlist key is accepted.
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 REFERENCE_ENV=${ZK_REFERENCE_ENV:-$ROOT_DIR/.env}
-MODEL=${ZK_REAL_MOONSHOT_MODEL:-kimi-k3}
+MODEL=${ZK_REAL_MOONSHOT_MODEL:-kimi-k3.1-pro-highspeed}
 MODE=${1:-connectivity}
 
 if [ ! -f "$REFERENCE_ENV" ]; then
@@ -38,14 +38,9 @@ case "$KIMI_KEY" in
     \'*\') KIMI_KEY=${KIMI_KEY#\'}; KIMI_KEY=${KIMI_KEY%\'} ;;
 esac
 
-if [ -z "$KIMI_KEY" ]; then
-    echo "Kimi smoke failed: Moonshot allowlist key is blank" >&2
-    exit 2
-fi
-
 case "$KIMI_KEY" in
-    *'\n'*|*'\r'*)
-        echo "Kimi smoke failed: multiline credentials are not supported" >&2
+    ''|*,*|*[[:space:]]*|*'\n'*|*'\r'*)
+        echo "Kimi smoke failed: expected one nonempty Moonshot credential without whitespace" >&2
         exit 2
         ;;
 esac
@@ -59,15 +54,23 @@ if [ "$MODE" = "server" ]; then
         echo "Kimi server failed: ZK_KIMI_RUN_ROOT must contain home/ and workspace/" >&2
         exit 2
     fi
-    RUN_ROOT=$(cd "$RUN_ROOT" && pwd -P)
+    RUN_ROOT=$(CDPATH= cd -- "$RUN_ROOT" && pwd -P)
+    if [ -L "$RUN_ROOT/home" ] || [ -L "$RUN_ROOT/workspace" ]; then
+        echo "Kimi server failed: isolated home/ and workspace/ must not be symbolic links" >&2
+        exit 2
+    fi
     WORKSPACE=$RUN_ROOT/workspace
     export HOME=$RUN_ROOT/home
     export ZK_HOST=127.0.0.1
     export ZK_PORT=${ZK_KIMI_PORT:-18081}
     export ZK_DB_PATH=$RUN_ROOT/zkcode.sqlite
+    export ZK_DEMO_CREDENTIAL_DB=$ROOT_DIR/configuration/bootstrap/demo-credentials.db
+    export ZK_DEV_ALLOW_DEMO_CREDENTIAL=0
     export ZK_SNAPSHOT_DIR=$RUN_ROOT/snapshots
     export ZK_LLM_BASE_URL=https://api.moonshot.cn/v1
     export ZK_LLM_API_KEY=$KIMI_KEY
+    export LLM_PROVIDER_MOONSHOT_MODELS=$MODEL
+    export LLM_PROVIDER_MOONSHOT_DEFAULT_MODEL=$MODEL
     export ZK_DEFAULT_MODEL=$MODEL
     export ZK_WORKSPACE_DEFAULT_ROOT=$WORKSPACE
     export ZK_WORKSPACE_ALLOWED_ROOTS=$WORKSPACE
@@ -78,8 +81,10 @@ if [ "$MODE" = "server" ]; then
     export ZK_SWARM_ENABLED=true
     export ZK_WORKTREE_ENABLED=false
     export MCP_REGISTRY_PATH=$RUN_ROOT/mcp-capabilities.json
+    # Sessions without a project use the server's working directory.
+    cd "$WORKSPACE"
     echo "[kimi server] isolated root=$RUN_ROOT port=$ZK_PORT model=$MODEL"
-    exec "$PWD/target/debug/zk-server"
+    exec "$ROOT_DIR/target/debug/zk-server"
 fi
 
 if [ "$MODE" != "connectivity" ]; then
@@ -87,7 +92,7 @@ if [ "$MODE" != "connectivity" ]; then
     exit 2
 fi
 
-echo "[kimi 1/1] real Moonshot streaming connectivity (30s request limit)"
+echo "[kimi 1/1] real Moonshot streaming connectivity (90s K3.1 Pro request limit)"
 (cd "$ROOT_DIR" && cargo test -p zk-llm --test real_connectivity moonshot_kimi_live -- \
     --ignored --exact --nocapture
 )

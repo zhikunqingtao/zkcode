@@ -10,6 +10,7 @@
 
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { Copy, Check, Download, AlertTriangle } from 'lucide-react';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useConfigStore } from '@/store/configStore';
 import { initMermaid, renderMermaid } from '@/utils/mermaid-config';
 import { resolveTheme } from '@/styles/design-tokens';
@@ -49,8 +50,10 @@ const MermaidBlock: React.FC<MermaidBlockProps> = ({ code }) => {
     const cacheRef = useRef<Map<string, string>>(new Map());
 
     const theme = useConfigStore(s => s.theme);
-    // Glass diagrams use the light palette for a stable reading surface.
-    const effectiveTheme = useMemo(() => resolveTheme(theme.mode), [theme.mode]);
+    const prefersDark = useMediaQuery('(prefers-color-scheme: dark)');
+    const effectiveTheme = theme.mode === 'system'
+        ? (prefersDark ? 'dark' : 'light')
+        : resolveTheme(theme.mode);
     const accentColor = theme.accentColor;
 
     const diagramWidth = useMemo(() => {
@@ -69,7 +72,7 @@ const MermaidBlock: React.FC<MermaidBlockProps> = ({ code }) => {
             return;
         }
 
-        const cacheKey = `${effectiveTheme === 'dark' ? 'd' : 'l'}:${accentColor ?? ''}:${code}`;
+        const cacheKey = `${theme.mode}:${effectiveTheme}:${accentColor ?? ''}:${code}`;
         const cached = cacheRef.current.get(cacheKey);
         if (cached) {
             setSvg(cached);
@@ -82,7 +85,7 @@ const MermaidBlock: React.FC<MermaidBlockProps> = ({ code }) => {
 
         (async () => {
             try {
-                initMermaid(effectiveTheme, accentColor);
+                initMermaid(effectiveTheme, accentColor, theme.mode);
                 const result = await renderMermaid(id, code);
                 if (!cancelled) {
                     cacheRef.current.set(cacheKey, result.svg);
@@ -101,7 +104,7 @@ const MermaidBlock: React.FC<MermaidBlockProps> = ({ code }) => {
         })();
 
         return () => { cancelled = true; };
-    }, [code, effectiveTheme, accentColor, incomplete]);
+    }, [code, effectiveTheme, accentColor, incomplete, theme.mode]);
 
     const handleCopySvg = useCallback(async () => {
         if (!svg) return;

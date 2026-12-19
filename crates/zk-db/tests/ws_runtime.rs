@@ -28,6 +28,42 @@ fn root_request(session_id: &str) -> CreateTaskWithRun {
 }
 
 #[tokio::test]
+async fn restore_discriminates_internal_scopes_by_kind_not_name() {
+    let db = Db::open_in_memory().unwrap();
+    let session = db.create_session("test-model", "/tmp").await.unwrap();
+    let root = db
+        .create_task_with_run(&root_request(&session.id))
+        .await
+        .unwrap();
+    let scope = NewToolInvocation {
+        invocation_id: id(),
+        task_id: root.task.id,
+        run_id: root.run_id,
+        tool_use_id: "scope".into(),
+        tool_name: "RunToolScope".into(),
+        input_json: None,
+        side_effect_class: "write".into(),
+        directory_generation: None,
+        connection_generation: None,
+    };
+    db.create_run_scope_invocation(&scope).await.unwrap();
+    db.create_tool_invocation(&NewToolInvocation {
+        invocation_id: id(),
+        tool_use_id: "real-tool".into(),
+        ..scope
+    })
+    .await
+    .unwrap();
+    let snapshot = db
+        .get_session_runtime_restore(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.active_tool_calls.len(), 1);
+    assert_eq!(snapshot.active_tool_calls[0].tool_use_id, "real-tool");
+}
+
+#[tokio::test]
 async fn ws_outbox_rowid_and_restore_projection_share_one_durable_tree() {
     let db = Db::open_in_memory().expect("db");
     let session = db

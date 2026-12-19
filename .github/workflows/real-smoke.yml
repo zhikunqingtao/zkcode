@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       model:
-        description: Moonshot model alias
+        description: Moonshot model ID
         required: true
-        default: kimi-k3
+        default: kimi-k3.1-pro-highspeed
 
 permissions:
   contents: read
@@ -24,6 +24,9 @@ jobs:
         env:
           LLM_PROVIDER_MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
           ZK_REAL_MOONSHOT_MODEL: ${{ inputs.model }}
-        run: >-
-          cargo test -p zk-llm --test real_connectivity
-          moonshot_kimi_live -- --ignored --exact --nocapture
+        run: |
+          if [[ -z "${LLM_PROVIDER_MOONSHOT_API_KEY//[[:space:]]/}" || -z "${ZK_REAL_MOONSHOT_MODEL//[[:space:]]/}" ]]; then
+            echo "::error::Moonshot key and model ID are required"
+            exit 1
+          fi
+          cargo test -p zk-llm --test real_connectivity moonshot_kimi_live -- --ignored --exact --nocapture

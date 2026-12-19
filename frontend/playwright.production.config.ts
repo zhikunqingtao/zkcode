@@ -21,7 +21,7 @@ const frontendUrl = `http://127.0.0.1:${frontendPort}`;
 export default defineConfig({
   metadata: { zkProductionFixture: { kind: PRODUCTION_FIXTURE_KIND, portBase } },
   testDir: './e2e',
-  testMatch: ['production-backend.spec.ts', 'mobile-prompt-bar.spec.ts'],
+  testMatch: ['production-backend.spec.ts', 'mobile-prompt-bar.spec.ts', 'theme-effects.spec.ts', 'theme-editor.spec.ts'],
   outputDir: '../docs/test-results/screenshots/production-backend',
   fullyParallel: false,
   forbidOnly: true,
