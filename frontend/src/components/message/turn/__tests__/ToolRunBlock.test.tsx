@@ -8,6 +8,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { ToolCallState, ToolResult } from '@/types';
+import { UNRESOLVED_TOOL } from '@/types';
 import ToolRunBlock from '../ToolRunBlock';
 import type { ToolUseBlock } from '../../toolCallState';
 
@@ -45,6 +46,22 @@ function toolUse(
 const okResult = (content = 'done'): ToolResult => ({ content, isError: false });
 
 describe('ToolRunBlock L1 摘要行', () => {
+    it('执行状态未确认的工具不显示成功、失败或持续执行', () => {
+        const block = toolUse('same', 'Write');
+        block[UNRESOLVED_TOOL] = { partitionKey: 'sourceRun:first', status: 'interrupted' };
+        const next = new Map<string, ToolCallState>([['same', {
+            toolName: 'Read', input: {}, startTime: 1, status: 'running', runtimePartitionKey: 'sourceRun:next',
+        }]]);
+        render(<ToolRunBlock blocks={[block]} activeToolCalls={next} />);
+        expect(screen.getByText('1 执行状态未确认')).toBeInTheDocument();
+        expect(screen.queryByRole('img', {name: '全部成功'})).not.toBeInTheDocument();
+        expect(screen.queryByTestId('tool-run-active-dot')).not.toBeInTheDocument();
+        expect(screen.queryByText(/失败/)).not.toBeInTheDocument();
+        fireEvent.click(screen.getByText('1 次工具调用'));
+        fireEvent.click(screen.getByText('Write'));
+        expect(screen.getByText('执行状态未确认')).toBeInTheDocument();
+    });
+
     it('完成态默认折叠：N 次工具调用 + top 工具名计数 + 全部成功 ok 标记', () => {
         render(
             <ToolRunBlock
@@ -87,6 +104,24 @@ describe('ToolRunBlock L1 摘要行', () => {
         );
         expect(screen.getByText('1 取消')).toBeInTheDocument();
         expect(screen.queryByText(/失败/)).not.toBeInTheDocument();
+    });
+
+    it('shows queued and unstarted calls separately from failed calls', () => {
+        const live = new Map<string, ToolCallState>([
+            ['t3', { toolName: 'Bash', input: {}, status: 'preparing', startTime: 1 }],
+        ]);
+        render(<ToolRunBlock blocks={[
+            toolUse('t1', 'Bash', {}, { content: 'failed', isError: true }),
+            toolUse('t2', 'Bash', {}, { content: 'skipped', isError: true, metadata: {
+                executionStatus: 'cancelled',
+                structuredResult: { code: 'TOOL_NOT_STARTED', effectState: 'NOT_STARTED' },
+            } }),
+            toolUse('t3', 'Bash'),
+        ]} activeToolCalls={live} />);
+        expect(screen.getByText('1 失败')).toBeInTheDocument();
+        expect(screen.getByText('1 未启动')).toBeInTheDocument();
+        expect(screen.getByText('1 准备中')).toBeInTheDocument();
+        expect(screen.queryByRole('img', { name: '全部成功' })).toBeNull();
     });
 
     it('总耗时：仅 activeToolCalls 实时条目的 duration 累加显示', () => {

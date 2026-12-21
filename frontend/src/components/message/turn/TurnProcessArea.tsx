@@ -100,7 +100,7 @@ function resolveProcessDotStatus(
         for (const block of message.content) {
             if (block.type !== 'tool_use') continue;
             const tc = resolveToolCallState(block, activeToolCalls);
-            if (isCancelledResult(tc.result)) {
+            if (tc.status === 'interrupted' || isCancelledResult(tc.result)) {
                 hasCancelled = true;
                 continue;
             }
@@ -111,11 +111,7 @@ function resolveProcessDotStatus(
     return 'completed';
 }
 
-/**
- * 消息序列中「当前正在运行」的工具名：取最后一个 tool_use 块，
- * 其 resolved 状态为 running/pending 时返回工具名，否则 null
- * （工具串行执行，最后一个工具未运行即本段无实时工具）。
- */
+/** 同批查询可乱序完成。优先显示执行中的工具，避免被稍后声明的待准入项遮住。 */
 function findRunningToolName(
     messages: Message[],
     activeToolCalls?: Map<string, ToolCallState>,
@@ -127,7 +123,7 @@ function findRunningToolName(
             const block = message.content[j];
             if (block.type !== 'tool_use') continue;
             const tc = resolveToolCallState(block, activeToolCalls);
-            return tc.status === 'running' || tc.status === 'pending' ? tc.toolName : null;
+            if (tc.status === 'running' || tc.status === 'pending') return tc.toolName;
         }
     }
     return null;

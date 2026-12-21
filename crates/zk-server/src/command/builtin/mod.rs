@@ -4,10 +4,11 @@
 //! `CommandRegistry(List<Command>)` 构造器；zkcode 无容器扫描，故在
 //! [`register_builtin_commands`] 显式枚举——清单即事实源，单测互锁防漏注册。
 //!
-//! # 当前 21 个命令
+//! # 常用命令与上游对应关系
 //!
 //! | 命令 | 旧实现类 | 类型 |
 //! |---|---|---|
+//! | `/allowed-tools` | `AllowedToolsCommand` | `LOCAL` |
 //! | `/clear` | `ClearCommand` | `LOCAL` |
 //! | `/compact` | `CompactCommand` | `LOCAL` |
 //! | `/config` | `ConfigCommand` | `LOCAL_JSX` |
@@ -30,13 +31,12 @@
 //! | `/status` | `StatusCommand` | `LOCAL` |
 //! | `/undo` | `UndoCommand` | `LOCAL` |
 //!
-//! # 尚未移植的旧命令（留痕）
+//! | /code-search、/symbols、/blame | `QuickCommands` | `PROMPT` |
+//! | /advisor、/bug-hunter、/security-scan、/pr-review、/explain | `AiAnalysisCommands` | `PROMPT` |
 //!
-//! | 旧实现类 | 原因 |
-//! |---|---|
-//! | `SkillCommand` | 3B.7 已在 [`crate::ws::inbound`] 独立落地（PROMPT 注入路径），本域分发对 `/skill` 显式让位，不重复注册 |
-//! | `BrowserSnapshotCommand` / `FeedbackCommand` / `StatsCommand` / `UsageCommand` / `VersionCommand` | 依赖后续 Batch 的域能力（浏览器、遥测、版本元数据），本批不实现 |
+//! 完整清单由下方注册表和 /help 测试锁定。/skill 由 [`crate::ws::inbound`] 单独处理。
 
+mod analysis;
 mod clear;
 mod code_search;
 mod compact;
@@ -80,6 +80,10 @@ use super::registry::CommandRegistry;
 /// 注册序不影响可观察行为（[`CommandRegistry`] 底层 `BTreeMap` 按名排序），
 /// 此处按命令名字典序枚举以便与下方清单单测逐行对读。
 pub(super) fn register_builtin_commands(registry: &CommandRegistry) {
+    for command in analysis::COMMANDS {
+        registry.register(Arc::new(command));
+    }
+    registry.register(Arc::new(allowed_tools::AllowedToolsCommand));
     registry.register(Arc::new(clear::ClearCommand));
     registry.register(Arc::new(code_search::CodeSearchCommand));
     registry.register(Arc::new(compact::CompactCommand));
@@ -129,13 +133,13 @@ mod tests {
     use crate::command::CommandRegistry;
     use crate::command::traits::CommandType;
 
-    /// 内建清单互锁：32 个命令名 + 类型 + 别名与旧实现逐条对齐。
+    /// 内建清单按实际注册的类型和主名逐项核对。
     ///
     /// 新增/漏注册命令时此处失败——`/help` 的 `total` 与前端补全清单都以它为源。
     #[test]
-    fn builtin_catalog_matches_the_legacy_component_set() {
+    fn builtin_catalog_has_expected_commands_by_type() {
         let registry = CommandRegistry::with_builtin_commands();
-        assert_eq!(registry.len(), 44);
+        assert_eq!(registry.len(), 52);
 
         let local: Vec<&str> = registry
             .commands_by_type(CommandType::Local)
@@ -145,6 +149,7 @@ mod tests {
         assert_eq!(
             local,
             [
+                "allowed-tools",
                 "browser-snapshot",
                 "clear",
                 "compact",
@@ -206,22 +211,48 @@ mod tests {
             .iter()
             .map(|command| command.name())
             .collect();
-        assert_eq!(prompt, ["code-search", "git-review", "init", "retry"]);
+        assert_eq!(
+            prompt,
+            [
+                "advisor",
+                "blame",
+                "bug-hunter",
+                "code-search",
+                "explain",
+                "git-review",
+                "init",
+                "pr-review",
+                "retry",
+                "security-scan",
+                "symbols"
+            ]
+        );
+    }
 
+    #[test]
+    fn aliases_resolve_to_the_canonical_command() {
+        let registry = CommandRegistry::with_builtin_commands();
         // 别名索引（旧各 `getAliases()` 逐字；`review` / `commit` 是旧主名，
         // zkcode 主名加 `git-` 前缀，故旧名降级为别名）。
         for (alias, primary) in [
+            ("search", "code-search"),
+            ("find", "code-search"),
+            ("grep", "code-search"),
+            ("sym", "symbols"),
+            ("bughunt", "bug-hunter"),
+            ("review-pr", "pr-review"),
+            ("sec-scan", "security-scan"),
             ("reset", "clear"),
             ("new", "clear"),
             ("settings", "config"),
             ("changes", "diff"),
             ("commit", "git-commit"),
             ("review", "git-review"),
-            ("allowed-tools", "permissions"),
             ("continue", "resume"),
             ("info", "status"),
             ("env", "env-vars"),
             ("snapshot", "browser-snapshot"),
+            ("snap", "browser-snapshot"),
             ("viz", "visualize"),
         ] {
             let resolved = registry
@@ -231,7 +262,7 @@ mod tests {
         }
 
         // 本批命令无一隐藏（旧侧同样均未覆写 `isHidden`）。
-        assert_eq!(registry.visible_commands().len(), 44);
+        assert_eq!(registry.visible_commands().len(), 52);
 
         // 旧 `supportsNonInteractive()` 覆写者恰为 `/compact` 与 `/cost`。
         let non_interactive: Vec<&str> = registry

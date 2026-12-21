@@ -26,7 +26,8 @@ import ToolCallBlock, {
     extractPrimaryTarget,
     formatToolDuration,
 } from '../ToolCallBlock';
-import { isCancelledResult, resolveToolCallState, type ToolUseBlock } from '../toolCallState';
+import { toolCancellationLabel } from '@/utils/structuredToolResult';
+import { countToolStates, resolveToolCallState, type ToolUseBlock } from '../toolCallState';
 import { cn } from '@/components/ui/cn';
 
 /** L2 默认展示的工具行数上限（超出由「显示全部 N 个」展开） */
@@ -51,14 +52,11 @@ const ToolRunBlock: React.FC<ToolRunBlockProps> = ({ blocks, activeToolCalls }) 
     // 段级汇总（L1 数据源）
     const summary = useMemo(() => {
         const nameCounts = new Map<string, number>();
-        let errorCount = 0;
-        let cancelledCount = 0;
+        const counts = countToolStates(resolved.map(({ tc }) => tc));
         let totalDurationMs = 0;
         let activeIndex = -1;
         resolved.forEach(({ tc }, index) => {
             nameCounts.set(tc.toolName, (nameCounts.get(tc.toolName) ?? 0) + 1);
-            if (isCancelledResult(tc.result)) cancelledCount += 1;
-            else if (tc.status === 'error') errorCount += 1;
             if (typeof tc.duration === 'number') totalDurationMs += tc.duration;
             if (activeIndex < 0 && (tc.status === 'running' || tc.status === 'pending')) {
                 activeIndex = index;
@@ -67,7 +65,7 @@ const ToolRunBlock: React.FC<ToolRunBlockProps> = ({ blocks, activeToolCalls }) 
         const topNames = Array.from(nameCounts.entries())
             .sort((a, b) => b[1] - a[1])
             .slice(0, TOP_NAMES_LIMIT);
-        return { topNames, errorCount, cancelledCount, totalDurationMs, activeIndex };
+        return { topNames, counts, totalDurationMs, activeIndex };
     }, [resolved]);
 
     const hasActive = summary.activeIndex >= 0;
@@ -157,13 +155,25 @@ const ToolRunBlock: React.FC<ToolRunBlockProps> = ({ blocks, activeToolCalls }) 
                             {formatToolDuration(summary.totalDurationMs)}
                         </span>
                     )}
-                    {summary.errorCount > 0 && (
-                        <span className="text-[13px] tabular-nums text-err">{summary.errorCount} 失败</span>
+                    {summary.counts.error > 0 && (
+                        <span className="text-[13px] tabular-nums text-err">{summary.counts.error} 失败</span>
                     )}
-                    {summary.cancelledCount > 0 && (
-                        <span className="text-[13px] tabular-nums text-warn">{summary.cancelledCount} 取消</span>
+                    {summary.counts.cancelled > 0 && (
+                        <span className="text-[13px] tabular-nums text-warn">{summary.counts.cancelled} 取消</span>
                     )}
-                    {!hasActive && summary.errorCount === 0 && summary.cancelledCount === 0 && (
+                    {summary.counts.notStarted > 0 && (
+                        <span className="text-[13px] tabular-nums text-warn">{summary.counts.notStarted} 未启动</span>
+                    )}
+                    {summary.counts.preparing > 0 && (
+                        <span className="text-[13px] tabular-nums text-t3">{summary.counts.preparing} 准备中</span>
+                    )}
+                    {summary.counts.interrupted > 0 && (
+                        <span className="text-[13px] tabular-nums text-warn">{summary.counts.interrupted} 执行状态未确认</span>
+                    )}
+                    {summary.counts.permission_needed > 0 && (
+                        <span className="text-[13px] tabular-nums text-warn">{summary.counts.permission_needed} 待审批</span>
+                    )}
+                    {summary.counts.completed === resolved.length && (
                         <span role="img" aria-label="全部成功" className="inline-flex">
                             <Check size={14} className="text-ok" />
                         </span>
@@ -177,7 +187,7 @@ const ToolRunBlock: React.FC<ToolRunBlockProps> = ({ blocks, activeToolCalls }) 
                     {visibleRows.map(({ block, tc }) => {
                         const statusCfg = STATUS_CONFIG[tc.status];
                         const StatusIcon = statusCfg.icon;
-                        const cancelled = isCancelledResult(tc.result);
+                        const cancelled = toolCancellationLabel(tc.result?.metadata);
                         const target = extractPrimaryTarget(tc.input);
                         const toolExpanded = expandedIds.has(block.toolUseId);
                         return (
@@ -196,10 +206,11 @@ const ToolRunBlock: React.FC<ToolRunBlockProps> = ({ blocks, activeToolCalls }) 
                                         )}
                                     />
                                     {cancelled ? (
-                                        <CircleSlash size={13} className="shrink-0 text-warn" />
+                                        <CircleSlash size={13} className="shrink-0 text-warn" aria-label={cancelled} />
                                     ) : (
                                         <StatusIcon
                                             size={13}
+                                            aria-label={tc.status === 'interrupted' ? statusCfg.label : undefined}
                                             className={cn(
                                                 'shrink-0',
                                                 statusCfg.color,

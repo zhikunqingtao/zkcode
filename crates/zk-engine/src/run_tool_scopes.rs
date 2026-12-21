@@ -22,6 +22,13 @@ struct Entry {
     state: Mutex<ScopeState>,
 }
 
+/// Read-only session restrictions sampled once for a new conversation root.
+/// Only exclusions cross this boundary. Child Runs use the persisted parent ceiling.
+pub trait SessionToolPolicy: Send + Sync {
+    /// Exact names to exclude, including dynamic tools currently out of the catalog.
+    fn disabled_tools(&self, session_id: &str) -> BTreeSet<String>;
+}
+
 /// Shared by root and child factories; the durable Task/Run remains the authority.
 #[derive(Default)]
 pub struct RunToolScopes {
@@ -104,6 +111,26 @@ impl RunToolScopes {
             .or_else(|| self.local_directories.get(run).map(|entry| entry.clone()))
     }
 
+    /// Restrict a host fallback to the exact Run's persisted authority. The caller
+    /// must already have checked ownership and that a host fallback is permitted.
+    /// This never reconstructs temporary content or Run-private tool providers.
+    ///
+    /// # Errors
+    /// Missing or invalid policy must never produce an unrestricted directory.
+    pub async fn restrict_fallback(
+        db: &Db,
+        run_id: &str,
+        host: Arc<ToolRegistry>,
+    ) -> Result<Arc<ToolRegistry>, zk_db::DbError> {
+        let ceiling = db.run_tool_ceiling(run_id).await?;
+        // A name alone cannot bind a vanished Run-private MCP endpoint to a
+        // same-named global endpoint. Only a live directory can supply that
+        // identity. Keep the predicate live for registrations racing this read.
+        Ok(Arc::new(host.filtered_by(move |name, tool| {
+            ceiling.allows(name) && tool.mcp_identity().is_none()
+        })))
+    }
+
     pub(crate) fn knows_tool(&self, run: &str, name: &str) -> bool {
         self.available_names
             .get(run)
@@ -161,7 +188,9 @@ impl RunToolScopes {
         let id = uuid::Uuid::new_v4().to_string();
         let entry = Arc::new(Entry {
             factories: factories.clone(),
-            directory: std::sync::RwLock::new(base.clone()),
+            // Setup awaits factories that can narrow or replace host bindings.
+            // Publish no capability until the entire scoped directory is ready.
+            directory: std::sync::RwLock::new(Arc::new(ToolRegistry::new())),
             state: Mutex::new(ScopeState {
                 invocation_id: id.clone(),
                 version: 0,

@@ -29,12 +29,12 @@ use std::sync::Arc;
 use zk_llm::{ChatMessage, Role};
 
 use super::compact::{
-    CompactResult, Summarizer, compact_messages, compact_messages_scoped, no_summarizer,
-    reactive_compact, should_auto_compact,
+    CompactResult, Summarizer, align_to_batch_start, compact_messages, compact_messages_scoped,
+    no_summarizer, reactive_compact, should_auto_compact,
 };
 use super::{
     MICRO_COMPACT_PROTECTED_TAIL, TOOL_RESULT_BUDGET_RATIO, char_count, context_window_for,
-    estimate_tokens, saturating_tokens, scale_tokens, token_char_ratio,
+    estimate_message_tokens, estimate_tokens, saturating_tokens, scale_tokens, token_char_ratio,
 };
 use crate::llm_summarizer::SummaryExecution;
 
@@ -643,17 +643,78 @@ pub fn snip_if_needed(content: &str, budget_chars: usize) -> Option<String> {
     ))
 }
 
+/// Tool IDs can repeat in a later batch. Never interpret arbitrary file
+/// contents as task state merely because they look like a task receipt.
+#[derive(Default)]
+pub(crate) struct TaskReceipts<'a>(std::collections::HashSet<&'a str>);
+
+impl<'a> TaskReceipts<'a> {
+    pub(crate) fn observe(&mut self, message: &'a ChatMessage) -> bool {
+        if message.role != Role::Tool {
+            self.0.clear();
+            self.0.extend(
+                message
+                    .tool_calls
+                    .iter()
+                    .filter(|call| {
+                        matches!(call.name.as_str(), "Agent" | "TaskOutput" | "TaskStop")
+                    })
+                    .map(|call| call.id.as_str()),
+            );
+            return false;
+        }
+        message
+            .tool_call_id
+            .as_deref()
+            .is_some_and(|id| self.0.remove(id))
+    }
+}
+
+/// A long task report can put the ID and status in the middle, outside both
+/// ends of a text excerpt. Keep a valid, explicitly incomplete snapshot.
+pub(crate) fn task_excerpt(content: &str, limit: usize) -> Option<String> {
+    content.chars().nth(limit)?;
+    if let Ok(serde_json::Value::Object(mut task)) = serde_json::from_str(content)
+        && task.get("taskId").is_some_and(serde_json::Value::is_string)
+        && task.get("status").is_some_and(serde_json::Value::is_string)
+    {
+        task.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "taskId"
+                    | "runId"
+                    | "lifecycle"
+                    | "status"
+                    | "resultVersion"
+                    | "partial"
+                    | "waitExpired"
+                    | "cancelRequested"
+                    | "cleanupStatus"
+            )
+        });
+        task.insert("detailsOmitted".into(), true.into());
+        let snapshot = serde_json::Value::Object(task).to_string();
+        if snapshot.chars().count() <= limit {
+            return Some(snapshot);
+        }
+    }
+    snip_if_needed(content, limit)
+}
+
 /// L0：遍历消息列表对超预算的工具结果应用截断（逐条对照旧
 /// `SnipService.snipToolResults`）。
 #[must_use]
 pub fn snip_tool_results(messages: &[ChatMessage], budget_chars: usize) -> Vec<ChatMessage> {
+    let mut tasks = TaskReceipts::default();
     messages
         .iter()
         .map(|message| {
+            let task = tasks.observe(message);
             if message.role != Role::Tool {
                 return message.clone();
             }
-            match snip_if_needed(&message.content, budget_chars) {
+            let excerpt = if task { task_excerpt } else { snip_if_needed };
+            match excerpt(&message.content, budget_chars) {
                 Some(snipped) => {
                     let mut next = message.clone();
                     next.content = snipped;
@@ -679,36 +740,50 @@ pub struct MicroCompactResult {
 /// L1：清除保护尾部之前的白名单工具结果（逐条对照旧
 /// `MicroCompactService.compactMessages`）。
 ///
-/// 预扫描 assistant 的 `tool_calls` 建立「白名单工具 → 调用 ID」集合；仅当
-/// 工具结果的 `tool_call_id` 命中该集合时才清除。无法确定工具名的结果一律
-/// 保守保留（旧同）。
+/// 只使用相邻调用批次的白名单。不同轮次可以复用同一调用 ID。
 #[must_use]
 pub fn micro_compact(
     messages: &[ChatMessage],
     protected_tail: usize,
     model: &str,
 ) -> MicroCompactResult {
-    let compactable = collect_compactable_tool_ids(messages);
-    let boundary = messages.len().saturating_sub(protected_tail);
+    let mut compactable = std::collections::HashSet::new();
+    let boundary = align_to_batch_start(messages, messages.len().saturating_sub(protected_tail));
+    let marker_chars = CLEARED_MESSAGE.chars().count();
     let mut cleared_count = 0_usize;
     let mut result = Vec::with_capacity(messages.len());
 
     for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Tool {
+            compactable.clear();
+            compactable.extend(
+                message
+                    .tool_calls
+                    .iter()
+                    .filter(|call| COMPACTABLE_TOOLS.contains(&call.name.as_str()))
+                    .map(|call| call.id.as_str()),
+            );
+        }
         let clearable = index < boundary
             && message.role == Role::Tool
-            && message.content != CLEARED_MESSAGE
+            && message.content != crate::normalize::ORPHAN_TOOL_RESULT
+            && message.tool_result_is_error() != Some(true)
             && message
                 .tool_call_id
                 .as_ref()
-                .is_some_and(|id| compactable.contains(id.as_str()));
-        if clearable {
-            cleared_count += 1;
+                .is_some_and(|id| compactable.remove(id.as_str()));
+        // A large result in the same batch must never justify erasing a
+        // shorter one. Check Unicode length, then the per-message token estimate.
+        if clearable && message.content.chars().nth(marker_chars).is_some() {
             let mut next = message.clone();
             CLEARED_MESSAGE.clone_into(&mut next.content);
-            result.push(next);
-        } else {
-            result.push(message.clone());
+            if estimate_message_tokens(&next, model) < estimate_message_tokens(message, model) {
+                cleared_count += 1;
+                result.push(next);
+                continue;
+            }
         }
+        result.push(message.clone());
     }
 
     let before_tokens = estimate_tokens(messages, model);
@@ -739,19 +814,6 @@ pub fn micro_compact(
         tokens_freed,
         cleared_count,
     }
-}
-
-/// 预扫描白名单工具的调用 ID（旧 `collectCompactableToolIds`）。
-fn collect_compactable_tool_ids(messages: &[ChatMessage]) -> std::collections::HashSet<&str> {
-    let mut ids = std::collections::HashSet::new();
-    for message in messages {
-        for call in &message.tool_calls {
-            if COMPACTABLE_TOOLS.contains(&call.name.as_str()) {
-                ids.insert(call.id.as_str());
-            }
-        }
-    }
-    ids
 }
 
 /// 前 `count` 个字符。
@@ -854,28 +916,31 @@ pub fn progressive_collapse(messages: &[ChatMessage]) -> CollapseResult {
             estimated_chars_freed: 0,
         };
     }
-    let total = messages.len();
-    let mut result = Vec::with_capacity(total);
+    let boundaries = DEFAULT_COLLAPSE_LEVELS.map(|level| {
+        let boundary = messages.len().saturating_sub(level.max_age_messages());
+        (level, align_to_batch_start(messages, boundary))
+    });
+    let mut result = Vec::with_capacity(messages.len());
     let mut collapsed_count = 0_usize;
     let mut estimated_chars_freed = 0_u64;
+    let mut tasks = TaskReceipts::default();
 
     for (index, message) in messages.iter().enumerate() {
+        let task = tasks.observe(message);
         // 规则：纯用户消息永远保留原文。
         if message.role == Role::User {
             result.push(message.clone());
             continue;
         }
-        let distance_from_tail = total - 1 - index;
-        let level = DEFAULT_COLLAPSE_LEVELS
+        let level = boundaries
             .iter()
-            .copied()
-            .find(|level| distance_from_tail < level.max_age_messages())
+            .find_map(|&(level, start)| (index >= start).then_some(level))
             .unwrap_or(CollapseLevel::SkeletonRetention);
         if level == CollapseLevel::FullRetention {
             result.push(message.clone());
             continue;
         }
-        match collapse_message(message, level) {
+        match collapse_message(message, level, task) {
             Some(collapsed) => {
                 let before = collapse_relevant_chars(message);
                 let after = collapse_relevant_chars(&collapsed);
@@ -907,11 +972,25 @@ pub fn progressive_collapse(messages: &[ChatMessage]) -> CollapseResult {
 
 /// 单条消息折叠（旧 `collapseMessage`：仅动内容，保留 role 与
 /// `tool_call_id` / `tool_calls` 结构）。
-fn collapse_message(message: &ChatMessage, level: CollapseLevel) -> Option<ChatMessage> {
-    if !matches!(message.role, Role::Assistant | Role::Tool) {
+fn collapse_message(
+    message: &ChatMessage,
+    level: CollapseLevel,
+    task: bool,
+) -> Option<ChatMessage> {
+    if !matches!(message.role, Role::Assistant | Role::Tool)
+        || message.content == crate::normalize::ORPHAN_TOOL_RESULT
+    {
         return None;
     }
-    let collapsed = level.collapse(&message.content)?;
+    // Some providers see only the tool's text. Keep the error and its final
+    // diagnostic even when successful results of the same age can be cleared.
+    let collapsed = if task {
+        task_excerpt(&message.content, SUMMARY_KEEP_CHARS)?
+    } else if message.role == Role::Tool && message.tool_result_is_error() == Some(true) {
+        snip_if_needed(&message.content, SUMMARY_KEEP_CHARS)?
+    } else {
+        level.collapse(&message.content)?
+    };
     let mut next = message.clone();
     next.content = collapsed;
     Some(next)
@@ -1050,11 +1129,49 @@ mod tests {
 
     #[test]
     fn micro_compact_rejects_a_placeholder_that_does_not_reduce_tokens() {
-        let messages = compactable_history(&["tiny".to_owned()]);
+        let messages = compactable_history(&[
+            String::new(),
+            "tiny".to_owned(),
+            "短".repeat(CLEARED_MESSAGE.chars().count()),
+        ]);
         let result = micro_compact(&messages, 10, MODEL);
         assert_eq!(result.messages, messages);
         assert_eq!(result.cleared_count, 0);
         assert_eq!(result.tokens_freed, 0);
+    }
+
+    #[test]
+    fn micro_compact_only_clears_receipts_with_individual_token_savings() {
+        let marker_chars = CLEARED_MESSAGE.chars().count();
+        let mut messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "",
+                ["empty", "short", "equal", "rounded", "long"]
+                    .into_iter()
+                    .map(|id| call(id, "Read"))
+                    .collect(),
+            ),
+            ChatMessage::tool_result("empty", "", false),
+            ChatMessage::tool_result("short", "处理完成".repeat(4), false),
+            ChatMessage::tool_result("equal", "中".repeat(marker_chars), false),
+            ChatMessage::tool_result("rounded", "x".repeat(marker_chars + 1), false),
+            ChatMessage::tool_result("long", "long result ".repeat(1_000), false),
+        ];
+        messages.extend((0..10).map(|_| ChatMessage::user("next")));
+        let candidate = micro_compact(&messages, 10, MODEL);
+        assert_eq!(candidate.cleared_count, 1);
+        assert_eq!(candidate.messages[..5], messages[..5]);
+        assert_eq!(
+            candidate.messages[5],
+            ChatMessage::tool_result("long", CLEARED_MESSAGE, false)
+        );
+        let result = ContextCascade::new().execute_pre_api_cascade(
+            messages,
+            MODEL,
+            &AutoCompactTrackingState::initial(),
+        );
+        assert!(result.micro_compact_executed);
+        assert_eq!(result.messages, candidate.messages);
     }
 
     #[test]
@@ -1150,6 +1267,147 @@ mod tests {
             ChatMessage::tool("t1", "y".repeat(400)),
         ];
         assert_eq!(micro_compact(&protected, 10, MODEL).cleared_count, 0);
+    }
+
+    #[test]
+    fn micro_compact_does_not_clear_a_different_tool_using_the_same_id() {
+        let messages = vec![
+            ChatMessage::assistant_tool_calls("", vec![call("same", "MysteryTool")]),
+            ChatMessage::tool("same", "important ".repeat(200)),
+            ChatMessage::assistant_tool_calls("", vec![call("same", "Read")]),
+            ChatMessage::tool("same", "disposable ".repeat(200)),
+        ];
+        let result = micro_compact(&messages, 0, MODEL);
+        assert_eq!(result.cleared_count, 1);
+        assert_eq!(result.messages[1], messages[1]);
+        assert_eq!(result.messages[3].content, CLEARED_MESSAGE);
+    }
+
+    #[test]
+    fn old_task_results_keep_identity_status_and_version_even_when_output_is_large() {
+        let long = serde_json::json!({
+            "taskId":"child-17", "runId":"run-2", "status":"failed", "resultVersion":3,
+            "output":"报告".repeat(2000), "usageSummary":{"details":"x".repeat(400)},
+            "waitExpired":false, "partial":true,
+        })
+        .to_string();
+        let launch =
+            "Agent launched in background.\nAgent ID: agent-12345678\nResults are pending.";
+        let mut messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![call("launch", "Agent"), call("same", "TaskOutput")],
+            ),
+            ChatMessage::tool_result("same", &long, true),
+            ChatMessage::tool_result("launch", launch, false),
+            ChatMessage::assistant_tool_calls("", vec![call("same", "Read")]),
+            ChatMessage::tool_result("same", &long, false),
+        ];
+        messages.extend((0..40).map(|_| ChatMessage::assistant("padding")));
+        let collapsed = progressive_collapse(&messages).messages;
+        for shortened in [&snip_tool_results(&messages, 256), &collapsed] {
+            let task = &shortened[1];
+            let body: serde_json::Value = serde_json::from_str(&task.content).unwrap();
+            assert_eq!(body["taskId"], "child-17");
+            assert_eq!(body["runId"], "run-2");
+            assert_eq!(body["status"], "failed");
+            assert_eq!(body["resultVersion"], 3);
+            assert_eq!(body["detailsOmitted"], true);
+            assert_eq!(task.tool_result_is_error(), Some(true));
+            assert_eq!(shortened[2].content, launch);
+            assert!(!shortened[4].content.contains("detailsOmitted"));
+        }
+        assert_eq!(progressive_collapse(&collapsed).messages, collapsed);
+    }
+
+    #[test]
+    fn lightweight_compaction_protects_the_whole_parallel_batch() {
+        let mut messages = vec![
+            ChatMessage::assistant_tool_calls("", vec![call("old", "Read")]),
+            ChatMessage::tool_result("old", "old ".repeat(2_000), false),
+            ChatMessage::assistant_tool_calls(
+                "plan ".repeat(200),
+                (0..20).map(|i| call(&i.to_string(), "Read")).collect(),
+            ),
+        ];
+        messages.extend((0..20).rev().map(|i| {
+            ChatMessage::tool_result(i.to_string(), format!("{i} {}", "x".repeat(2_000)), false)
+        }));
+        messages.push(ChatMessage::user("只审查，暂停写入"));
+        let result = ContextCascade::new().execute_pre_api_cascade(
+            messages.clone(),
+            MODEL,
+            &AutoCompactTrackingState::initial(),
+        );
+        assert!(result.micro_compact_executed);
+        assert_eq!(result.messages[1].content, CLEARED_MESSAGE);
+        assert_eq!(result.messages[2..], messages[2..]);
+        assert_eq!(progressive_collapse(&messages).messages[2..], messages[2..]);
+    }
+
+    #[test]
+    fn projected_images_keep_their_tool_batch_in_the_same_retention_level() {
+        let mut messages = vec![
+            ChatMessage::assistant_tool_calls("", vec![call("read", "Read")]),
+            ChatMessage::tool_result("read", "first line ".repeat(1_000), false),
+            ChatMessage::user("tool image")
+                .with_metadata(Some(serde_json::json!({"syntheticToolImages": true}))),
+        ];
+        messages.extend((0..9).map(|_| ChatMessage::user("next")));
+        assert_eq!(micro_compact(&messages, 10, MODEL).cleared_count, 0);
+        assert_eq!(progressive_collapse(&messages).collapsed_count, 0);
+
+        messages.extend((0..20).map(|_| ChatMessage::user("next")));
+        let older = progressive_collapse(&messages);
+        let receipt = &older.messages[1];
+        assert!(receipt.content.starts_with("first line "));
+        assert!(receipt.content.ends_with("[content truncated by system]"));
+        assert_eq!(receipt.tool_result_is_error(), Some(false));
+    }
+
+    #[test]
+    fn lightweight_compaction_keeps_bounded_failure_diagnostics_in_mixed_batches() {
+        let mut messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![
+                    call("ok", "Read"),
+                    call("short", "Bash"),
+                    call("long", "Edit"),
+                ],
+            ),
+            ChatMessage::tool_result("ok", "output ".repeat(2_000), false),
+            ChatMessage::tool_result("short", "TOOL_NOT_STARTED", true),
+            ChatMessage::tool_result(
+                "long",
+                format!("写入失败 {} 请先读取", "详情".repeat(1_000)),
+                true,
+            ),
+        ];
+        messages.extend((0..40).map(|_| ChatMessage::user("next")));
+        let result = ContextCascade::new().execute_pre_api_cascade(
+            messages.clone(),
+            MODEL,
+            &AutoCompactTrackingState::initial(),
+        );
+        assert_eq!(result.messages[1].content, CLEARED_MESSAGE);
+        assert_eq!(result.messages[2], messages[2]);
+        let error = &result.messages[3];
+        assert_eq!(error.tool_result_is_error(), Some(true));
+        assert!(error.content.starts_with("写入失败"));
+        assert!(error.content.ends_with("请先读取"));
+        assert!(error.content.chars().count() <= super::SUMMARY_KEEP_CHARS);
+    }
+
+    #[test]
+    fn lightweight_compaction_preserves_unknown_effect_warnings() {
+        let mut messages = vec![
+            ChatMessage::assistant_tool_calls("", vec![call("write", "Write")]),
+            ChatMessage::tool("write", crate::normalize::ORPHAN_TOOL_RESULT),
+        ];
+        messages.extend((0..40).map(|_| ChatMessage::user("next")));
+        assert_eq!(micro_compact(&messages, 10, MODEL).messages, messages);
+        assert_eq!(progressive_collapse(&messages).messages, messages);
     }
 
     #[test]

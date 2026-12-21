@@ -133,3 +133,18 @@ class TestDiscoverCapabilities:
         for domain, info in CAPABILITY_REGISTRY.items():
             if not info.is_available:
                 assert len(info.unavailable_reason) > 0, f"{domain.name} 不可用但无原因"
+
+
+def test_analysis_domains_require_working_grammar_and_clear_stale_failure(monkeypatch):
+    from dataclasses import replace
+    from services.tree_sitter_service import TreeSitterService
+
+    for domain in (CapabilityDomain.CODE_INTEL, CapabilityDomain.CODE_QUALITY, CapabilityDomain.ANALYSIS):
+        info = replace(CAPABILITY_REGISTRY[domain])
+        assert {"tree_sitter", "tree_sitter_languages"} <= set(info.required_packages)
+        with monkeypatch.context() as broken:
+            broken.setattr(TreeSitterService, "extract_symbols", lambda *_: [])
+            assert not check_capability(info)
+            assert "语法探测失败" in info.unavailable_reason
+        assert check_capability(info)
+        assert info.unavailable_reason == ""

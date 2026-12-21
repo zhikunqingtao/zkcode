@@ -130,7 +130,7 @@ pub(crate) fn insert_message_in_current_write(
         params![now_iso, session_id],
     )?;
     Ok(Some(MessageRecord {
-        meta: msg.meta.clone(),
+        meta: origin_meta(&attribution.origin, msg.meta.clone()),
         id: message_id.to_owned(),
         session_id: session_id.to_owned(),
         role: msg.role,
@@ -192,70 +192,85 @@ fn insert_message(
     Ok(inserted)
 }
 
-/// 同步加载会话全量消息（`seq_num` 升序；供详情与消息分页复用）。
-///
-/// 未知 role 的行跳过（对齐 `mapRowToMessage` 的 catch→empty 语义）；
-/// `content_json` 宽容解析见 [`parse_blocks`]。
+// taskResult is a read projection of messages.origin, never caller metadata.
+pub(super) fn origin_meta(
+    origin: &str,
+    mut meta: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if origin == "task_result" {
+        let mut flags = serde_json::json!({"taskResult": true});
+        // Passive fork provenance keeps the replay label without reviving
+        // source grants, task bindings, or arbitrary metadata.
+        if let Some(history) = meta.filter(|value| value["historicalReference"] == true) {
+            for field in [
+                "historicalReference",
+                "forkSourceSessionId",
+                "forkSourceMessageId",
+                "forkSnapshotSha256",
+            ] {
+                if let Some(value) = history.get(field) {
+                    flags[field] = value.clone();
+                }
+            }
+        }
+        return Some(flags);
+    }
+    if let Some(serde_json::Value::Object(fields)) = &mut meta {
+        fields.remove("taskResult");
+    }
+    meta
+}
+
+fn row_meta(
+    conn: &Connection,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Option<serde_json::Value>> {
+    let raw = crate::content::load_optional(conn, &row.get::<_, String>(1)?, row.get(9)?)?;
+    Ok(origin_meta(
+        row.get_ref(10)?.as_str()?,
+        parse_metadata(raw)?,
+    ))
+}
+
+// All three queries select the same eleven columns. Origin and ephemeral
+// ownership must be decoded identically for replay, direct reads and live receipts.
+pub(super) fn message_from_row(
+    conn: &Connection,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Option<MessageRecord>> {
+    let Some(role) = MessageRole::parse(row.get_ref(2)?.as_str()?) else {
+        return Ok(None);
+    };
+    let session_id = row.get::<_, String>(1)?;
+    let content = crate::content::load_row_text(conn, &session_id, row.get(3)?)?;
+    Ok(Some(MessageRecord {
+        meta: row_meta(conn, row)?,
+        id: row.get(0)?,
+        session_id,
+        role,
+        content: parse_blocks(&content),
+        stop_reason: row.get(4)?,
+        input_tokens: row.get(5)?,
+        output_tokens: row.get(6)?,
+        created_at: parse_rfc3339_millis(row.get_ref(7)?.as_str()?).unwrap_or(0),
+        seq_num: row.get(8)?,
+    }))
+}
+
+/// Load session history in sequence order, tolerating unknown legacy roles.
 pub(super) fn load_message_rows(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Vec<MessageRecord>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT id, session_id, role, content_json, stop_reason,
-                input_tokens, output_tokens, created_at, seq_num, metadata_json
+                input_tokens, output_tokens, created_at, seq_num, metadata_json, origin
          FROM messages WHERE session_id = ?1 ORDER BY seq_num ASC",
     )?;
-    let rows = stmt
-        .query_map(params![session_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                crate::content::load_row_text(conn, &row.get::<_, String>(1)?, row.get(3)?)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-                parse_metadata(crate::content::load_optional(
-                    conn,
-                    &row.get::<_, String>(1)?,
-                    row.get(9)?,
-                )?)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .filter_map(
-            |(
-                id,
-                sid,
-                role,
-                content_json,
-                stop_reason,
-                in_tok,
-                out_tok,
-                created_iso,
-                seq,
-                meta,
-            )| {
-                let role = MessageRole::parse(&role)?;
-                Some(MessageRecord {
-                    meta,
-                    id,
-                    session_id: sid,
-                    role,
-                    content: parse_blocks(&content_json),
-                    stop_reason,
-                    input_tokens: in_tok,
-                    output_tokens: out_tok,
-                    seq_num: seq,
-                    created_at: parse_rfc3339_millis(&created_iso).unwrap_or(0),
-                })
-            },
-        )
-        .collect())
+    Ok(stmt
+        .query_map([session_id], |row| message_from_row(conn, row))?
+        .filter_map(Result::transpose)
+        .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// Decorate display copies only; stored messages and model history stay immutable.
@@ -358,6 +373,125 @@ fn validate_attribution(
         )?;
         if owned != 1 {
             return Err(DbError::Invalid("MESSAGE_RUN_NOT_OWNED".to_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// Reconstruct a single continued answer from adjacent, owned segments. Runtime
+/// provenance is checked in SQL, never inferred from client-controlled metadata.
+/// This is a read projection. The final ID, individual token counts and original
+/// transcript blocks remain authoritative.
+fn continuation_prefix(
+    conn: &Connection,
+    session_id: &str,
+    task_id: &str,
+    run_id: &str,
+    final_id: &str,
+) -> Result<String, DbError> {
+    let mut query = conn.prepare_cached(
+        "SELECT hint.metadata_json, previous.id, previous.content_json
+         FROM messages current
+         JOIN messages hint ON hint.session_id=current.session_id AND hint.seq_num=current.seq_num-1
+         JOIN messages previous ON previous.session_id=current.session_id AND previous.seq_num=current.seq_num-2
+         WHERE current.id=?1 AND current.session_id=?2 AND current.task_id=?3 AND current.run_id=?4
+         AND current.role='assistant' AND current.origin='conversation' AND current.source_task_id IS NULL
+         AND current.stop_reason IN ('max_tokens','end_turn')
+         AND hint.task_id=?3 AND hint.run_id=?4 AND hint.role='user' AND hint.origin='runtime'
+         AND hint.source_task_id IS NULL
+         AND previous.task_id=?3 AND previous.run_id=?4 AND previous.role='assistant'
+         AND previous.origin='conversation' AND previous.source_task_id IS NULL
+         AND previous.stop_reason='max_tokens'",
+    )?;
+    let mut current = final_id.to_owned();
+    let mut segments = Vec::new();
+    loop {
+        let row = query
+            .query_row(params![current, session_id, task_id, run_id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .optional()?;
+        let Some((hint, previous, encoded)) = row else {
+            break;
+        };
+        let metadata = parse_metadata(crate::content::load_optional(conn, session_id, hint)?)?;
+        if !metadata.as_ref().is_some_and(is_output_continuation) {
+            break;
+        }
+        let blocks = parse_blocks(&crate::content::load_text(conn, session_id, &encoded)?);
+        segments.push(visible_text(&blocks));
+        current = previous;
+    }
+    Ok(segments.into_iter().rev().collect())
+}
+
+fn is_output_continuation(meta: &serde_json::Value) -> bool {
+    meta.get("outputContinuation")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && meta
+            .get("runtimeRecovery")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && meta.get("steering").is_none()
+}
+
+fn visible_text(blocks: &[StoredBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            StoredBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl MessageRecord {
+    /// Visible text in the same order as the durable result validator.
+    #[must_use]
+    pub fn visible_text(&self) -> String {
+        visible_text(&self.content)
+    }
+
+    /// Hint for an already scoped in-memory transcript. This alone cannot
+    /// authorize a join. The database rechecks owner and origin independently.
+    #[must_use]
+    pub fn marks_output_continuation(&self) -> bool {
+        self.role == MessageRole::User && self.meta.as_ref().is_some_and(is_output_continuation)
+    }
+}
+
+pub(crate) fn task_assistant_text(
+    conn: &Connection,
+    session_id: &str,
+    task_id: &str,
+    run_id: &str,
+    message_id: &str,
+    content_json: &str,
+) -> Result<String, DbError> {
+    let mut text = continuation_prefix(conn, session_id, task_id, run_id, message_id)?;
+    let blocks = parse_blocks(&crate::content::load_text(conn, session_id, content_json)?);
+    text.push_str(&visible_text(&blocks));
+    Ok(text)
+}
+
+pub(crate) fn project_continued_answer(
+    conn: &Connection,
+    task_id: &str,
+    run_id: &str,
+    message: &mut MessageRecord,
+) -> Result<(), DbError> {
+    if message.role == MessageRole::Assistant {
+        let mut prefix =
+            continuation_prefix(conn, &message.session_id, task_id, run_id, &message.id)?;
+        if !prefix.is_empty() {
+            prefix.push_str(&visible_text(&message.content));
+            message.content = vec![StoredBlock::Text { text: prefix }];
         }
     }
     Ok(())
@@ -590,22 +724,21 @@ impl crate::Db {
             if let Some((message_id, content_json)) = conn
                 .query_row(
                     "SELECT id,content_json FROM messages
-                     WHERE task_id=?1 AND run_id=?2 AND role='assistant'
+                     WHERE task_id=?1 AND run_id=?2 AND role='assistant' AND session_id=?3
                      ORDER BY seq_num DESC LIMIT 1",
-                    params![task_id, run_id],
+                    params![task_id, run_id, session_id],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
                 .optional()?
             {
-                let content_json = crate::content::load_text(conn, &session_id, &content_json)?;
-                let persisted = parse_blocks(&content_json)
-                    .iter()
-                    .filter_map(|block| match block {
-                        StoredBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let persisted = task_assistant_text(
+                    conn,
+                    &session_id,
+                    &task_id,
+                    &run_id,
+                    &message_id,
+                    &content_json,
+                )?;
                 if persisted != content {
                     return Err(DbError::Invalid(
                         "FINAL_ASSISTANT_CONTENT_MISMATCH".to_owned(),
@@ -705,7 +838,7 @@ impl crate::Db {
             }
             let mut stmt = conn.prepare(
                 "SELECT id, session_id, role, content_json, stop_reason,
-                        input_tokens, output_tokens, created_at, seq_num, metadata_json
+                        input_tokens, output_tokens, created_at, seq_num, metadata_json, origin
                  FROM messages WHERE session_id = ?1
                  ORDER BY seq_num ASC LIMIT ?2 OFFSET ?3",
             )?;
@@ -725,11 +858,7 @@ impl crate::Db {
                         row.get::<_, i64>(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, i64>(8)?,
-                        parse_metadata(crate::content::load_optional(
-                            conn,
-                            &row.get::<_, String>(1)?,
-                            row.get(9)?,
-                        )?)?,
+                        row_meta(conn, row)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -816,64 +945,16 @@ impl crate::Db {
     ) -> Result<Option<MessageRecord>, DbError> {
         let message_id = message_id.to_owned();
         self.with_reader(move |conn| {
-            let row = conn
+            Ok(conn
                 .query_row(
-                    "SELECT id, session_id, role, content_json, stop_reason,
-                            input_tokens, output_tokens, created_at, seq_num, metadata_json
-                     FROM messages WHERE id = ?1",
-                    params![message_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            crate::content::load_row_text(
-                                conn,
-                                &row.get::<_, String>(1)?,
-                                row.get(3)?,
-                            )?,
-                            row.get::<_, Option<String>>(4)?,
-                            row.get::<_, i64>(5)?,
-                            row.get::<_, i64>(6)?,
-                            row.get::<_, String>(7)?,
-                            row.get::<_, i64>(8)?,
-                            parse_metadata(crate::content::load_optional(
-                                conn,
-                                &row.get::<_, String>(1)?,
-                                row.get(9)?,
-                            )?)?,
-                        ))
-                    },
+                    "SELECT id,session_id,role,content_json,stop_reason,
+                        input_tokens,output_tokens,created_at,seq_num,metadata_json,origin
+                 FROM messages WHERE id=?1",
+                    [message_id],
+                    |row| message_from_row(conn, row),
                 )
-                .optional()?;
-            Ok(row.and_then(
-                |(
-                    id,
-                    sid,
-                    role,
-                    content_json,
-                    stop_reason,
-                    in_tok,
-                    out_tok,
-                    created_iso,
-                    seq,
-                    meta,
-                )| {
-                    let role = MessageRole::parse(&role)?;
-                    Some(MessageRecord {
-                        meta,
-                        id,
-                        session_id: sid,
-                        role,
-                        content: parse_blocks(&content_json),
-                        stop_reason,
-                        input_tokens: in_tok,
-                        output_tokens: out_tok,
-                        seq_num: seq,
-                        created_at: parse_rfc3339_millis(&created_iso).unwrap_or(0),
-                    })
-                },
-            ))
+                .optional()?
+                .flatten())
         })
         .await
     }
@@ -899,27 +980,169 @@ mod display_tests {
         CleanupStatus, CommitTaskResult, CreateTaskWithRun, ResultStatus, VerificationStatus,
     };
 
-    async fn failed_boundary(db: &crate::Db, session: &str) -> MessageRecord {
-        let task = db
-            .create_task_with_run(&CreateTaskWithRun {
-                task_id: uuid::Uuid::new_v4().to_string(),
-                run_id: uuid::Uuid::new_v4().to_string(),
-                root_session_id: session.to_owned(),
-                transcript_session_id: session.to_owned(),
-                parent_task_id: None,
-                parent_run_id: None,
-                creator_tool_use_id: None,
-                ordinal: 0,
-                description: "diagnostic regression".into(),
-                prompt: None,
-                task_type: "agent".into(),
-                model: "fixture".into(),
-                working_dir: "/tmp".into(),
-                execution_config_json: "{}".into(),
-                startup_epoch: 1,
-            })
+    async fn start_task(db: &crate::Db, session: &str) -> crate::CreateTaskWithRunOutcome {
+        db.create_task_with_run(&CreateTaskWithRun {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            run_id: uuid::Uuid::new_v4().to_string(),
+            root_session_id: session.to_owned(),
+            transcript_session_id: session.to_owned(),
+            parent_task_id: None,
+            parent_run_id: None,
+            creator_tool_use_id: None,
+            ordinal: 0,
+            description: "diagnostic regression".into(),
+            prompt: None,
+            task_type: "agent".into(),
+            model: "fixture".into(),
+            working_dir: "/tmp".into(),
+            execution_config_json: "{}".into(),
+            startup_epoch: 1,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn origin_alone_identifies_receipts_on_live_and_paginated_messages() {
+        let db = crate::Db::open_in_memory().unwrap();
+        let sid = db.create_session("fixture", "/tmp").await.unwrap().id;
+        let mut live = vec![];
+        for origin in ["conversation", "task_result"] {
+            let message = NewMessage {
+                meta: Some(serde_json::json!({"taskResult":true,"example":true})),
+                role: MessageRole::User,
+                content: vec![StoredBlock::Text {
+                    text: "<task-result id='x'>hi</task-result>".into(),
+                }],
+                stop_reason: None,
+                input_tokens: 0,
+                output_tokens: 0,
+            };
+            live.push(
+                db.append_attributed_message(
+                    &sid,
+                    message,
+                    MessageAttribution {
+                        origin: origin.into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        assert!(live[0].meta.as_ref().unwrap().get("taskResult").is_none());
+        assert_eq!(live[1].meta.as_ref().unwrap()["taskResult"], true);
+        assert_eq!(
+            db.get_session_for_display(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .messages,
+            live
+        );
+        let mut cursor = None;
+        for row in live {
+            let page = db
+                .list_messages_for_display(&sid, cursor.as_deref(), 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.messages[0], row);
+            assert_eq!(db.get_message_by_id(&row.id).await.unwrap().unwrap(), row);
+            cursor = page.next_cursor;
+        }
+    }
+
+    #[tokio::test]
+    async fn only_runtime_continuations_join_assistant_content_and_workbench_projection() {
+        let marker = serde_json::json!({"runtimeRecovery":true,"outputContinuation":true});
+        for (origin, metadata, finish, joins) in [
+            ("runtime", marker.clone(), "end_turn", true),
+            ("runtime", marker.clone(), "max_tokens", true),
+            ("runtime", marker.clone(), "tool_use", false),
+            ("conversation", marker, "end_turn", false),
+            (
+                "runtime",
+                serde_json::json!({"outputContinuation":true}),
+                "end_turn",
+                false,
+            ),
+            (
+                "runtime",
+                serde_json::json!({"runtimeRecovery":true,"outputContinuation":true,"steering":true}),
+                "end_turn",
+                false,
+            ),
+        ] {
+            let db = crate::Db::open_in_memory().unwrap();
+            let session = "continued";
+            db.create_session_with_id(session, "fixture", "/tmp")
+                .await
+                .unwrap();
+            let task = start_task(&db, session).await;
+            let attr = MessageAttribution {
+                task_id: Some(task.task.id.clone()),
+                run_id: Some(task.run_id.clone()),
+                origin: "conversation".into(),
+                source_task_id: None,
+            };
+            let assistant = |text: &str, stop: &str| {
+                NewMessage::assistant(
+                    vec![StoredBlock::Text {
+                        text: text.to_owned(),
+                    }],
+                    Some(stop.to_owned()),
+                    None,
+                )
+            };
+            db.append_attributed_message(session, assistant("A", "max_tokens"), attr.clone())
+                .await
+                .unwrap();
+            db.append_attributed_message(
+                session,
+                NewMessage {
+                    meta: Some(metadata),
+                    role: MessageRole::User,
+                    content: vec![StoredBlock::Text {
+                        text: "continue".into(),
+                    }],
+                    stop_reason: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                MessageAttribution {
+                    origin: origin.to_owned(),
+                    ..attr.clone()
+                },
+            )
             .await
             .unwrap();
+            let mut last = db
+                .append_attributed_message(session, assistant("B", finish), attr)
+                .await
+                .unwrap();
+            let (expected, rejected) = if joins { ("AB", "B") } else { ("B", "AB") };
+            assert_eq!(
+                db.ensure_task_final_assistant(&task.task.id, &task.run_id, expected)
+                    .await
+                    .unwrap(),
+                last.id
+            );
+            assert!(matches!(
+                db.ensure_task_final_assistant(&task.task.id,&task.run_id,rejected).await,
+                Err(DbError::Invalid(reason)) if reason=="FINAL_ASSISTANT_CONTENT_MISMATCH"
+            ));
+            db.with_conn_blocking(|conn| {
+                project_continued_answer(conn, &task.task.id, &task.run_id, &mut last)
+            })
+            .unwrap();
+            assert_eq!(visible_text(&last.content), expected);
+        }
+    }
+
+    async fn failed_boundary(db: &crate::Db, session: &str) -> MessageRecord {
+        let task = start_task(db, session).await;
         let message = db.append_attributed_message(session, NewMessage {
             meta: Some(serde_json::json!({"subtype":"task_boundary","boundary_kind":"run","task_id":"not-the-run-id"})),
             role: MessageRole::System,
@@ -1115,7 +1338,7 @@ mod display_tests {
     }
 
     #[tokio::test]
-    async fn pricing_status_counts_finished_unknown_costs_without_changing_usage_or_subtotals() {
+    async fn pricing_status_separates_unpriced_usage_from_pending_calls() {
         let db = crate::Db::open_in_memory().unwrap();
         db.create_session_with_id("pricing-calls", "fixture", "/tmp")
             .await
@@ -1150,9 +1373,11 @@ mod display_tests {
             conn.execute("UPDATE llm_calls SET status='started',finished_at=NULL WHERE call_id='unknown-call'",[])?;
             Ok(())
         }).await.unwrap();
-        assert_eq!(
-            db.get_pricing_status("pricing-calls").await.unwrap(),
-            (false, false)
-        );
+        let pending = db.cost_summary("pricing-calls").await.unwrap();
+        assert_eq!(pending.session_pricing_status, "unknown");
+        assert_eq!(pending.total_pricing_status, "unknown");
+        assert!(!pending.usage_complete);
+        assert_eq!(pending.usage.input_tokens, 0);
+        assert_eq!(pending.usage.output_tokens, 0);
     }
 }

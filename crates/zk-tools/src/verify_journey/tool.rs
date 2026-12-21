@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use super::checks::{
     CheckKind, CheckPlan, CheckResult, CheckStatus, JourneyReport, ProjectKind, default_command,
 };
-use crate::input::{RESULTS_TRUNCATED, failure, truncate_chars};
+use crate::input::failure;
 use crate::process;
 use crate::tool::{MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput};
 
@@ -302,15 +302,11 @@ async fn execute_check(
             } else {
                 format!("{}{}", outcome.stdout, outcome.stderr)
             };
-            let (output, clipped) = truncate_chars(merged, MAX_CHECK_OUTPUT_CHARS);
-            let output = if clipped {
-                format!("{output}{RESULTS_TRUNCATED}")
-            } else {
-                output
-            };
+            let (output, clipped) = process::preview(merged, MAX_CHECK_OUTPUT_CHARS);
             let (status, skip_reason) = if outcome.cancelled {
                 (CheckStatus::Skip, Some("cancelled".to_owned()))
-            } else if outcome.exit_code == 0 && !outcome.timed_out {
+            } else if outcome.exit_code == 0 && !outcome.timed_out && outcome.termination_confirmed
+            {
                 (CheckStatus::Pass, None)
             } else {
                 (CheckStatus::Fail, None)
@@ -626,6 +622,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_check_keeps_the_final_error_in_the_report() {
+        let dir = temp_dir("run-diagnostics");
+        let output = EngineeringCheckRunnerTool.execute(
+            json!({"checks":[{"kind":"custom","command":"printf '%06000d' 0; echo final-error >&2; exit 1"}]}),
+            ctx(&dir, CancellationToken::new()),
+        ).await;
+        assert!(output.is_error);
+        assert!(output.content.contains("final-error"));
+        let check = &output.metadata.unwrap()["structuredResult"]["checks"][0];
+        assert_eq!(check["truncated"], true);
+        assert!(check["output"].as_str().unwrap().chars().count() <= MAX_CHECK_OUTPUT_CHARS);
+    }
+
+    #[tokio::test]
     async fn unknown_project_skips_kinds_without_default_command() {
         let dir = temp_dir("run-skip");
         let output = EngineeringCheckRunnerTool
@@ -637,6 +647,7 @@ mod tests {
         assert!(!output.is_error);
         let report = &output.metadata.expect("metadata")["structuredResult"];
         assert_eq!(report["status"], "skip");
+        assert!(output.content.contains("未完成验证"));
         assert_eq!(report["projectKind"], "unknown");
         assert_eq!(report["skipped"], 2);
         assert!(

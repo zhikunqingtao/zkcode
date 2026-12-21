@@ -1099,6 +1099,7 @@ mod tests {
                 output_tokens: 22,
                 cache_read_input_tokens: 3,
                 cache_creation_input_tokens: 4,
+                ..zk_protocol::Usage::default()
             },
             total_cost_usd: 0.5,
             summary: None,

@@ -204,3 +204,49 @@ async fn empty_restore_is_authoritative_and_outbox_route_mismatch_fails_closed()
         .expect_err("cross-session route must fail");
     assert!(error.to_string().contains("WS_OUTBOX_ROUTE_MISMATCH"));
 }
+
+#[tokio::test]
+async fn run_prompt_fingerprint_is_first_write_only_and_excludes_ephemeral_sessions() {
+    let db = Db::open_in_memory().unwrap();
+    for (prompt, expected) in [
+        ("", "e3b0c44298fc1c14"),
+        (" ", "36a9e7f1c95b82ff"),
+        ("你好", "670d9743542cae3e"),
+    ] {
+        let session = db.create_session("test-model", "/tmp").await.unwrap();
+        let run = db
+            .create_task_with_run(&root_request(&session.id))
+            .await
+            .unwrap();
+        db.record_run_prompt(&run.run_id, prompt).await.unwrap();
+        db.record_run_prompt(&run.run_id, "different")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.find_run_by_id(&run.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .prompt_hash
+                .as_deref(),
+            Some(expected)
+        );
+    }
+    let (session, _lease) = db
+        .create_ephemeral_session("test-model", "/tmp", "DONT_ASK")
+        .await
+        .unwrap();
+    let run = db
+        .create_task_with_run(&root_request(&session))
+        .await
+        .unwrap();
+    db.record_run_prompt(&run.run_id, "private").await.unwrap();
+    assert!(
+        db.find_run_by_id(&run.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .prompt_hash
+            .is_none()
+    );
+}

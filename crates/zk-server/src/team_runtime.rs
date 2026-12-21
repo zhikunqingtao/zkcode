@@ -370,6 +370,7 @@ impl TeamRuntime {
                 allowed_tools,
                 allow_write_tools: write_allowed,
                 write_tool_allowlist: None,
+                write_paths: None,
                 include_project_prompt: true,
             },
         };
@@ -463,6 +464,14 @@ impl TeamRuntime {
                 (
                     id.clone(),
                     zk_protocol::WorkerSnapshot {
+                        run_id: worker["runId"].as_str().map(str::to_owned),
+                        anomaly_rules: worker["anomalyRules"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
                         worker_id: id,
                         status: status.into(),
                         current_task: worker["task"]["id"].as_str().map(str::to_owned),
@@ -492,24 +501,21 @@ impl TeamRuntime {
             });
     }
     pub(crate) async fn projection(&self, team: &TeamDefinition) -> Result<Value, String> {
-        let items = self
+        let (team, items) = self
             .db
-            .team_work_items(&team.id)
+            .team_snapshot(team)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| error.to_string())?;
         let mut workers = Vec::new();
         let mut active = 0;
         let mut completed = 0;
         let mut queued = 0;
-        for item in items {
-            let task = match item.task_id.as_deref() {
-                Some(id) => self
-                    .tasks
-                    .get_owned(&team.session_id, id)
-                    .await
-                    .map_err(|e| e.to_string())?,
-                None => None,
-            };
+        for zk_db::TeamWorkerSnapshot {
+            item,
+            task,
+            activity,
+        } in items
+        {
             if let Some(task) = &task {
                 if !task.status.is_terminal() {
                     active += 1;
@@ -520,15 +526,15 @@ impl TeamRuntime {
             } else if matches!(item.status.as_str(), "queued" | "claimed") {
                 queued += 1;
             }
-            let (tool_count, reported_tokens) = match item.task_id.as_deref() {
-                Some(id) => self
-                    .db
-                    .team_worker_activity(id)
-                    .await
-                    .map_err(|error| error.to_string())?,
-                None => (0, 0),
-            };
-            workers.push(json!({"workerId":item.task_id.as_deref().unwrap_or(&item.id),"queueId":item.id,"toolCallCount":tool_count,"reportedTokens":reported_tokens,"queueStatus":item.status,"status":task.as_ref().map_or(item.status.as_str(),|task|task.status.as_db()),"task":task,"errorCode":item.error_code}));
+            workers.push(json!({
+                "workerId":item.task_id.as_deref().unwrap_or(&item.id),
+                "runId":task.as_ref().and_then(|task|task.current_run_id.as_deref()),
+                "queueId":item.id,"toolCallCount":activity.calls,
+                "reportedTokens":activity.tokens,"anomalyRules":activity.anomaly_rules,
+                "queueStatus":item.status,
+                "status":task.as_ref().map_or(item.status.as_str(),|task|task.status.as_db()),
+                "task":task,"errorCode":item.error_code
+            }));
         }
         let phase = if active > 0 {
             if team.status == "stopping" {
@@ -1367,9 +1373,17 @@ mod tests {
         path: &str,
         body: Option<Value>,
     ) -> (axum::http::StatusCode, Value) {
+        api_request_session_headers(state, path, body, &[]).await
+    }
+    async fn api_request_session_headers(
+        state: &AppState,
+        path: &str,
+        body: Option<Value>,
+        headers: &[&str],
+    ) -> (axum::http::StatusCode, Value) {
         use tower::ServiceExt;
         let method = if body.is_some() { "POST" } else { "GET" };
-        let request = axum::http::Request::builder()
+        let mut request = axum::http::Request::builder()
             .method(method)
             .uri(path)
             .header("Origin", "http://127.0.0.1:5273")
@@ -1377,7 +1391,11 @@ mod tests {
             .header("Content-Type", "application/json")
             .extension(axum::extract::ConnectInfo(
                 "127.0.0.1:51717".parse::<std::net::SocketAddr>().unwrap(),
-            ))
+            ));
+        for session in headers {
+            request = request.header("X-Session-Id", *session);
+        }
+        let request = request
             .body(axum::body::Body::from(
                 body.map_or_else(String::new, |value| value.to_string()),
             ))
@@ -1391,6 +1409,258 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn waiting_worker(
+        state: &AppState,
+        provider: &Provider,
+        parent: &zk_db::CreateTaskWithRunOutcome,
+    ) -> (String, String, String) {
+        provider.wait.store(true, Ordering::Release);
+        enqueue(state, parent, 1).await;
+        state.team_runtime().unwrap().kick("team");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let items = state.db.team_work_items("team").await.unwrap();
+                if provider.calls.load(Ordering::Acquire) > 0
+                    && let Some(worker) = items[0].task_id.as_ref()
+                {
+                    let task = state
+                        .db
+                        .find_runtime_task_by_id(worker)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    return (
+                        worker.clone(),
+                        task.current_run_id.unwrap(),
+                        format!("/api/swarm/team/worker/{worker}/abort"),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn active_team_forwards_only_run_scoped_warning_codes_to_coordinator() {
+        use zk_db::{CleanupStatus, NewToolInvocation, ToolInvocationStatus};
+        let (state, provider, parent, team, path) = fixture_with_policy(false, true).await;
+        let (worker, run, endpoint) = waiting_worker(&state, &provider, &parent).await;
+        let runtime = state.team_runtime().unwrap();
+        let mut events = runtime.events.subscribe();
+        for index in 0..8 {
+            let invocation_id = uuid::Uuid::new_v4().to_string();
+            state
+                .db
+                .create_tool_invocation(&NewToolInvocation {
+                    invocation_id: invocation_id.clone(),
+                    task_id: worker.clone(),
+                    run_id: run.clone(),
+                    tool_use_id: format!("sample-{index}"),
+                    tool_name: "Read".into(),
+                    input_json: Some(r#"{"filePath":"private-marker"}"#.into()),
+                    side_effect_class: "read".into(),
+                    directory_generation: Some(1),
+                    connection_generation: None,
+                })
+                .await
+                .unwrap();
+            state
+                .db
+                .transition_tool_invocation_cas(
+                    &invocation_id,
+                    0,
+                    ToolInvocationStatus::Succeeded,
+                    Some(r#"{"filePath":"private-marker"}"#),
+                    None,
+                    None,
+                    CleanupStatus::NotRequired,
+                )
+                .await
+                .unwrap();
+        }
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let payload = serde_json::to_value(event.to_server_message()).unwrap();
+                if payload["workers"][&worker]["anomalyRules"] == json!(["loop_detection"]) {
+                    assert_eq!(event.session_id(), team.session_id);
+                    return payload;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(event["workers"][&worker]["runId"], run);
+        assert_eq!(event["workers"][&worker]["toolCallCount"], 8);
+        assert!(!event.to_string().contains("private-marker"));
+        let mut foreign = team.clone();
+        foreign.session_id = "another-session".into();
+        assert!(runtime.projection(&foreign).await.is_err());
+        let (_, receipt) = api_request(
+            &state,
+            &endpoint,
+            Some(json!({"sessionId":team.session_id,"runId":run})),
+        )
+        .await;
+        assert_eq!(receipt["cancelRequested"], true);
+        assert_eq!(await_team_child(&state, "team").await, worker);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_abort_checks_session_queue_and_attempt_then_audits_once() {
+        use axum::http::StatusCode;
+        let (state, provider, parent, team, path) = fixture_with_policy(false, true).await;
+        let (worker, run, endpoint) = waiting_worker(&state, &provider, &parent).await;
+        let session = team.session_id.as_str();
+        let body = json!({"sessionId":session,"runId":run,
+                          "reason":"private-reason","triggeredBy":"private-actor"});
+        for invalid in [
+            json!({}),
+            json!({"sessionId":" "}),
+            json!({"sessionId":session,"runId":null}),
+        ] {
+            assert_eq!(
+                api_request(&state, &endpoint, Some(invalid)).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let wrong = json!({"sessionId":"other","triggeredBy":session});
+        for (request, headers) in [
+            (wrong, vec![session]),
+            (body.clone(), vec!["other"]),
+            (body.clone(), vec![session, "other"]),
+        ] {
+            assert_eq!(
+                api_request_session_headers(&state, &endpoint, Some(request), &headers)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let mismatched_run = json!({"sessionId":session,"runId":parent.run_id});
+        let (status, error) = api_request(&state, &endpoint, Some(mismatched_run)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "TASK_RUN_STALE");
+        let root = format!("/api/swarm/team/worker/{}/abort", parent.task.id);
+        assert_eq!(
+            api_request(&state, &root, Some(body.clone())).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert!(
+            state
+                .db
+                .find_anomalies_by_swarm("team")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            state
+                .db
+                .find_runtime_task_by_id(&worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            zk_db::TaskStatus::Running
+        );
+
+        let (status, first) =
+            api_request_session_headers(&state, &endpoint, Some(body.clone()), &[session]).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["sessionId"], session);
+        assert_eq!(first["workerId"], worker);
+        assert_eq!(first["runId"], run);
+        assert_eq!(first["swarmId"], "team");
+        assert_eq!(first["cancelRequested"], true);
+        assert_eq!(first["auditRecorded"], true);
+        assert!(matches!(
+            first["status"].as_str(),
+            Some("cancelling" | "cancelled")
+        ));
+        assert!(first["cleanupStatus"].is_string());
+        assert!(!first.to_string().contains("private-"));
+        assert_eq!(await_team_child(&state, "team").await, worker);
+        let (status, replay) = api_request(&state, &endpoint, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["cancelRequested"], false);
+        assert_eq!(replay["status"], "cancelled");
+        assert_eq!(replay["auditRecorded"], true);
+        let audit = state.db.find_anomalies_by_swarm("team").await.unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].rule_id, "worker_abort");
+        assert_eq!(audit[0].worker_id, worker);
+        assert_eq!(
+            audit[0].context_snapshot,
+            Some(json!({"runId":run,"cancelRequested":true}))
+        );
+        assert!(!serde_json::to_string(&audit).unwrap().contains("private-"));
+        assert_eq!(
+            state.db.find_team("team").await.unwrap().unwrap().status,
+            "open"
+        );
+        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_abort_audit_outage_never_replays_work_or_masks_the_partial_failure() {
+        use axum::http::StatusCode;
+        let (state, provider, parent, team, path) = fixture_with_policy(false, true).await;
+        let (worker, _, endpoint) = waiting_worker(&state, &provider, &parent).await;
+        state
+            .db
+            .with_writer(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER abort_outage BEFORE INSERT ON anomaly_events
+                WHEN NEW.rule_id='worker_abort' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let body = json!({"sessionId":team.session_id,"reason":"user_abort","triggeredBy":"anomaly_alert"});
+        let (status, result) = api_request(&state, &endpoint, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+        assert_eq!(result["code"], "WORKER_ABORT_AUDIT_UNCONFIRMED");
+        assert_eq!(await_team_child(&state, "team").await, worker);
+        assert!(
+            state
+                .db
+                .find_anomalies_by_swarm("team")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        state
+            .db
+            .with_writer(|conn| {
+                conn.execute_batch("DROP TRIGGER abort_outage")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (status, replay) = api_request(&state, &endpoint, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["cancelRequested"], false);
+        assert_eq!(replay["auditRecorded"], true);
+        assert_eq!(replay["status"], "cancelled");
+        assert_eq!(
+            state
+                .db
+                .find_anomalies_by_swarm("team")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]
@@ -1454,6 +1724,24 @@ mod tests {
         let (status, view) = api_request(&state, "/api/swarm/api-team", None).await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert_eq!(view["completedTasks"], 1);
+        let (status, receipt) = api_request(
+            &state,
+            &format!("/api/swarm/api-team/worker/{child}/abort"),
+            Some(json!({"sessionId":parent.task.session_id})),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["status"], "succeeded");
+        assert_eq!(receipt["cancelRequested"], false);
+        assert_eq!(receipt["auditRecorded"], false);
+        assert!(
+            state
+                .db
+                .find_anomalies_by_swarm("api-team")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let (status, stopped) =
             api_request(&state, "/api/swarm/api-team/shutdown", Some(json!({}))).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{stopped}");

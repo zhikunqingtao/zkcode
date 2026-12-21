@@ -242,6 +242,23 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
         }
     }
+
+    /// Construct a tool result with the same outcome for live and restored turns.
+    #[must_use]
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        content: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self::tool(tool_call_id, content)
+            .with_metadata(Some(serde_json::json!({"toolResultIsError": is_error})))
+    }
+
+    /// A missing outcome is distinct from an explicitly successful result.
+    #[must_use]
+    pub fn tool_result_is_error(&self) -> Option<bool> {
+        self.metadata.as_ref()?.get("toolResultIsError")?.as_bool()
+    }
 }
 
 /// 工具定义三元组（对齐旧 `ToolDefinition`：name / description / JSON Schema）。
@@ -505,12 +522,31 @@ impl FinishReason {
     #[must_use]
     pub fn from_openai(raw: &str) -> Self {
         match raw {
-            "stop" => Self::EndTurn,
+            "stop" | "end_turn" => Self::EndTurn,
             "length" => Self::MaxTokens,
             "tool_calls" => Self::ToolUse,
             "content_filter" => Self::ContentFilter,
             other => Self::Other(other.to_owned()),
         }
+    }
+
+    /// Check terminal semantics before a buffered batch can reach any executor.
+    ///
+    /// # Errors
+    /// Unsupported, filtered, truncated or contradictory responses cannot dispatch tools.
+    pub fn validate_batch(&self, has_tools: bool) -> Result<(), ProviderError> {
+        let (code, message) = match self {
+            Self::ContentFilter => ("MODEL_CONTENT_FILTERED", "Model output was filtered"),
+            Self::Other(_) => ("INVALID_MODEL_FINISH", "Unsupported provider finish reason"),
+            Self::MaxTokens if has_tools => ("TRUNCATED_TOOL_CALLS", "Incomplete tool batch"),
+            Self::EndTurn if has_tools => ("INVALID_TOOL_CALL_BATCH", "Unexpected tool calls"),
+            Self::ToolUse if !has_tools => ("INVALID_TOOL_CALL_BATCH", "Missing tool calls"),
+            _ => return Ok(()),
+        };
+        Err(ProviderError::Stream {
+            code: code.into(),
+            message: message.into(),
+        })
     }
 
     /// 内部统一格式名（对齐旧归一化输出的字符串域）。
@@ -569,6 +605,11 @@ pub enum ProviderEvent {
         /// 入参 JSON 字符串分片。
         delta: String,
     },
+    /// Provisional cumulative counts reported before the provider finalizes usage.
+    PartialUsage {
+        /// Latest known counts, never additive with a later snapshot.
+        usage: Usage,
+    },
     /// usage-only 尾块（`choices` 缺失 / 空数组 + 携带 usage）。
     UsageUpdate {
         /// 服务端权威 token 用量。
@@ -587,11 +628,8 @@ pub enum ProviderEvent {
     },
     /// 流中错误（网络 / HTTP 状态 / 解析）。
     ///
-    /// 产出后流是否终止取决于错误来源：HTTP 状态错误与网络错误终止流
-    ///（对齐旧 `handleErrorResponse` / `IOException` 的 return 语义）；单
-    /// chunk JSON 解析失败对齐旧 `processChunk` 的宽容行为——产出本事件
-    /// 后继续消费后续 chunk（D-S6-3）；`tool_calls` 增量流身份缺失
-    ///（对齐旧 `INVALID_TOOL_CALL_STREAM`，非重试）产出本事件后**终止**流。
+    /// 产出后流是否终止取决于适配器。Chat Completions 遇到损坏的
+    /// JSON 帧、工具参数分片或调用身份冲突时立即终止，不重放请求。
     Error {
         /// 错误分类与详情。
         error: ProviderError,
@@ -698,6 +736,11 @@ mod tests {
         assert_eq!(tool.tool_call_id.as_deref(), Some("call-1"));
         assert_eq!(tool.content, "result text");
         assert!(tool.tool_calls.is_empty());
+        assert_eq!(tool.tool_result_is_error(), None);
+        for failed in [false, true] {
+            let result = ChatMessage::tool_result("call-1", "text", failed);
+            assert_eq!(result.tool_result_is_error(), Some(failed));
+        }
 
         let assistant = ChatMessage::assistant_tool_calls(
             "",

@@ -350,6 +350,11 @@ impl JourneyReport {
             self.project.as_str(),
             self.fail_fast,
         );
+        if self.skipped() > 0 {
+            out.push_str(
+                "跳过的检查未完成验证。请用其他检查覆盖相应行为，或在结论中注明缺口。\n\n",
+            );
+        }
         out.push_str("| # | Check | Status | Duration | Exit | Command |\n");
         out.push_str("|---|---|---|---|---|---|\n");
         for (index, result) in self.results.iter().enumerate() {

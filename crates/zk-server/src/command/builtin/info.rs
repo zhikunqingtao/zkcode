@@ -2,31 +2,12 @@
 //! （旧 `command/impl/CostCommand.java` / `SessionCommand.java` /
 //! `StatusCommand.java`）。
 //!
-//! 三条命令在旧实现里都读同一个进程级 `AppStateStore`（`cost()` / `session()`）
-//! 或 `SessionManager`；zkcode 无进程级会话单例，事实源改为：
-//!
-//! | 旧读取点 | 本实现 |
-//! |---|---|
-//! | `state.cost().totalCostUsd()` | [`crate::cost::AtomicCostTracker::global_cost`]（进程内全局累计） |
-//! | `state.cost().sessionCostUsd()` | `AtomicCostTracker::session_cost(sessionId)` |
-//! | `state.cost().totalUsage()` | [`zk_db::SessionDetail::total_usage`]（落库累计） |
-//! | `state.session().messages().size()` | `SessionDetail::messages.len()` |
-//! | `state.session().turnCount()` | `SessionDetail::messages` 中 user 角色条数（见 [`SessionCommand`]） |
-//! | `sessionManager.loadSession(id)` | [`zk_db::Db::get_session`] |
-//!
-//! # 与旧实现的刻意差异（留痕）
-//!
-//! 两条成本行取**进程内**累加器（与旧 `CostState` 同一语义：进程重启归零，
-//! 故恒满足 `Total ≥ Session`）；四条 token 行取**落库**累计（zkcode 无进程内
-//! usage 累加器，且落库值才是会话的完整事实）。重启后同一会话会出现「token 非
-//! 零而成本为 0」——旧实现重启后两者同时归零，此为唯一可观察差异，持久化的
-//! 会话成本可经 `GET /api/sessions` 查看。
+//! /cost reads the same physical call snapshot as live updates and reconnect.
 
 use std::fmt::Write as _;
 
 use futures::future::BoxFuture;
 use zk_db::{MessageRole, SessionDetail};
-use zk_engine::CostTracker;
 use zk_protocol::Usage;
 
 use crate::command::context::CommandContext;
@@ -58,33 +39,27 @@ impl Command for CostCommand {
         ctx: &'a CommandContext,
     ) -> BoxFuture<'a, CommandResult> {
         Box::pin(async move {
-            let usage = load_session(ctx)
-                .await
-                .map_or_else(Usage::default, |detail| detail.total_usage);
-            let total_cost = ctx.state.costs.global_cost();
-            let session_cost = ctx.state.costs.session_cost(&ctx.session_id);
-            let pricing = ctx.state.db.get_pricing_status(&ctx.session_id).await;
-            if let Err(error) = &pricing {
-                tracing::warn!(session_id = %ctx.session_id, %error, "pricing coverage unavailable for cost command");
-            }
-            // 旧 L32-39 的六行（对齐空格与 `$` 前缀逐字，`%.4f` 四位小数）。
+            let Ok(summary) = ctx.state.db.cost_summary(&ctx.session_id).await else {
+                return CommandResult::text("费用未确认（账本读取失败）");
+            };
+            let usage = summary.usage;
             let mut text = String::from("Session Cost Summary:\n\n");
             let _ = writeln!(
                 text,
                 "  Total Cost:     {}",
-                render_cost(
-                    total_cost,
-                    pricing.as_ref().ok().map(|(_, unknown)| *unknown)
-                )
+                render_cost(summary.total_cost, &summary.total_pricing_status)
             );
             let _ = writeln!(
                 text,
                 "  Session Cost:   {}",
-                render_cost(
-                    session_cost,
-                    pricing.as_ref().ok().map(|(unknown, _)| *unknown)
-                )
+                render_cost(summary.session_cost, &summary.session_pricing_status)
             );
+            if let Some(cost) = summary.turn_cost {
+                let _ = writeln!(text, "  Turn Cost:      ${cost:.4}");
+            }
+            if !summary.usage_complete {
+                let _ = writeln!(text, "  仅含已报告的用量");
+            }
             let _ = writeln!(text, "  Input Tokens:   {}", usage.input_tokens);
             let _ = writeln!(text, "  Output Tokens:  {}", usage.output_tokens);
             let _ = writeln!(text, "  Cache Read:     {}", usage.cache_read_input_tokens);
@@ -98,11 +73,11 @@ impl Command for CostCommand {
     }
 }
 
-fn render_cost(cost: f64, has_unknown: Option<bool>) -> String {
-    match has_unknown {
-        Some(false) => format!("${cost:.4}"),
-        Some(true) => format!("费用未知（参考费用 ${cost:.4}，不完整）"),
-        None => "费用未确认（计价状态读取失败）".to_owned(),
+fn render_cost(cost: f64, status: &str) -> String {
+    match status {
+        "known" => format!("${cost:.4}"),
+        "unknown" => "费用未知（不完整）".to_owned(),
+        _ => "费用未确认（计价状态读取失败）".to_owned(),
     }
 }
 
@@ -228,7 +203,6 @@ fn render_usage(usage: &Usage) -> String {
 
 #[cfg(test)]
 mod tests {
-    use zk_engine::CostTracker;
     use zk_protocol::Usage;
 
     use super::{render_cost, render_usage};
@@ -245,12 +219,12 @@ mod tests {
 
     #[test]
     fn cost_labels_do_not_present_unknown_or_unavailable_as_zero() {
-        assert_eq!(render_cost(0.0, Some(false)), "$0.0000");
+        assert_eq!(render_cost(0.0, "known"), "$0.0000");
+        assert_eq!(render_cost(0.0, "unknown"), "费用未知（不完整）");
         assert_eq!(
-            render_cost(0.0, Some(true)),
-            "费用未知（参考费用 $0.0000，不完整）"
+            render_cost(0.0, "unavailable"),
+            "费用未确认（计价状态读取失败）"
         );
-        assert_eq!(render_cost(0.0, None), "费用未确认（计价状态读取失败）");
     }
 
     /// `/cost` 全零态的六行逐字（`$0.0000` 四位小数）。
@@ -271,21 +245,49 @@ mod tests {
         );
     }
 
-    /// `/cost` 的两条成本行读 `AppState` 的累加器实例（引擎与命令同源）。
     #[tokio::test]
-    async fn cost_reads_the_shared_process_wide_tracker() {
+    async fn cost_reads_recorded_physical_model_price() {
         let state = AppState::for_tests();
-        // kimi-k3 输入费率 0.002/1k → 1.5M token 恰好 $3.0000。
-        state.costs.add_usage(
-            "s-1",
-            "kimi-k3",
-            &Usage {
-                input_tokens: 1_500_000,
-                output_tokens: 0,
-                cache_read_input_tokens: 0,
-                cache_creation_input_tokens: 0,
-            },
-        );
+        state
+            .db
+            .create_session_with_id("s-1", "primary", "/tmp")
+            .await
+            .unwrap();
+        state
+            .db
+            .start_run("r", "s-1", None, Some("query"), "primary")
+            .await
+            .unwrap();
+        state
+            .db
+            .start_llm_call(&zk_db::NewLlmCall {
+                call_id: "physical".into(),
+                task_id: "r".into(),
+                run_id: "r".into(),
+                provider: "fixture".into(),
+                model: "fallback".into(),
+                route: None,
+                provider_request_id: None,
+            })
+            .await
+            .unwrap();
+        state
+            .db
+            .finish_llm_call(
+                "physical",
+                "completed",
+                &zk_db::LlmUsageCompletion {
+                    input_tokens: Some(1),
+                    output_tokens: Some(2),
+                    cache_read_tokens: Some(0),
+                    cache_create_tokens: Some(0),
+                    cost_nanos_usd: Some(3_000_000_000),
+                    usage_complete: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let CommandResult::Text(text) = run("cost", "s-1", state).await else {
             panic!("/cost must be text");
         };
@@ -362,6 +364,7 @@ mod tests {
             output_tokens: 2,
             cache_read_input_tokens: 3,
             cache_creation_input_tokens: 4,
+            ..Usage::default()
         };
         assert_eq!(
             render_usage(&usage),

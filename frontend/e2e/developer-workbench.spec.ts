@@ -24,7 +24,7 @@ test.describe('Developer workbench', () => {
     test(`ignores a saved simple preference without losing a draft at ${width}px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
       await page.goto('/', { waitUntil: 'domcontentloaded' });
-      await expect(page.getByRole('heading', { name: '今天想构建什么？' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '今天想创造什么？' })).toBeVisible();
       await expect(page.getByRole('tablist', { name: '工作台视图' })).toHaveCount(0);
       await expect(page.getByRole('tab', { name: '简洁工作台' })).toHaveCount(0);
       const input = page.getByRole('textbox', { name: '输入消息' });

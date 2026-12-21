@@ -221,7 +221,16 @@ mod tests {
                 assert!(!raw.contains(&sha256_hex(b"unique temporary snapshot old bytes")));
             }
         }
+        assert_eq!(
+            service
+                .list_snapshots_by_session(&session)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         drop(lease);
+        assert!(service.list_snapshots_by_session(&session).await.is_err());
         assert_eq!(
             service
                 .confirm_rewind(&session, &preview.preview_token)
@@ -301,6 +310,21 @@ impl FileHistoryService {
         message: &str,
         files: &[String],
     ) -> Result<RewindPreview, String> {
+        let (frozen, display) = self.freeze_rewind(session, message, files).await?;
+        let token = self.remember_preview(session, frozen).await?;
+        Ok(RewindPreview {
+            preview_token: token,
+            expires_in_seconds: TTL.as_secs(),
+            files: display,
+        })
+    }
+
+    async fn freeze_rewind(
+        &self,
+        session: &str,
+        message: &str,
+        files: &[String],
+    ) -> Result<(FrozenPreview, Vec<RewindPreviewFile>), String> {
         if files.is_empty()
             || files.len() > 128
             || files.iter().collect::<HashSet<_>>().len() != files.len()
@@ -363,12 +387,40 @@ impl FileHistoryService {
             workspace: detail.working_dir,
             files: selected,
         };
-        let token = self.remember_preview(session, frozen).await?;
-        Ok(RewindPreview {
-            preview_token: token,
-            expires_in_seconds: TTL.as_secs(),
-            files: display,
-        })
+        Ok((frozen, display))
+    }
+
+    /// Drop in-memory undo and preview state after deleting a session.
+    pub fn forget_session(&self, session: &str) {
+        lock(&self.active_transactions).remove(session);
+        lock(&self.committed_transactions).remove(session);
+        lock(&self.rewind_previews).retain(|_, slot| slot.session != session);
+    }
+
+    pub(super) async fn restore_selected(
+        &self,
+        session: &str,
+        message: &str,
+        files: &[String],
+        seals: Option<&std::collections::HashMap<String, String>>,
+    ) -> RewindResult {
+        let (frozen, _) = match self.freeze_rewind(session, message, files).await {
+            Ok(preview) => preview,
+            Err(code) => return RewindResult::failed(code),
+        };
+        if let Some(seals) = seals {
+            for file in &frozen.files {
+                let Some(hash) = seals.get(&file.path) else {
+                    return RewindResult::failed("UNDO_WRITE_NOT_VERIFIED");
+                };
+                if file.current_hash.as_ref() != Some(hash) {
+                    return RewindResult::failed("REWIND_FILE_CHANGED");
+                }
+            }
+        }
+        self.apply_frozen(session, frozen)
+            .await
+            .unwrap_or_else(RewindResult::failed)
     }
 
     async fn remember_preview(
@@ -418,10 +470,13 @@ impl FileHistoryService {
     /// Consume one reviewed token, check the entire batch, then use per-file CAS.
     /// The caller holds the normal session mutation reservation and idle gate.
     pub async fn confirm_rewind(&self, session: &str, token: &str) -> RewindResult {
-        match self.confirm_frozen_rewind(session, token).await {
-            Ok(result) => result,
-            Err(code) => RewindResult::failed(code),
-        }
+        let frozen = match self.consume_preview(session, token) {
+            Ok(frozen) => frozen,
+            Err(code) => return RewindResult::failed(code),
+        };
+        self.apply_frozen(session, frozen)
+            .await
+            .unwrap_or_else(RewindResult::failed)
     }
     fn consume_preview(&self, session: &str, token: &str) -> Result<FrozenPreview, String> {
         let slot = {
@@ -449,12 +504,11 @@ impl FileHistoryService {
         Ok(frozen)
     }
 
-    async fn confirm_frozen_rewind(
+    async fn apply_frozen(
         &self,
         session: &str,
-        token: &str,
+        frozen: FrozenPreview,
     ) -> Result<RewindResult, String> {
-        let frozen = self.consume_preview(session, token)?;
         let detail = self
             .db
             .get_session(session)

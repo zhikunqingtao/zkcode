@@ -1,6 +1,7 @@
 //! Durable merge coordination. Sealed source history is reference material,
 //! never a transfer of permission grants or new authorization.
 use crate::message::{MessageAttribution, insert_message_in_current_write};
+use crate::session_merge_summary::{MergeUsage, read_merge_usage};
 use crate::time::{format_rfc3339_micros, now_millis};
 use crate::{Db, DbError, MessageRecord, MessageRole, NewMessage, StoredBlock};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -60,6 +61,7 @@ mod capture_tests {
                 .unwrap()
                 .unwrap()
                 .usage;
+            let actual = serde_json::to_value(actual).unwrap();
             assert_eq!(actual["pricingStatus"], pricing, "calls={calls:?}");
             assert_eq!(actual["costNanosUsd"], subtotal);
             assert_eq!(actual["usageComplete"], complete);
@@ -251,7 +253,7 @@ pub struct SessionMergeOperation {
     /// Result provenance and warnings.
     pub result: Value,
     /// Exact physical-call accounting for all merge attempts.
-    pub usage: Value,
+    pub usage: MergeUsage,
     /// UI compatibility version.
     pub protocol_version: u32,
     /// Unit-based progress, never fabricated time estimates.
@@ -299,15 +301,7 @@ fn read_operation(conn: &Connection, id: &str) -> Result<Option<SessionMergeOper
         |r| r.get(0),
     )?;
     let (unit_count,completed):(i64,i64)=conn.query_row("SELECT COUNT(*),COALESCE(SUM(state='completed'),0) FROM session_merge_units WHERE operation_id=?1 AND state!='split'",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let (tokens, cost, complete, unknown_pricing): (i64, i64, bool, bool) = conn.query_row(
-        "SELECT COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_create_tokens),0),
-                COALESCE(SUM(cost_nanos_usd),0), COALESCE(MIN(usage_complete),1),
-                COALESCE(MAX(status!='started' AND cost_nanos_usd IS NULL),0)
-         FROM llm_calls WHERE run_id IN
-           (SELECT DISTINCT run_id FROM session_merge_attempts WHERE operation_id=?1)",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
+    let usage = read_merge_usage(conn, id)?;
     Ok(Some(SessionMergeOperation {
         operation_id: id.into(),
         target_session_id: target,
@@ -315,7 +309,7 @@ fn read_operation(conn: &Connection, id: &str) -> Result<Option<SessionMergeOper
         can_cancel: matches!(status.as_str(), "preparing" | "paused" | "failed"),
         target_available: status == "completed" && exists,
         progress: json!({"completedUnits":completed+i64::from(status=="completed"),"knownUnits":unit_count+1,"totalFinal":matches!(stage.as_str(),"publishing"|"completed")}),
-        usage: json!({"tokens":tokens,"costNanosUsd":cost,"usageComplete":complete,"pricingStatus":if unknown_pricing {"unknown"} else {"known"}}),
+        usage,
         status,
         stage,
         request,

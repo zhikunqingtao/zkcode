@@ -1,5 +1,4 @@
-//! 配置族——`/config`（别名 `/settings`）与 `/permissions`（别名
-//! `/allowed-tools`），旧 `command/impl/ConfigCommand.java` /
+//! 配置族——`/config`（别名 `/settings`）与 `/permissions`，旧 `command/impl/ConfigCommand.java` /
 //! `PermissionsCommand.java`。
 //!
 //! # `/config` 三分支（旧 L44-57 逐字）
@@ -181,17 +180,13 @@ fn set_config_value(key: &str, value: &str) -> CommandResult {
     }))
 }
 
-/// `/permissions`（别名 `/allowed-tools`）——权限模式与规则清单
+/// `/permissions`——权限模式与规则清单
 /// （旧 `PermissionsCommand`）。
 pub(super) struct PermissionsCommand;
 
 impl Command for PermissionsCommand {
     fn name(&self) -> &'static str {
         "permissions"
-    }
-
-    fn aliases(&self) -> &'static [&'static str] {
-        &["allowed-tools"]
     }
 
     fn description(&self) -> &'static str {

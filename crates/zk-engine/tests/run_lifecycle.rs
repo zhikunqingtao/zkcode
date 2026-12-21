@@ -428,7 +428,7 @@ async fn plain_turn_starts_and_completes_run() {
     assert!(terminal);
 }
 
-/// Provider 建立期失败 → `failed` / `internalError` + `error_summary`
+/// Provider 建立期失败 → `failed` / `providerError` + `error_summary`
 /// （旧 `RunTracker.failRun(e.getMessage())`）。
 #[tokio::test]
 async fn provider_failure_marks_run_failed_with_summary() {
@@ -446,7 +446,7 @@ async fn provider_failure_marks_run_failed_with_summary() {
     let (_id, status, exit_reason, error_summary, _abort, _tokens, _turns, _p, _a, terminal) =
         read_run(&db, &sid);
     assert_eq!(status, "failed");
-    assert_eq!(exit_reason.as_deref(), Some("internalError"));
+    assert_eq!(exit_reason.as_deref(), Some("providerError"));
     assert!(
         error_summary
             .as_deref()

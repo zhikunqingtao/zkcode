@@ -27,6 +27,8 @@ struct Manifest {
     rust_source_sha256: String,
 }
 pub(super) struct Installation {
+    /// Canonical root shared by the toolchain and run-owned sandbox profiles.
+    pub home: PathBuf,
     pub bundle: PathBuf,
     pub rust_toolchain_root: PathBuf,
     pub rust_source_root: PathBuf,
@@ -76,7 +78,7 @@ impl Installation {
                 .join(&manifest.bundle)
                 .canonicalize()
                 .map_err(|_| "LSP_BUNDLE_MISSING")?;
-            if !bundle.starts_with(home) {
+            if !bundle.starts_with(&home) {
                 return Err("LSP_BUNDLE_PATH_INVALID".into());
             }
             let rust_source_root = bundle
@@ -121,6 +123,7 @@ impl Installation {
             }
             let rust_toolchain_root = validate_rust_toolchain(&manifest)?;
             Ok(Self {
+                home,
                 bundle,
                 rust_toolchain_root,
                 rust_source_root,

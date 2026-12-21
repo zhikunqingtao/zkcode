@@ -26,9 +26,9 @@ export const useAnomalyStore = create<AnomalyStoreState>()(
         cooldownMap: new Map(),
 
         addAnomaly: (anomaly) => {
-            const key = `${anomaly.workerId}:${anomaly.ruleId}`;
+            const key = `${anomaly.runId ?? anomaly.workerId}:${anomaly.ruleId}`;
             // 冷却期检查
-            if (get().isInCooldown(anomaly.workerId, anomaly.ruleId)) return;
+            if (get().isInCooldown(anomaly.runId ?? anomaly.workerId, anomaly.ruleId)) return;
 
             set(state => {
                 // 批量清理过期的 cooldown 条目（每次添加异常时顺带执行）
@@ -66,11 +66,12 @@ export const useAnomalyStore = create<AnomalyStoreState>()(
             if (idx !== -1) {
                 const anomaly = state.activeAnomalies[idx];
                 // 解决时设置冷却期，防止相同异常短时间内重复触发
-                const key = `${anomaly.workerId}:${anomaly.ruleId}`;
+                const key = `${anomaly.runId ?? anomaly.workerId}:${anomaly.ruleId}`;
                 state.cooldownMap.set(key, Date.now());
                 const resolved = { ...anomaly, resolvedAt: Date.now(), resolution };
                 state.activeAnomalies.splice(idx, 1);
                 state.resolvedHistory.push(resolved as AnomalyEvent);
+                if (state.resolvedHistory.length > 200) state.resolvedHistory.shift();
             }
         }),
 

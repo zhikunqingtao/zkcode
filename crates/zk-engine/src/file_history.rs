@@ -15,37 +15,8 @@
 //! CAS（`ExpectedOldState`）原子写回旧内容——保证回退操作本身可再次回退，且
 //! 并发写入不会被静默覆盖。
 //!
-//! # 差异留痕
-//!
-//! 1. **工作区边界自建**：旧实现调 `atomicFileWriter.write(...)`（严格
-//!    Project-bound 入口），边界校验发生在写入器内部的
-//!    `ManagedWorkspacePathResolver.resolveProspective`。本仓
-//!    [`zk_tools::write_checked`] 不带 `workspace_root` 参数（工具侧边界由
-//!    zk-authz 权限管线前置把关），故本模块自带 [`resolve_prospective`]
-//!    逐条复刻那三条判定 + 段校验：`workspace path changed` /
-//!    `target is the workspace root itself` / `target escapes workspace` /
-//!    `path segment is not a real directory` / `path segment escapes workspace`
-//!    / `symbolic-link targets are not writable`。缺这层会让快照表里的任意
-//!    绝对路径（含历史遗留的越界记录）被 rewind 写到工作区之外。
-//! 2. **`ATOMIC_FILE_WRITER_UNAVAILABLE` 分支未移植**：旧实现的原子写入器是
-//!    可空注入字段，本仓为自由函数，恒可用，该分支不可达。
-//! 3. **`trackAppliedEdit` 不在本模块**：写后快照（`Write` / `Edit` 工具路径）
-//!    已由 [`zk_tools::SnapshotSink`] + zk-server `DbSnapshotSink` 实现，此处
-//!    不再重复一份，避免两条持久化路径。
-//! 4. **`changed_files_since` 返回值排序**：旧实现遍历 `ConcurrentHashMap`，
-//!    次序不定；本实现按路径升序返回（便于测试与展示，无消费方依赖原序）。
-//! 5. **`compute_diff_stats` 遍历序收紧**：旧实现 `allFiles` 是 `HashSet`，
-//!    `changedFiles` 次序不定；本实现用 `BTreeSet` 取路径升序。计数三元组
-//!    与旧实现逐字一致。
-//! 6. **`list_snapshots_by_session` 形状**：旧返回
-//!    `LinkedHashMap<messageId, List<SnapshotInfo>>`（`messageId` 为 `null`
-//!    时聚在 `null` 键）。Rust 用 [`TurnSnapshots`] 有序 `Vec` 表达同一语义，
-//!    `message_id: Option<String>` 保留 `null` 分组，序列化侧决定如何呈现。
-//! 7. **`track_edit` 持久化失败**：旧 `snapshotRepository.save` 抛
-//!    `RuntimeException` 时穿出 `catch (IOException)`，由调用方
-//!    （`rewindFiles` 的 `catch (Exception)`）转为该文件的错误条目。Rust 以
-//!    `Result<(), String>` 显式表达同一控制流；读取类 IO 失败仍只 `warn`
-//!    并返回 `Ok`（与旧 `catch (IOException)` 一致）。
+//! 磁盘快照由工具写入成功后交给 `SnapshotSink` 持久化。自动撤销仅使用本进程
+//! 已验证的工具写入摘要。手选检查点与自动撤销共用同一条回退执行路径。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -53,8 +24,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use zk_db::{Db, DbError, FileSnapshotRecord};
-use zk_tools::atomic::write_checked_bytes;
-use zk_tools::{ExpectedOldState, MAX_SNAPSHOT_BYTES, sha256_hex};
+use zk_tools::{FileArtifactReceipt, MAX_SNAPSHOT_BYTES};
 
 mod preview;
 pub use preview::{RewindPreview, RewindPreviewFile};
@@ -122,26 +92,13 @@ pub struct TransactionRecord {
     pub message_id: String,
     /// 回合内发生写入的文件（首次出现次序，去重）。
     pub changed_files: Vec<String>,
-    /// 事务开始时刻（旧 `ActiveTransaction.startTime`，提交时原样搬运）。
-    pub timestamp: SystemTime,
-    /// 事务开始时的消息序号（供 `/undo` 截断历史）。
-    pub start_seq_num: usize,
-}
-
-/// 活跃事务（旧 `record ActiveTransaction(...)`）。
-///
-/// 旧 record 另有 `sessionId` 字段；此处该值即 `active_transactions` 的键，
-/// 不再冗余存一份。
-#[derive(Clone, Debug)]
-struct ActiveTransaction {
-    /// 该回合的助手消息 ID。
-    message_id: String,
     /// 事务开始时刻。
-    start_time: SystemTime,
-    /// 事务开始时的消息序号。
-    start_seq_num: usize,
-    /// 回合内发生写入的文件（首次出现次序，去重）。
-    changed_files: Vec<String>,
+    pub timestamp: SystemTime,
+    /// 事务所属消息的序号。撤销文件不会删除对话。
+    pub start_seq_num: usize,
+    // Only files with a preimage and a matching final write may be undone.
+    sealed: HashMap<String, String>,
+    no_preimage: HashSet<String>,
 }
 
 /// 文件历史服务（旧 `FileHistoryService` `@Service` 单例的等价物）。
@@ -151,7 +108,7 @@ pub struct FileHistoryService {
     /// 路径 → 最近一次读/写时刻。
     read_timestamps: Mutex<HashMap<String, SystemTime>>,
     /// 会话 → 活跃事务。
-    active_transactions: Mutex<HashMap<String, ActiveTransaction>>,
+    active_transactions: Mutex<HashMap<String, TransactionRecord>>,
     /// 会话 → 已提交事务列表（追加序）。
     committed_transactions: Mutex<HashMap<String, Vec<TransactionRecord>>>,
     /// Short-lived explicit user previews. Temporary content remains in its RAM scope.
@@ -189,11 +146,13 @@ impl FileHistoryService {
     pub fn begin_transaction(&self, session_id: &str, message_id: &str, current_seq_num: usize) {
         lock(&self.active_transactions).insert(
             session_id.to_owned(),
-            ActiveTransaction {
+            TransactionRecord {
                 message_id: message_id.to_owned(),
-                start_time: SystemTime::now(),
+                timestamp: SystemTime::now(),
                 start_seq_num: current_seq_num,
                 changed_files: Vec::new(),
+                sealed: HashMap::new(),
+                no_preimage: HashSet::new(),
             },
         );
         tracing::debug!(
@@ -202,6 +161,34 @@ impl FileHistoryService {
             start_seq_num = current_seq_num,
             "文件历史事务开始"
         );
+    }
+
+    // Only physical, admitted project writes reach this point. A new file
+    // has no preimage; a later edit in the same batch must not invent one.
+    pub(crate) fn record_applied(
+        &self,
+        session: &str,
+        message: &str,
+        receipt: &FileArtifactReceipt,
+    ) {
+        let mut active = lock(&self.active_transactions);
+        let Some(tx) = active
+            .get_mut(session)
+            .filter(|tx| tx.message_id == message)
+        else {
+            return;
+        };
+        let path = &receipt.canonical_path;
+        if receipt.operation == "created"
+            || (!receipt.history_recorded && !tx.sealed.contains_key(path))
+        {
+            tx.no_preimage.insert(path.clone());
+        } else if !tx.no_preimage.contains(path) {
+            if !tx.changed_files.contains(path) {
+                tx.changed_files.push(path.clone());
+            }
+            tx.sealed.insert(path.clone(), receipt.sealed_hash.clone());
+        }
     }
 
     /// 提交事务（对照旧 `commitTransaction`）。
@@ -213,7 +200,7 @@ impl FileHistoryService {
             tracing::debug!(session_id, "无活跃文件历史事务可提交");
             return;
         };
-        if active.changed_files.is_empty() {
+        if active.changed_files.is_empty() && active.no_preimage.is_empty() {
             tracing::debug!(
                 session_id,
                 message_id = active.message_id,
@@ -221,12 +208,7 @@ impl FileHistoryService {
             );
             return;
         }
-        let record = TransactionRecord {
-            message_id: active.message_id,
-            changed_files: active.changed_files,
-            timestamp: active.start_time,
-            start_seq_num: active.start_seq_num,
-        };
+        let record = active;
         tracing::debug!(
             session_id,
             message_id = record.message_id,
@@ -237,6 +219,23 @@ impl FileHistoryService {
             .entry(session_id.to_owned())
             .or_default()
             .push(record);
+    }
+
+    /// Undo one committed assistant batch under the caller's session reservation.
+    /// New files, conversation history and non-file effects are preserved.
+    pub async fn undo_last(&self, session: &str) -> Option<RewindResult> {
+        let tx = self.last_transaction(session)?;
+        let mut result = if tx.changed_files.is_empty() {
+            RewindResult::failed("UNDO_NO_PREIMAGE")
+        } else {
+            self.restore_selected(session, &tx.message_id, &tx.changed_files, Some(&tx.sealed))
+                .await
+        };
+        result.skipped_files.extend(tx.no_preimage);
+        if result.success {
+            self.remove_last_transaction(session);
+        }
+        Some(result)
     }
 
     /// 取最后一个已提交事务（对照旧 `getLastTransaction`）。
@@ -384,30 +383,20 @@ impl FileHistoryService {
         &self,
         session_id: &str,
     ) -> Result<Vec<TurnSnapshots>, DbError> {
-        let records = self.db.list_file_snapshots(session_id).await?;
         let mut grouped: Vec<TurnSnapshots> = Vec::new();
-        for record in records {
-            let FileSnapshotRecord {
-                message_id,
-                file_path,
-                created_at,
-                ..
-            } = record;
-            let info = SnapshotInfo {
-                file_path,
-                timestamp: created_at,
-            };
-            if let Some(turn) = grouped
-                .iter_mut()
-                .find(|turn| turn.message_id == message_id)
-            {
-                turn.files.push(info);
-            } else {
+        let mut turns = HashMap::new();
+        for header in self.db.file_snapshot_headers(session_id).await? {
+            let index = *turns.entry(header.message_id.clone()).or_insert_with(|| {
                 grouped.push(TurnSnapshots {
-                    message_id,
-                    files: vec![info],
+                    message_id: header.message_id,
+                    files: Vec::new(),
                 });
-            }
+                grouped.len() - 1
+            });
+            grouped[index].files.push(SnapshotInfo {
+                file_path: header.file_path,
+                timestamp: header.created_at,
+            });
         }
         Ok(grouped)
     }
@@ -427,90 +416,32 @@ impl FileHistoryService {
         let working_dir = match self.db.get_session(session_id).await {
             Ok(Some(detail)) => detail.working_dir,
             Ok(None) => return RewindResult::failed("SESSION_NOT_FOUND"),
-            Err(error) => return RewindResult::failed(format!("SESSION_LOAD_FAILED: {error}")),
+            Err(_) => return RewindResult::failed("REWIND_SESSION_UNAVAILABLE"),
         };
         let snapshots = match self.db.list_by_message_id(session_id, message_id).await {
-            Ok(snapshots) => snapshots,
-            Err(error) => return RewindResult::failed(format!("SNAPSHOT_LOAD_FAILED: {error}")),
+            Ok(snapshots) if !snapshots.is_empty() => snapshots,
+            Ok(_) => {
+                return RewindResult::failed(format!(
+                    "No snapshots found for messageId: {message_id}"
+                ));
+            }
+            Err(_) => return RewindResult::failed("REWIND_SNAPSHOT_UNAVAILABLE"),
         };
-        if snapshots.is_empty() {
-            return RewindResult::failed(format!("No snapshots found for messageId: {message_id}"));
-        }
-        let filter: Option<HashSet<&str>> = file_paths
-            .filter(|paths| !paths.is_empty())
-            .map(|paths| paths.iter().map(String::as_str).collect());
-        // 二次快照挂到独立的合成回合上（旧 `"rewind_" + uuid.substring(0, 8)`）。
-        let rewind_message_id =
-            format!("rewind_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let mut result = RewindResult::default();
-        for snapshot in snapshots {
-            if let Some(filter) = filter.as_ref()
-                && !filter.contains(snapshot.file_path.as_str())
+        let filter = file_paths.filter(|paths| !paths.is_empty());
+        let mut files = Vec::new();
+        for row in snapshots {
+            if filter.is_some_and(|paths| !paths.contains(&row.file_path))
+                || files.contains(&row.file_path)
             {
                 continue;
             }
-            let target = Path::new(snapshot.file_path.as_str());
-            // 安全措施：恢复前对当前内容做一次快照，确保恢复操作本身可再次回退。
-            if tokio::fs::metadata(target)
-                .await
-                .is_ok_and(|metadata| metadata.is_file())
-                && let Err(error) = self
-                    .track_edit(
-                        &snapshot.file_path,
-                        session_id,
-                        Some(&rewind_message_id),
-                        "rewind",
-                    )
-                    .await
-            {
-                result
-                    .errors
-                    .push(format!("{}: {error}", snapshot.file_path));
-                continue;
+            if let Err(reason) = resolve_prospective(Path::new(&row.file_path), &working_dir) {
+                return RewindResult::failed(reason);
             }
-            // CAS 预期旧态：符号链接自身存在即视为存在（旧 NOFOLLOW_LINKS）。
-            let expected = if tokio::fs::symlink_metadata(target).await.is_ok() {
-                match tokio::fs::read(target).await {
-                    Ok(bytes) => ExpectedOldState::sha256(&sha256_hex(&bytes)),
-                    Err(error) => {
-                        result
-                            .errors
-                            .push(format!("{}: {error}", snapshot.file_path));
-                        continue;
-                    }
-                }
-            } else {
-                ExpectedOldState::Absent
-            };
-            let resolved = match resolve_prospective(target, &working_dir) {
-                Ok(resolved) => resolved,
-                Err(reason) => {
-                    result
-                        .errors
-                        .push(format!("{}: {reason}", snapshot.file_path));
-                    continue;
-                }
-            };
-            let original = snapshot
-                .original_bytes
-                .as_deref()
-                .unwrap_or(snapshot.content.as_bytes());
-            let outcome = write_checked_bytes(&resolved, original, &expected).await;
-            if !outcome.success {
-                let reason = outcome
-                    .error
-                    .unwrap_or_else(|| "atomic write failed".to_owned());
-                result
-                    .errors
-                    .push(format!("{}: {reason}", snapshot.file_path));
-                continue;
-            }
-            // 回退后强制该路径重读（旧 `fileStateCache.markModified`）。
-            zk_tools::file_state::global().mark_modified(session_id, &snapshot.file_path);
-            result.restored_files.push(snapshot.file_path);
+            files.push(row.file_path);
         }
-        result.success = result.errors.is_empty();
-        result
+        self.restore_selected(session_id, message_id, &files, None)
+            .await
     }
 
     /// 统计两个回合之间的文件变更（对照旧 `computeDiffStats`）。
@@ -550,12 +481,16 @@ impl FileHistoryService {
     }
 }
 
-/// 路径 → 内容映射（同路径多条快照保留**最后**一条，对照旧 `(a, b) -> b`）。
-fn content_map(records: Vec<FileSnapshotRecord>) -> HashMap<String, String> {
-    records
-        .into_iter()
-        .map(|record| (record.file_path, record.content))
-        .collect()
+/// Match the same first preimage that rewind will actually restore.
+fn content_map(records: Vec<FileSnapshotRecord>) -> HashMap<String, Vec<u8>> {
+    let mut first = HashMap::new();
+    for row in records {
+        first.entry(row.file_path).or_insert_with(|| {
+            row.original_bytes
+                .unwrap_or_else(|| row.content.into_bytes())
+        });
+    }
+    first
 }
 
 /// 中毒锁降级为取内值（历史台账不因一次 panic 而整体不可用）。
@@ -1081,28 +1016,83 @@ mod tests {
         );
     }
 
-    /// 同一回合同一路径多条快照时保留最后一条内容（旧 `(a, b) -> b`）。
+    /// A checkpoint represents the start of a batch, including multiple writes to one file.
     #[tokio::test]
-    async fn diff_stats_keep_last_snapshot_per_path() {
-        let root = temp_root("diff-last");
+    async fn diff_stats_use_the_first_restorable_snapshot_per_path() {
+        let root = temp_root("diff-first");
         let (db, session_id) = boot(&root).await;
         let history = FileHistoryService::new(db.clone());
-        db.insert_file_snapshot(&session_id, Some("from"), "/tmp/a.txt", "v1", "edit")
+        let path = root.join("a.txt");
+        std::fs::write(&path, "v3").unwrap();
+        let file = path.to_str().unwrap();
+        for (turn, version) in [("from", "v1"), ("from", "v2"), ("to", "v2")] {
+            db.insert_file_snapshot(&session_id, Some(turn), file, version, "edit")
+                .await
+                .unwrap();
+        }
+        let turns = history
+            .list_snapshots_by_session(&session_id)
             .await
-            .expect("v1");
-        db.insert_file_snapshot(&session_id, Some("from"), "/tmp/a.txt", "v2", "edit")
-            .await
-            .expect("v2");
-        db.insert_file_snapshot(&session_id, Some("to"), "/tmp/a.txt", "v2", "edit")
-            .await
-            .expect("to");
-
+            .unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].files.len(), 1);
         let stats = history
             .compute_diff_stats(&session_id, "from", "to")
             .await
-            .expect("diff");
-        assert_eq!(stats.files_modified, 0, "末条 v2 == v2 视为未变");
-        assert!(stats.changed_files.is_empty());
+            .unwrap();
+        assert_eq!(stats.files_modified, 1);
+        assert_eq!(stats.changed_files, vec![file]);
+        let report = history.rewind_files(&session_id, "from", None).await;
+        assert_eq!(report.restored_files, vec![file]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1");
+    }
+
+    #[tokio::test]
+    async fn undo_never_substitutes_a_later_snapshot_for_a_missing_preimage() {
+        let root = temp_root("missing-preimage");
+        let (db, session) = boot(&root).await;
+        let history = FileHistoryService::new(db.clone());
+        history.begin_transaction(&session, "turn", 0);
+        for (name, operation) in [
+            ("new", "created"),
+            ("missing", "modified"),
+            ("old", "modified"),
+        ] {
+            let path = root.join(name);
+            let file = path.to_str().unwrap();
+            if name == "old" {
+                db.insert_file_snapshot(&session, Some("turn"), file, "v1", "edit")
+                    .await
+                    .unwrap();
+            }
+            for body in ["v2", "v3"] {
+                if body == "v3" {
+                    db.insert_file_snapshot(&session, Some("turn"), file, "v2", "edit")
+                        .await
+                        .unwrap();
+                }
+                std::fs::write(&path, body).unwrap();
+                history.record_applied(
+                    &session,
+                    "turn",
+                    &zk_tools::FileArtifactReceipt {
+                        canonical_path: file.into(),
+                        operation: if body == "v2" { operation } else { "modified" }.into(),
+                        sealed_hash: zk_tools::atomic::sha256_hex(body.as_bytes()),
+                        file_size: 2,
+                        history_recorded: name == "old" || body == "v3",
+                    },
+                );
+            }
+        }
+        history.commit_transaction(&session);
+        let result = history.undo_last(&session).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.skipped_files.len(), 2);
+        for (name, body) in [("new", "v3"), ("missing", "v3"), ("old", "v1")] {
+            assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), body);
+        }
+        assert!(history.last_transaction(&session).is_none());
     }
 
     /// 工作区边界三条判定的逐字文案。

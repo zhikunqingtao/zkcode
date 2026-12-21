@@ -5,7 +5,7 @@ import { test, expect } from './support/production-test';
 // GPU lifecycle and runtime tests retain the normal trace policy.
 test.use({ trace: 'off' });
 test('themes: actual Monaco and ANSI output follow Spider and Galaxy palettes', async ({ page, request }) => {
-  const response = await request.post('/api/sessions', { data: { model: 'qwen3.8-max-0902' } });
+  const response = await request.post('/api/sessions', { data: { model: 'dashscope/qwen4-max' } });
   expect(response.status()).toBe(201);
   const { sessionId } = await response.json();
   await page.addInitScript(id => sessionStorage.setItem('zkcode.activeSessionId', id), sessionId);

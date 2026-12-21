@@ -571,6 +571,22 @@ async fn temporary_permission_offers_only_once_and_cannot_persist_a_remembered_g
     let record = wait_for_pending(fixture.interactions(), &session).await;
     let record = deliver_and_ack(fixture.interactions(), &record, "ephemeral-transport").await;
     let view = DurableInteractionService::view(&record).unwrap();
+    let request = common::local_with_headers(
+        &format!("/api/sessions/{session}/workbench/current"),
+        Method::GET,
+        None,
+        &[("X-Session-Id", &session)],
+    );
+    let (status, _, body) = common::call(&mut fixture.router, request).await;
+    let wb = common::json_body(&body);
+    assert_eq!(status, StatusCode::OK, "{wb}");
+    assert_eq!(wb["pendingActionCount"], 1);
+    let pending_view = &wb["pendingActions"][0];
+    assert_eq!(pending_view["correlationKey"], record.correlation_key);
+    assert_eq!(pending_view["options"], json!(view.options));
+    assert_eq!(pending_view["operationHash"], json!(view.operation_hash));
+    assert_eq!(pending_view["prompt"], json!(view.prompt));
+    assert!(!pending_view.to_string().contains("$zkEphemeral"));
     let options = view.options.as_ref().unwrap();
     assert!(options.iter().all(|option| option["scope"] == "once"));
     assert_eq!(options.len(), 2);
@@ -591,4 +607,230 @@ async fn temporary_permission_offers_only_once_and_cannot_persist_a_remembered_g
         Admission::Allow { .. }
     ));
     assert_eq!(grant_count(&fixture.state.db).await, 0);
+}
+
+#[tokio::test]
+async fn temporary_question_decodes_while_owned_then_reports_an_expired_lifetime() {
+    let mut fixture = Fixture::new("ephemeral-question").await;
+    let (session, lease) = fixture
+        .state
+        .db
+        .create_ephemeral_session("test-model", &fixture.workspace, "DEFAULT")
+        .await
+        .unwrap();
+    let run = uuid::Uuid::new_v4().to_string();
+    let sid = session.clone();
+    let rid = run.clone();
+    fixture
+        .state
+        .db
+        .with_writer(move |conn| {
+            runs::start_in_current_write(conn, &rid, &sid, None, Some("main"), "test-model")
+        })
+        .await
+        .unwrap();
+    fixture
+        .interactions()
+        .create(zk_server::interaction::service::InteractionCreateSpec {
+            correlation_key: "transient-question".to_owned(),
+            session_id: session.clone(),
+            run_id: Some(run),
+            kind: zk_authz::interaction::InteractionType::Elicitation,
+            prompt: json!({"question":"Which option?"}),
+            allowed_decisions: vec!["answer".into(), "cancel".into()],
+            scope_options: vec![],
+            source: Some("direct".into()),
+            child_session_id: None,
+        })
+        .await
+        .unwrap();
+    let request = || {
+        common::local_with_headers(
+            &format!("/api/sessions/{session}/workbench/current"),
+            Method::GET,
+            None,
+            &[("X-Session-Id", &session)],
+        )
+    };
+    let (status, _, body) = common::call(&mut fixture.router, request()).await;
+    let view = common::json_body(&body);
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(
+        view["pendingActions"][0]["prompt"]["question"],
+        "Which option?"
+    );
+    assert_eq!(
+        view["pendingActions"][0]["correlationKey"],
+        "transient-question"
+    );
+    drop(lease);
+    let (status, _, body) = common::call(&mut fixture.router, request()).await;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("Which option?"));
+}
+
+async fn create_terminal_wait_child(fixture: &Fixture) {
+    let db = &fixture.state.db;
+    db.configure_root_task_budget_cas(
+        RUN,
+        0,
+        &zk_db::TaskBudgetLimits {
+            token_limit: None,
+            cost_limit_nanos_usd: None,
+            deadline_at_ms: Some(time::now_millis() + 60_000),
+        },
+    )
+    .await
+    .unwrap();
+    db.create_task_with_run(&zk_db::CreateTaskWithRun {
+        task_id: uuid::Uuid::new_v4().to_string(),
+        run_id: uuid::Uuid::new_v4().to_string(),
+        root_session_id: SESSION.into(),
+        transcript_session_id: uuid::Uuid::new_v4().to_string(),
+        parent_task_id: Some(RUN.into()),
+        parent_run_id: Some(RUN.into()),
+        creator_tool_use_id: Some("terminal-agent".into()),
+        ordinal: 0,
+        description: "terminal agent".into(),
+        prompt: Some("inspect".into()),
+        task_type: "agent".into(),
+        model: "test-model".into(),
+        working_dir: fixture.workspace.clone(),
+        execution_config_json: json!({"isolation":"readOnly", "waitMode":"terminal"}).to_string(),
+        startup_epoch: 0,
+    })
+    .await
+    .unwrap();
+    assert_dependency_wait(db).await;
+}
+
+async fn assert_dependency_wait(db: &Db) {
+    let run = db.find_run_by_id(RUN).await.unwrap().unwrap();
+    assert_eq!(run.status, "waitingDependencies");
+    let task = db.find_runtime_task_by_id(RUN).await.unwrap().unwrap();
+    assert_eq!(task.status, zk_db::TaskStatus::WaitingDependencies);
+    assert!(db.pending_team_work(RUN).await.unwrap());
+}
+
+async fn sibling_question(fixture: &Fixture) -> InteractionRecord {
+    fixture
+        .interactions()
+        .create(zk_server::interaction::service::InteractionCreateSpec {
+            correlation_key: "sibling-question".into(),
+            session_id: SESSION.into(),
+            run_id: Some(RUN.into()),
+            kind: zk_authz::interaction::InteractionType::Elicitation,
+            prompt: json!({"question":"Which path?", "multiSelect":false}),
+            allowed_decisions: vec!["answer".into(), "cancel".into()],
+            scope_options: vec![],
+            source: Some("direct".into()),
+            child_session_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sibling_approval_and_question_decisions_preserve_terminal_agent_wait() {
+    for approval_last in [false, true] {
+        let mut fixture = Fixture::new("mixed-agent-approval").await;
+        create_terminal_wait_child(&fixture).await;
+        let pending =
+            fixture.admit_in_background("guarded-read", "Read", fixture.guarded_read_input());
+        let created = wait_for_pending(fixture.interactions(), SESSION).await;
+        let approval = deliver_and_ack(fixture.interactions(), &created, "transport").await;
+        let question = sibling_question(&fixture).await;
+        assert_eq!(
+            fixture.interactions().pending(SESSION).await.unwrap().len(),
+            2
+        );
+        for decide_permission in [!approval_last, approval_last] {
+            if decide_permission {
+                let (status, body) = decide_via_rest(&mut fixture.router, &approval, "deny").await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            } else {
+                let answer = fixture
+                    .interactions()
+                    .decide_request(
+                        &question.interaction_id,
+                        question.version,
+                        InteractionStatus::Answered,
+                        Some(json!("left")),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(answer.status, InteractionStatus::Answered);
+            }
+            assert_dependency_wait(&fixture.state.db).await;
+        }
+        assert!(matches!(pending.await.unwrap(), Admission::Denied { .. }));
+        assert!(
+            fixture
+                .interactions()
+                .pending(SESSION)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_sibling_answer_cannot_resume_a_cancelling_run_or_publish_a_decision() {
+    let fixture = Fixture::new("mixed-agent-late").await;
+    create_terminal_wait_child(&fixture).await;
+    let question = sibling_question(&fixture).await;
+    let db = &fixture.state.db;
+    db.with_writer(|conn| {
+        let tx = conn.transaction()?;
+        assert_eq!(
+            runs::request_cancel_in_current_write(&tx, RUN, runs::EXIT_USER_CANCELLED)?,
+            runs::TransitionResult::Applied
+        );
+        tx.execute(
+            "UPDATE tasks SET status='cancelling' WHERE current_run_id=?1",
+            [RUN],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let decision = fixture
+        .interactions()
+        .decide_request(
+            &question.interaction_id,
+            question.version,
+            InteractionStatus::Answered,
+            Some(json!("left")),
+            None,
+        )
+        .await;
+    assert!(decision.is_err());
+    assert_eq!(
+        fixture.interactions().pending(SESSION).await.unwrap().len(),
+        1
+    );
+    fixture
+        .interactions()
+        .complete_runtime_cancellation(RUN, "userCancelled")
+        .await
+        .unwrap();
+    let after = fixture
+        .interactions()
+        .find_by_id(&question.interaction_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.status, InteractionStatus::Cancelled);
+    assert_eq!(
+        db.find_run_by_id(RUN).await.unwrap().unwrap().status,
+        "cancelling"
+    );
 }

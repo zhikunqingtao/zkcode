@@ -5,7 +5,7 @@ allowed-tools:
   - Memory
 arguments:
   - memory_content
-argument-hint: "简短记忆线索；完整内容以原始对话为准"
+argument-hint: "需要记住的内容和适用范围"
 when_to_use: 用户要求保存、检索、列出或删除记忆时
 effort: low
 context: inline
@@ -15,7 +15,7 @@ version: "1.1-rust"
 
 # /remember — 记忆管理
 
-可选线索：{{memory_content}}。未替换表示未提供。参数仅为短线索，不能把首个词误当完整长句；从原始对话取得完整内容，仍不明确时询问。
+可选线索：{{memory_content}}。未替换表示未提供。参数仅为短线索，不能把首个词误当完整长句；根据原始对话和完整补充说明核实内容，仍不明确时询问。
 
 SQLite 条目是记忆的唯一内容来源。使用 Memory 工具，不另建 MEMORY.md 或 scratchpad 文件作为第二套记忆库。界面的 Markdown 是同一批条目的可逆视图。
 

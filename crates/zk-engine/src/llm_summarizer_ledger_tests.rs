@@ -298,7 +298,13 @@ fn usage() -> Usage {
 fn limited(known_usage: bool) -> Vec<ProviderEvent> {
     let mut events = Vec::new();
     if known_usage {
-        events.push(ProviderEvent::UsageUpdate { usage: usage() });
+        // The provider charged only input before rejecting this attempt.
+        events.push(ProviderEvent::UsageUpdate {
+            usage: Usage {
+                output_tokens: 0,
+                ..usage()
+            },
+        });
     }
     events.push(ProviderEvent::Error {
         error: ProviderError::Http {
@@ -506,6 +512,82 @@ fn assert_unknown_http_fee(run: &BudgetedRun) {
     );
 }
 
+#[tokio::test]
+async fn refused_connection_before_upload_preserves_budget_for_fallback() {
+    let run = BudgetedRun::new().await;
+    // Reserve a loopback port without listening so the connection is refused.
+    let port = tokio::net::TcpSocket::new_v4().unwrap();
+    port.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let primary = OpenAiCompatProvider::with_client(
+        ProviderConfig::new(
+            "deepseek",
+            format!("http://{}/v1", port.local_addr().unwrap()),
+            ApiKey::new("local-fixture-only"),
+            MODEL,
+            vec![MODEL.into()],
+        ),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    );
+    let fallback = ProtocolFixture::for_model("gpt-5.4-mini", vec![success()]);
+    let mut registry = ProviderRegistry::new()
+        .with_retry_policy(zk_llm::RetryPolicy::none())
+        .with_fallback_chain(vec![fallback.model.clone()]);
+    registry.register("deepseek", Arc::new(primary), vec![MODEL.into()]);
+    registry.register(
+        fallback.provider_name(),
+        fallback.clone(),
+        vec![fallback.model.clone()],
+    );
+
+    let events = ordinary_events_with_registry(&registry, &run).await;
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Finish { .. })),
+        "{events:?}"
+    );
+    assert_eq!(fallback.calls(), 1);
+    let diagnostic = run
+        .db
+        .find_task_diagnostic(&run.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(diagnostic.llm_calls.len(), 2);
+    let failed = &diagnostic.llm_calls[0];
+    assert_eq!(failed.error_code.as_deref(), Some("PROVIDER_UNREACHABLE"));
+    let transport = failed.transport.unwrap();
+    assert!(transport.request_bytes > 0);
+    assert_eq!((transport.consumed_bytes, transport.http_status), (0, None));
+    assert!(failed.usage_complete);
+    assert_eq!(
+        (
+            failed.input_tokens,
+            failed.output_tokens,
+            failed.cost_nanos_usd
+        ),
+        (Some(0), Some(0), Some(0))
+    );
+    let completed = &diagnostic.llm_calls[1];
+    assert_eq!(completed.status, "completed");
+    assert_eq!(completed.model, "gpt-5.4-mini");
+    // 12 input and 4 output tokens cost 27,000 nanos at the fallback
+    // model's rates, versus 8,400 at the requested model's rates.
+    assert_eq!(completed.cost_nanos_usd, Some(27_000));
+    let session = &diagnostic.task.session_id;
+    let summary = run.db.cost_summary(session).await.unwrap();
+    let usage = run.db.session_usage(session).await.unwrap().unwrap();
+    assert_eq!(summary.turn_cost, Some(0.000_027));
+    assert_eq!(usage.turn.ledger_cost_usd, summary.turn_cost);
+    assert_eq!(usage.session.ledger_cost_usd, Some(summary.session_cost));
+    let restored = run
+        .db
+        .get_session_runtime_restore(session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.cost_summary, summary);
+    assert!(diagnostic.task.usage_complete);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_http_ordinary_429_stops_before_second_request_and_keeps_null_cost() {
     let run = BudgetedRun::new().await;
@@ -590,7 +672,10 @@ async fn real_ledger_ordinary_settled_failure_and_success_charge_both_requests()
         1
     );
     for call in &calls {
-        assert_eq!((call.input, call.output), (Some(12), Some(4)));
+        assert_eq!(
+            (call.input, call.output),
+            (Some(12), Some(if call.status == "failed" { 0 } else { 4 }))
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(call.route.as_deref().unwrap()).unwrap()["kind"],
             "conversation"
@@ -660,6 +745,35 @@ async fn real_ledger_unknown_429_refuses_a_second_physical_summary_request() {
 }
 
 #[tokio::test]
+async fn generated_output_without_text_blocks_replay_and_is_charged_once() {
+    for summary in [false, true] {
+        let run = BudgetedRun::new().await;
+        let mut rejected = limited(false);
+        rejected.insert(0, ProviderEvent::UsageUpdate { usage: usage() });
+        let fixture = ProtocolFixture::new(vec![rejected, success()]);
+        if summary {
+            let result = LightModelSummarizer::summarize_scoped(
+                &summarizer(&fixture),
+                "Summarize",
+                "local input",
+                512,
+                &run.execution,
+            );
+            assert!(result.is_none());
+        } else {
+            let events = ordinary_request_events(&fixture, &run).await;
+            assert!(matches!(events.last(), Some(ProviderEvent::Error { .. })));
+        }
+        assert_eq!(fixture.calls(), 1);
+        let calls = run.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].status, "failed");
+        assert_eq!((calls[0].input, calls[0].output), (Some(12), Some(4)));
+        run.assert_live_charge_and_terminal_settlement(&calls).await;
+    }
+}
+
+#[tokio::test]
 async fn real_ledger_known_usage_allows_one_summary_retry_and_accounts_both_calls() {
     let run = BudgetedRun::new().await;
     let fixture = ProtocolFixture::new(vec![limited(true), success()]);
@@ -691,7 +805,10 @@ async fn real_ledger_known_usage_allows_one_summary_retry_and_accounts_both_call
     );
     for call in &calls {
         assert!(call.complete);
-        assert_eq!((call.input, call.output), (Some(12), Some(4)));
+        assert_eq!(
+            (call.input, call.output),
+            (Some(12), Some(if call.status == "failed" { 0 } else { 4 }))
+        );
         assert!(call.cost.is_some_and(|cost| cost > 0));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(call.route.as_deref().unwrap()).unwrap()["kind"],
@@ -732,13 +849,16 @@ async fn unknown_pricing_summary_retry_retains_usage_without_inventing_cost() {
         );
         for call in &calls {
             assert!(call.complete);
-            assert_eq!((call.input, call.output), (Some(12), Some(4)));
+            assert_eq!(
+                (call.input, call.output),
+                (Some(12), Some(if call.status == "failed" { 0 } else { 4 }))
+            );
             assert_eq!(call.cost, None, "unknown price must remain unknown");
         }
         let live = run.db.find_run_by_id(&run.run).await.unwrap().unwrap();
         assert!(live.usage_complete);
-        assert_eq!(live.total_tokens, 32);
-        run.assert_terminal_settlement(&live.session_id, 32, 0)
+        assert_eq!(live.total_tokens, 28);
+        run.assert_terminal_settlement(&live.session_id, 28, 0)
             .await;
     }
 }

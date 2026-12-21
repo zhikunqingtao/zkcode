@@ -84,11 +84,52 @@ pub enum ProviderError {
     },
 }
 
+/// Explicit prompt length rejection. Generic token quotas, rate limits and
+/// oversized media do not establish that the input exceeded the model window.
+#[must_use]
+pub fn is_context_length_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "prompt_too_long",
+        "prompt is too long",
+        "prompt too long",
+        "context_length_exceeded",
+        "context length exceeded",
+        "maximum context length",
+        "exceeds the context length",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 impl ProviderError {
     /// Preserve typed connection-establishment failures for the small retry budget.
     #[must_use]
     pub fn from_transport(error: reqwest::Error) -> Self {
         let connect = error.is_connect();
+        // Only emit typed causes. Source strings can include URLs or credentials.
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let mut source = std::error::Error::source(&error);
+            let mut depth = 0_u8;
+            let mut io_kind = None;
+            while let Some(cause) = source.filter(|_| depth < 16) {
+                depth += 1;
+                if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                    io_kind = Some(io.kind());
+                    break;
+                }
+                source = cause.source();
+            }
+            tracing::debug!(
+                connect,
+                timeout = error.is_timeout(),
+                body = error.is_body(),
+                decode = error.is_decode(),
+                depth,
+                ?io_kind,
+                "LLM transport failure"
+            );
+        }
         let message = error.without_url().to_string();
         if connect {
             Self::Connect { message }
@@ -106,6 +147,31 @@ impl ProviderError {
             Self::Http { status: 429, .. } => "PROVIDER_RATE_LIMITED",
             Self::Http { .. } => "PROVIDER_ERROR",
             Self::Connect { .. } => "PROVIDER_UNREACHABLE",
+            Self::Stream { code, .. } if code == "MODEL_CONTENT_FILTERED" => {
+                "MODEL_CONTENT_FILTERED"
+            }
+            Self::Stream { code, .. } if code == "TRUNCATED_TOOL_CALLS" => "TRUNCATED_TOOL_CALLS",
+            Self::Stream { code, .. }
+                if code == "INVALID_MODEL_FINISH" || code == "INVALID_TOOL_CALL_BATCH" =>
+            {
+                "PROVIDER_ERROR"
+            }
+            Self::Stream { code, .. }
+                if matches!(
+                    code.as_str(),
+                    "INTERRUPTED_CHAT_STREAM"
+                        | "INCOMPLETE_CHAT_STREAM"
+                        | "INTERRUPTED_RESPONSES_STREAM"
+                        | "INCOMPLETE_RESPONSES_STREAM"
+                        | "INTERRUPTED_ANTHROPIC_STREAM"
+                        | "INCOMPLETE_ANTHROPIC_STREAM"
+                        | "GENERATION_RESPONSE_INTERRUPTED"
+                        | "GENERATION_WRITE_TIMEOUT"
+                        | "INCOMPLETE_MODEL_STREAM"
+                ) =>
+            {
+                "MODEL_RESPONSE_INTERRUPTED"
+            }
             _ => "query_error",
         }
     }

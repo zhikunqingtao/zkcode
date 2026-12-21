@@ -81,7 +81,7 @@ impl Default for UserConfig {
             auth_type: "localhost".into(),
             api_key: None,
             oauth_token: None,
-            default_model: "qwen3.8-max-0902".into(),
+            default_model: zk_llm::DEFAULT_MODEL.into(),
             model_aliases: BTreeMap::new(),
             theme: "dark".into(),
             locale: "en".into(),
@@ -190,6 +190,9 @@ pub(crate) async fn put_config(
                 .map_err(|_| ApiError::validation("Invalid editor preferences"))?;
         preferences.validate()?;
     }
+    // Serialize alias and credential changes so either operation publishes a
+    // registry containing the latest durable versions of both.
+    let _model_update_guard = state.llm_credential_update_lock.lock().await;
     let current = load_stored_user_config(&state).await?;
     // 旧 `updateUserConfig` 的 putAll 合并：当前配置序列化为 JSON 对象后
     // 顶层键覆盖（未知键随合并进入但不落形状——serde 忽略未知字段）。
@@ -213,6 +216,15 @@ pub(crate) async fn put_config(
         ApiError::internal()
     })?;
     state.db.put_config_value(USER_CONFIG_KEY, &json).await?;
+    if current.model_aliases != next.model_aliases {
+        let registry = state
+            .providers
+            .load()
+            .as_ref()
+            .clone()
+            .with_model_aliases(&next.model_aliases);
+        state.providers.swap(registry);
+    }
     Ok(Json(UpdateConfigResponse {
         success: true,
         config: with_effective_default_model(&state, next),
@@ -228,7 +240,7 @@ pub(crate) async fn load_user_config(state: &AppState) -> Result<UserConfig, Api
     ))
 }
 
-async fn load_stored_user_config(state: &AppState) -> Result<UserConfig, ApiError> {
+pub(crate) async fn load_stored_user_config(state: &AppState) -> Result<UserConfig, ApiError> {
     let stored = state.db.get_config_value(USER_CONFIG_KEY).await?;
     Ok(stored
         .and_then(|json| {
@@ -245,11 +257,13 @@ async fn load_stored_user_config(state: &AppState) -> Result<UserConfig, ApiErro
 
 fn with_effective_default_model(state: &AppState, mut config: UserConfig) -> UserConfig {
     let providers = state.providers.load();
-    if !providers.supports_model(&config.default_model) {
-        providers
-            .effective_default_model()
-            .clone_into(&mut config.default_model);
-    }
+    let model = providers.resolve_model_alias(&config.default_model);
+    config.default_model =
+        if zk_llm::config::retired_model(model) || !providers.supports_model(model) {
+            providers.effective_default_model().to_owned()
+        } else {
+            model.to_owned()
+        };
     config
 }
 

@@ -90,7 +90,7 @@ impl NotebookEditTool {
         }
         let request = SnapshotRequest {
             session_id: session_id.to_owned(),
-            message_id: ctx.tool_use_id().map(str::to_owned),
+            message_id: ctx.snapshot_message_id(),
             file_path: path.to_string_lossy().into_owned(),
             content: content.to_owned(),
             original_bytes: None,
@@ -301,10 +301,6 @@ impl NotebookEditTool {
                 "Notebook edit failed: could not serialize notebook",
             );
         };
-        // Capture the exact bytes read for the CAS edit before replacing them. Snapshot
-        // persistence is best-effort, matching Write/Edit, while rewind remains durable
-        // whenever a session-scoped sink is available.
-        let snapshot_captured = self.capture(&ctx, &path, &original).await;
         let outcome = write_checked_authorized(
             &path,
             &rendered,
@@ -320,11 +316,14 @@ impl NotebookEditTool {
                     .unwrap_or_else(|| "atomic write failed".to_owned()),
             );
         }
+        // Store the preimage only after CAS succeeds, just like Write and Edit.
+        let snapshot_captured = self.capture(&ctx, &path, &original).await;
         let artifact = FileArtifactReceipt::capture(
             &path,
             "modified",
             outcome.new_hash.as_deref(),
             rendered.len(),
+            snapshot_captured,
         )
         .await;
         if artifact.is_none() {
@@ -795,6 +794,17 @@ mod tests {
             false,
         );
 
+        let denied = tool
+            .execute(
+                json!({ "path": path, "action": "delete_cell", "index": 1 }),
+                context
+                    .clone()
+                    .with_authorized_write_path(path.with_extension("other")),
+            )
+            .await;
+        assert!(denied.is_error);
+        assert!(sink.seen.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let output = tool
             .execute(
                 json!({ "path": path, "action": "delete_cell", "index": 1 }),

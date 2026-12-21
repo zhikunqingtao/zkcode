@@ -9,6 +9,16 @@ const preview = { previewToken: 'token', expiresInSeconds: 300, files: [{ filePa
 beforeEach(() => useSessionStore.setState({ sessionId: 'session' }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 describe('FileRewindDialog', () => {
+    it('selects the most recent snapshot even when message IDs sort in reverse chronological order', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response({
+            a: [{ messageId: 'a', trackedFiles: ['/repo/new'], timestamp: '2026-01-01T02:00:00Z' }],
+            z: [{ messageId: 'z', trackedFiles: ['/repo/old'], timestamp: '2026-01-01T01:00:00Z' }],
+        })));
+        render(<FileRewindDialog sessionId="session" onClose={() => {}} />);
+        await screen.findByRole('checkbox');
+        expect(screen.getByRole('combobox', { name: '文件检查点' })).toHaveValue('a');
+        expect(screen.getByRole('checkbox', { name: '/repo/new' })).toBeInTheDocument();
+    });
     it('requires explicit file selection, a real preview, and confirmation before any restoration', async () => {
         const fetcher = vi.fn().mockResolvedValueOnce(response(snapshots)).mockResolvedValueOnce(response(preview)).mockResolvedValueOnce(response({ success: true, restoredFiles: ['/repo/one'], skippedFiles: [], errors: [] }));
         vi.stubGlobal('fetch', fetcher);

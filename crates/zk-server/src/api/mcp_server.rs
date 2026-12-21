@@ -244,6 +244,11 @@ async fn dispatch(
             .map_err(|_| RpcFailure::new(-32003, "MCP_TOOL_CONTEXT_UNAVAILABLE"))?
             .filter(|stored| stored.session_id == session)
             .ok_or_else(|| RpcFailure::new(-32003, "MCP_TOOL_CONTEXT_INVALID"))?;
+        state
+            .db
+            .require_conversation_session(&session)
+            .await
+            .map_err(|_| RpcFailure::new(-32003, "MCP_CONTEXT_INVALID"))?;
         match state.run_tool_scopes.directory(&stored.id) {
             Some(directory) => directory,
             None if state
@@ -255,7 +260,7 @@ async fn dispatch(
             {
                 return Err(RpcFailure::new(-32003, "EPHEMERAL_RUN_SCOPE_REQUIRED"));
             }
-            None => state.tools(),
+            None => fallback_directory(state, &stored.id).await?,
         }
     } else {
         state.tools()
@@ -297,6 +302,15 @@ async fn dispatch(
             format!("Method not found: {method}"),
         )),
     }
+}
+
+async fn fallback_directory(
+    state: &AppState,
+    run_id: &str,
+) -> Result<Arc<zk_tools::ToolRegistry>, RpcFailure> {
+    zk_engine::run_tool_scopes::RunToolScopes::restrict_fallback(&state.db, run_id, state.tools())
+        .await
+        .map_err(|_| RpcFailure::new(-32003, "MCP_RUN_SCOPE_UNAVAILABLE"))
 }
 
 fn requires_engine_projection(name: &str, tool: Option<&dyn zk_tools::Tool>) -> bool {
@@ -420,7 +434,10 @@ async fn call_tool(
     let tools = match state.run_tool_scopes.directory(&run_id) {
         Some(tools) => tools,
         None if ephemeral => return Err(RpcFailure::new(-32003, "EPHEMERAL_RUN_SCOPE_REQUIRED")),
-        None => state.tools(),
+        None if external.is_some() => {
+            return Err(RpcFailure::new(-32003, "MCP_RUN_SCOPE_UNAVAILABLE"));
+        }
+        None => fallback_directory(state, &run_id).await?,
     };
     if let Some(active) = external {
         return external::call(state, active, tools, name, input, metadata, cancel).await;

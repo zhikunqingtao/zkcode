@@ -23,7 +23,53 @@ pub struct ProjectContextRecord {
     pub updated_at: String,
 }
 
+impl ProjectContextRecord {
+    /// Generated cache entries have a dedicated identity. A manually supplied
+    /// snapshot or revision must remain authoritative across refreshes.
+    #[must_use]
+    pub fn is_workspace_marker_cache(&self) -> bool {
+        self.id == format!("workspace-markers-v1:{}", self.working_dir_hash)
+            && self.git_head_sha.is_none()
+            && self.snapshot["kind"] == "workspaceMarkersV1"
+    }
+}
+
 impl Db {
+    /// Replace only an engine-generated marker cache, never an existing project
+    /// context. The ownership check runs inside the write statement even when
+    /// another connection inserts a user snapshot after the initial lookup.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] for invalid bounded input or a database failure.
+    pub async fn cache_workspace_markers(
+        &self,
+        working_dir_hash: &str,
+        markers: Value,
+    ) -> Result<bool, DbError> {
+        let record = ProjectContextRecord {
+            id: format!("workspace-markers-v1:{working_dir_hash}"),
+            working_dir_hash: working_dir_hash.to_owned(),
+            snapshot: serde_json::json!({"kind":"workspaceMarkersV1","markers": markers}),
+            git_head_sha: None,
+            updated_at: crate::time::format_rfc3339_micros(crate::time::now_millis()),
+        };
+        validate_record(&record)?;
+        self.with_writer(move |conn| {
+            let snapshot = serde_json::to_string(&record.snapshot)?;
+            let changed = conn.execute(
+                "INSERT INTO project_context(id,working_dir_hash,snapshot_json,git_head_sha,updated_at)
+                 VALUES (?1,?2,?3,NULL,?4)
+                 ON CONFLICT(working_dir_hash) DO UPDATE SET
+                     snapshot_json=excluded.snapshot_json, updated_at=excluded.updated_at
+                 WHERE project_context.id=excluded.id AND project_context.git_head_sha IS NULL
+                   AND json_extract(project_context.snapshot_json,'$.kind')='workspaceMarkersV1'
+                   AND project_context.snapshot_json<>excluded.snapshot_json",
+                rusqlite::params![record.id, record.working_dir_hash, snapshot, record.updated_at],
+            )?;
+            Ok(changed == 1)
+        }).await
+    }
+
     /// Upsert the latest context by canonical working-directory hash.
     ///
     /// # Errors
@@ -110,6 +156,38 @@ fn validate_record(record: &ProjectContextRecord) -> Result<(), DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn marker_cache_cannot_replace_a_durable_context() {
+        let db = Db::open_in_memory().unwrap();
+        let hash = "a".repeat(64);
+        let markers = serde_json::json!(["Cargo.toml"]);
+        assert!(
+            db.cache_workspace_markers(&hash, markers.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.cache_workspace_markers(&hash, markers.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.cache_workspace_markers(&hash, serde_json::json!([]))
+                .await
+                .unwrap()
+        );
+        let record = ProjectContextRecord {
+            id: "external".into(),
+            working_dir_hash: hash.clone(),
+            snapshot: serde_json::json!({"summary":"supplied context"}),
+            git_head_sha: None,
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        db.save_project_context(&record).await.unwrap();
+        assert!(!db.cache_workspace_markers(&hash, markers).await.unwrap());
+        assert_eq!(db.find_project_context(&hash).await.unwrap(), Some(record));
+    }
 
     #[tokio::test]
     async fn latest_project_context_survives_reopen_without_git_access() {

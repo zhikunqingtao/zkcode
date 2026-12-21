@@ -59,4 +59,35 @@ describe('MCP service controls', () => {
         expect(useMcpServiceStore.getState().services).toEqual([service]);
         expect(useMcpServiceStore.getState().error).toBe('服务状态响应无效');
     });
+
+    it('ignores a list started from another tab while a service write was pending', async () => {
+        let write!: (response: Response) => void;
+        let list!: (response: Response) => void;
+        vi.stubGlobal('fetch', vi.fn()
+            .mockImplementationOnce(() => new Promise<Response>(resolve => { write = resolve; }))
+            .mockImplementationOnce(() => new Promise<Response>(resolve => { list = resolve; })));
+        const store = useMcpServiceStore.getState();
+        const toggle = store.setEnabled('alpha', false);
+        const old = store.fetchServices();
+        write(response({ ...service, enabled: false, status: 'disabled', toolCount: 0 }));
+        expect(await toggle).toBe(true);
+        list(response({ services: [service] }));
+        await old;
+        expect(useMcpServiceStore.getState()).toMatchObject({
+            services: [{ enabled: false }], loading: false, changing: null,
+        });
+    });
+
+    it('checks the echoed preference and only removes discovery after authoritative confirmation', async () => {
+        useMcpStore.setState({ mcpTools: new Map([['alpha', []]]) });
+        const fetch = vi.fn().mockResolvedValueOnce(response(service)).mockResolvedValueOnce(response({
+            services: [{ ...service, enabled: false, status: 'disabled', toolCount: 0 }],
+        }));
+        vi.stubGlobal('fetch', fetch);
+        expect(await useMcpServiceStore.getState().setEnabled('alpha', false)).toBe(false);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(useMcpServiceStore.getState().error).toBe('服务状态响应不匹配');
+        expect(useMcpServiceStore.getState().services[0].enabled).toBe(false);
+        expect(useMcpStore.getState().mcpTools.has('alpha')).toBe(false);
+    });
 });

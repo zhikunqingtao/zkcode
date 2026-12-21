@@ -1,12 +1,13 @@
 import { runtimeEnvelope } from '@/test/runtimeEnvelope';
 import type { ServerMessage } from '@/types';
+import { UNRESOLVED_TOOL } from '@/types';
 import { usePermissionStore } from '@/store/permissionStore';
 /**
  * error 事件契约测试
  * 契约: type="error", payload = { message: string(人类可读中文),
  *   errorCode?: "PROVIDER_PAYMENT_REQUIRED"|"PROVIDER_FORBIDDEN"|"PROVIDER_RATE_LIMITED"|"PROVIDER_ERROR",
  *   httpStatus?: number }
- * errorCode 存在 → 醒目 provider_error 横幅 + 常驻通知；缺失 → 保持既有行为。
+ * Provider 错误显示常驻通知。模型响应中断仅终止所属运行。
  * 运行错误终止“生成中”状态；命令及设置失败不得终止无关的运行。
  */
 
@@ -31,9 +32,95 @@ function findSystemMessage() {
 
 describe('error 事件契约解析', () => {
     beforeEach(() => {
+        resetBoundSession();
+        usePermissionStore.getState().clearPermissions();
         useMessageStore.getState().clearMessages();
         useNotificationStore.getState().clearAll();
         useSessionStore.getState().setStatus('streaming');
+    });
+
+    it.each([
+        { code: 'MODEL_RESPONSE_INTERRUPTED' },
+        { code: 'query_error', errorCode: 'MODEL_RESPONSE_INTERRUPTED' as const },
+    ])('模型中断 $code 保留原文、审批和真实结果，只标记所属运行的未确认工具', async fields => {
+        const actor = { runId: 'first', sourceRunId: 'first' };
+        const toolEnvelope = (toolUseId: string) => runtimeEnvelope({ ...actor, toolUseId });
+        const state = useMessageStore.getState();
+        state.startToolCall('same', 'Read', {}, 'sourceRun:child');
+        state.updateToolCallInput('same', {}, 'sourceRun:child');
+        dispatchNative({ ...runtimeEnvelope(actor), type: 'stream_delta', delta: '保留正文', messageId: 'm' });
+        for (const toolUseId of ['same', 'preparing', 'done', 'approval']) {
+            dispatchNative({ ...toolEnvelope(toolUseId), type: 'tool_use_start', toolUseId, toolName: 'Write', input: {} });
+        }
+        dispatchNative({ ...toolEnvelope('same'), type: 'tool_use_input', toolUseId: 'same', toolName: 'Write', input: { file_path: 'a.ts' } });
+        dispatchNative({ ...toolEnvelope('done'), type: 'tool_result', toolUseId: 'done', content: 'saved', isError: false });
+        dispatchNative({ ...toolEnvelope('approval'), type: 'permission_request', toolUseId: 'approval', toolName: 'Write', input: {}, riskLevel: 'medium', reason: '审批' });
+        dispatchNative({ ...runtimeEnvelope(actor), type: 'error', ...fields, message: '模型响应中断',
+            httpStatus: 200, upstreamOutcome: 'unknown', usageStatus: 'unknown' });
+        const snapshot = useMessageStore.getState();
+        const assistant = snapshot.messages.find(m => m.type === 'assistant' && m.content.some(block => block.type === 'text'));
+        if (assistant?.type !== 'assistant') throw new Error('expected sealed assistant');
+        const calls = assistant.content.filter(block => block.type === 'tool_use');
+        expect(assistant.content[0]).toEqual({ type: 'text', text: '保留正文' });
+        for (const id of ['same', 'preparing']) {
+            const block = calls.find(item => item.toolUseId === id);
+            expect(block?.[UNRESOLVED_TOOL]).toEqual({ partitionKey: 'sourceRun:first', status: 'interrupted' });
+            expect(block?.result).toBeUndefined();
+            expect(snapshot.activeToolCalls.get('sourceRun:first\u0000' + id)?.result).toBeUndefined();
+        }
+        expect(JSON.stringify(assistant)).not.toContain('interrupted');
+        expect(calls.find(block => block.toolUseId === 'done')?.result?.content).toBe('saved');
+        expect(calls.find(block => block.toolUseId === 'approval')?.[UNRESOLVED_TOOL]?.status).toBe('permission_needed');
+        expect(usePermissionStore.getState().pendingPermissions).toHaveLength(1);
+        expect(snapshot.activeToolCalls.get('sourceRun:child\u0000same')?.status).toBe('running');
+        expect(snapshot.streamingMessageId).toBeNull();
+        expect(findSystemMessage()).toMatchObject({
+            subtype: 'error', errorCode: 'MODEL_RESPONSE_INTERRUPTED', retryable: false,
+            metadata: { runId: 'first', httpStatus: 200, upstreamOutcome: 'unknown', usageStatus: 'unknown' },
+        });
+        expect(useNotificationStore.getState().notifications).toHaveLength(0);
+        dispatchNative({ ...runtimeEnvelope(actor), type: 'message_complete', stopReason: 'error',
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } });
+        await Promise.resolve();
+        expect(useMessageStore.getState().messages).toEqual(snapshot.messages);
+
+        // A new Run and the old Run can reuse a provider-issued tool ID.
+        const other = { runId: 'next', sourceRunId: 'next', toolUseId: 'same' };
+        dispatchNative({ ...runtimeEnvelope(other), type: 'tool_use_start', toolUseId: 'same', toolName: 'Read', input: {} });
+        dispatchNative({ ...toolEnvelope('same'), type: 'tool_use_input', toolUseId: 'same', toolName: 'Write', input: { file_path: 'late.ts' } });
+        dispatchNative({ ...toolEnvelope('same'), type: 'tool_result', toolUseId: 'same', content: 'saved later', isError: false });
+        dispatchNative({ ...toolEnvelope('same'), type: 'tool_result', toolUseId: 'same', content: 'duplicate', isError: true });
+        const final = useMessageStore.getState();
+        const updated = final.messages.find(message => message.uuid === assistant.uuid);
+        if (updated?.type !== 'assistant') throw new Error('expected updated assistant');
+        const block = updated.content.find(item => item.type === 'tool_use' && item.toolUseId === 'same');
+        expect(block).toMatchObject({ input: { file_path: 'a.ts' }, result: { content: 'saved later', isError: false } });
+        expect(block?.type === 'tool_use' && block[UNRESOLVED_TOOL]).toBeUndefined();
+        expect(final.activeToolCalls.get('sourceRun:first\u0000same')?.status).toBe('completed');
+        expect(final.activeToolCalls.get('sourceRun:next\u0000same')?.status).toBe('preparing');
+        expect(final.conversationPartitionKey).toBe('sourceRun:next');
+    });
+
+    it('同一持久化消息缺少执行回执时保留提示，真实回执优先', async () => {
+        const actor = { runId: 'r', sourceRunId: 'r' };
+        const tool = { ...actor, toolUseId: 'task' };
+        const usage = { inputTokens: 1, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 };
+        const content = [{ type: 'tool_use' as const, toolUseId: 'task', toolName: 'Write', input: {} }];
+        const message = { type: 'assistant' as const, uuid: 'durable', timestamp: 1, usage, stopReason: 'tool_use', content };
+        dispatchNative({ ...runtimeEnvelope(actor), type: 'assistant_segment_complete', message });
+        dispatchNative({ ...runtimeEnvelope(tool), type: 'tool_use_start', toolUseId: 'task', toolName: 'Write', input: {} });
+        dispatchNative({ ...runtimeEnvelope(actor), type: 'error', code: 'MODEL_RESPONSE_INTERRUPTED', message: '中断' });
+        dispatchNative({ ...runtimeEnvelope(actor), type: 'message_complete', stopReason: 'error',
+            usage, replaceAfterMessageId: null, committedMessages: [message] });
+        await Promise.resolve();
+        const sealed = useMessageStore.getState().messages[0];
+        if (sealed?.type !== 'assistant' || sealed.content[0]?.type !== 'tool_use') throw new Error('missing tool');
+        expect(sealed.content[0][UNRESOLVED_TOOL]?.status).toBe('interrupted');
+        expect(JSON.stringify(sealed)).toEqual(JSON.stringify(message));
+        dispatchNative({ ...runtimeEnvelope(tool), type: 'tool_result', toolUseId: 'task', content: 'real failure', isError: true });
+        expect(useMessageStore.getState().messages[0]).toMatchObject({
+            content: [{ result: { content: 'real failure', isError: true } }],
+        });
     });
 
     it('same-mode confirmation and binding reset clear pending selection', () => {

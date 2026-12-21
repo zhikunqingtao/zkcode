@@ -52,6 +52,7 @@ struct SealedSession {
 struct SealedMessage {
     id: String,
     role: String,
+    origin: String,
     content_json: String,
     metadata_json: Option<String>,
     stop_reason: Option<String>,
@@ -59,8 +60,12 @@ struct SealedMessage {
     seq_num: i64,
 }
 
-fn validate_history(messages: &[SealedMessage]) -> Result<(), DbError> {
+/// Preserve the sealed intake order. Only the passive copy needs to reflect the
+/// turn boundary at which queued steering reached the model.
+fn fork_history(messages: &[SealedMessage]) -> Result<Vec<&SealedMessage>, DbError> {
     let mut pending = HashSet::new();
+    let mut steering = Vec::new();
+    let mut history = Vec::with_capacity(messages.len());
     for message in messages {
         let role = MessageRole::parse(&message.role)
             .ok_or_else(|| DbError::Invalid("FORK_INVALID_HISTORY_ROLE".into()))?;
@@ -68,14 +73,30 @@ fn validate_history(messages: &[SealedMessage]) -> Result<(), DbError> {
         // silently dropped blocks as an apparently complete new conversation.
         let blocks: Vec<StoredBlock> = serde_json::from_str(&message.content_json)
             .map_err(|_| DbError::Invalid("FORK_INVALID_HISTORY_CONTENT".into()))?;
-        let results = blocks
-            .iter()
-            .filter(|block| matches!(block, StoredBlock::ToolResult { .. }))
-            .count();
-        if !pending.is_empty()
-            && (role == MessageRole::Assistant || role == MessageRole::User && results == 0)
-        {
-            return Err(DbError::Conflict("FORK_INCOMPLETE_TOOL_BATCH".into()));
+        let metadata = message
+            .metadata_json
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+            .map_err(|_| DbError::Invalid("FORK_INVALID_HISTORY_METADATA".into()))?;
+        if !pending.is_empty() {
+            if role == MessageRole::User
+                && metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta["steering"] == true)
+                && matches!(blocks.as_slice(), [StoredBlock::Text { text }] if !text.trim().is_empty())
+            {
+                steering.push(message);
+                continue;
+            }
+            if role == MessageRole::Assistant
+                || role == MessageRole::User
+                    && !blocks
+                        .iter()
+                        .any(|block| matches!(block, StoredBlock::ToolResult { .. }))
+            {
+                return Err(DbError::Conflict("FORK_INCOMPLETE_TOOL_BATCH".into()));
+            }
         }
         for block in blocks {
             match block {
@@ -92,13 +113,13 @@ fn validate_history(messages: &[SealedMessage]) -> Result<(), DbError> {
                 _ => {}
             }
         }
-        if let Some(metadata) = &message.metadata_json {
-            serde_json::from_str::<Value>(metadata)
-                .map_err(|_| DbError::Invalid("FORK_INVALID_HISTORY_METADATA".into()))?;
+        history.push(message);
+        if pending.is_empty() {
+            history.append(&mut steering);
         }
     }
     if pending.is_empty() {
-        Ok(())
+        Ok(history)
     } else {
         Err(DbError::Conflict("FORK_INCOMPLETE_TOOL_BATCH".into()))
     }
@@ -149,23 +170,32 @@ impl Db {
             crate::content::require_persistent_session(&tx,source)?;
             let (count,bytes):(i64,i64)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(content_json AS BLOB))+COALESCE(length(CAST(metadata_json AS BLOB)),0)),0) FROM messages WHERE session_id=?1",[source],|row|Ok((row.get(0)?,row.get(1)?)))?;
             if count>MAX_FORK_MESSAGES || bytes>MAX_FORK_BYTES {return Err(DbError::Validation("FORK_SNAPSHOT_LIMIT".into()));}
-            snapshot.messages=tx.prepare("SELECT id,role,content_json,metadata_json,stop_reason,created_at,seq_num FROM messages WHERE session_id=?1 ORDER BY seq_num")?
-                .query_map([source],|row|Ok(SealedMessage {id:row.get(0)?,role:row.get(1)?,content_json:row.get(2)?,metadata_json:row.get(3)?,stop_reason:row.get(4)?,created_at:row.get(5)?,seq_num:row.get(6)?}))?.collect::<Result<Vec<_>,_>>()?;
-            validate_history(&snapshot.messages)?;
+            snapshot.messages=tx.prepare("SELECT id,role,content_json,metadata_json,stop_reason,created_at,seq_num,origin FROM messages WHERE session_id=?1 ORDER BY seq_num")?
+                .query_map([source],|row|Ok(SealedMessage {id:row.get(0)?,role:row.get(1)?,content_json:row.get(2)?,metadata_json:row.get(3)?,stop_reason:row.get(4)?,created_at:row.get(5)?,seq_num:row.get(6)?,origin:row.get(7)?}))?.collect::<Result<Vec<_>,_>>()?;
+            let history = fork_history(&snapshot.messages)?;
             let sealed=serde_json::to_string(&snapshot)?;
             let hash=format!("{:x}",Sha256::digest(sealed.as_bytes()));
             let target=uuid::Uuid::new_v4().to_string();
             let now=crate::time::format_rfc3339_micros(crate::time::now_millis());
             let target_metadata=json!({"forkSourceSessionId":source,"forkRequestId":request_id,"forkSnapshotSha256":hash,"historicalReference":true});
             tx.execute("INSERT INTO sessions(id,title,model,working_dir,permission_mode,summary,metadata_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",params![target,request.title.as_ref().or(snapshot.title.as_ref()),snapshot.model,snapshot.working_dir,snapshot.permission_mode,snapshot.summary,target_metadata.to_string(),now])?;
-            for message in &snapshot.messages {
+            for (message, slot) in history.into_iter().zip(&snapshot.messages) {
                 let original:Value=message.metadata_json.as_ref().map(|raw|serde_json::from_str(raw)).transpose()?.unwrap_or(Value::Null);
                 let mut meta=json!({"historicalReference":true,"forkSourceSessionId":source,"forkSourceMessageId":message.id,"forkSnapshotSha256":hash,"forkSourceMetadata":original});
                 // Preserve passive image identities and compact history markers,
                 // never reactivate steering, skills, task boundaries or grants.
                 if let Some(images)=original.get("referencedImages") {meta["referencedImages"]=images.clone();}
                 if let Some(subtype)=original.get("subtype").and_then(Value::as_str).filter(|kind|matches!(*kind,"compact_summary"|"compact_omission"|"COMPACT_SUMMARY"|"COMPACT_OMISSION"|"session_merge")) {meta["subtype"]=json!(if subtype=="session_merge" {"compact_summary"} else {subtype});}
-                tx.execute("INSERT INTO messages(id,session_id,role,content_json,metadata_json,stop_reason,input_tokens,output_tokens,created_at,seq_num) VALUES(?1,?2,?3,?4,?5,?6,0,0,?7,?8)",params![uuid::Uuid::new_v4().to_string(),target,message.role,message.content_json,meta.to_string(),message.stop_reason,message.created_at,message.seq_num])?;
+                // Keep receipt identity for display and replay, with no task/run
+                // links or authority to consume the result in this new session.
+                let origin = if message.origin == "task_result" { "task_result" } else { "conversation" };
+                tx.execute(
+                    "INSERT INTO messages(id,session_id,role,content_json,metadata_json,stop_reason,
+                        input_tokens,output_tokens,created_at,seq_num,origin)
+                     VALUES(?1,?2,?3,?4,?5,?6,0,0,?7,?8,?9)",
+                    params![uuid::Uuid::new_v4().to_string(),target,message.role,message.content_json,
+                        meta.to_string(),message.stop_reason,message.created_at,slot.seq_num,origin],
+                )?;
             }
             let result=SessionForkResult {session_id:target.clone(),source_session_id:source.clone(),snapshot_sha256:hash.clone(),message_count:snapshot.messages.len()};
             tx.execute("INSERT INTO session_forks(request_id,request_json,target_session_id,result_json,created_at) VALUES(?1,?2,?3,?4,?5)",params![request_id,request_json,target,serde_json::to_string(&result)?,now])?;
@@ -224,6 +254,73 @@ mod tests {
                 title: Some("Fork".into()),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn fork_keeps_receipt_origin_separate_from_identical_user_text() {
+        let (db, request) = fixture().await;
+        for origin in ["conversation", "task_result"] {
+            db.append_attributed_message(
+                "source",
+                NewMessage {
+                    role: MessageRole::User,
+                    content: vec![StoredBlock::Text {
+                        text: "<task-result>sample</task-result>".into(),
+                    }],
+                    meta: Some(
+                        json!({"taskResult":true, "skillDirective":{"allowedTools":["Bash"]}}),
+                    ),
+                    stop_reason: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                crate::MessageAttribution {
+                    origin: origin.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let target = db
+            .fork_session("fork-receipts", request)
+            .await
+            .unwrap()
+            .session_id;
+        let messages = db.get_session(&target).await.unwrap().unwrap().messages;
+        assert_eq!(messages[1].content, messages[2].content);
+        assert!(
+            messages[1]
+                .meta
+                .as_ref()
+                .unwrap()
+                .get("taskResult")
+                .is_none()
+        );
+        let receipt = messages[2].meta.as_ref().unwrap();
+        assert_eq!(receipt["taskResult"], true);
+        assert_eq!(receipt["historicalReference"], true);
+        assert_eq!(receipt["forkSourceSessionId"], "source");
+        assert!(receipt.get("skillDirective").is_none());
+        assert!(receipt.get("forkSourceMetadata").is_none());
+        let page = db
+            .list_messages_for_display(&target, None, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.messages, messages);
+        let owners: i64 = db
+            .with_conn_blocking(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id=?1
+                  AND (task_id IS NOT NULL OR run_id IS NOT NULL OR source_task_id IS NOT NULL)",
+                    [&target],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(owners, 0);
     }
 
     #[tokio::test]
@@ -362,6 +459,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fork_closes_parallel_tools_before_passive_steering_and_seals_original_order() {
+        let (db, request) = fixture().await;
+        db.start_run("run", "source", None, None, "gpt-5.4-mini")
+            .await
+            .unwrap();
+        let attribution = crate::MessageAttribution {
+            task_id: Some("run".into()),
+            run_id: Some("run".into()),
+            ..crate::MessageAttribution::conversation()
+        };
+        let calls = ["a", "b"].map(|id| StoredBlock::ToolUse {
+            id: id.into(),
+            name: "Read".into(),
+            input: json!({}),
+        });
+        db.append_attributed_message(
+            "source",
+            NewMessage::assistant(calls.into(), Some("tool_use".into()), None),
+            attribution.clone(),
+        )
+        .await
+        .unwrap();
+        for (id, result) in [("first", "b"), ("second", "a")] {
+            db.append_steering_message("source", "run", id, id, None)
+                .await
+                .unwrap()
+                .unwrap();
+            db.append_attributed_message(
+                "source",
+                tool_result(result),
+                crate::MessageAttribution {
+                    origin: "tool_result".into(),
+                    ..attribution.clone()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        db.append_attributed_message(
+            "source",
+            NewMessage::assistant(
+                vec![StoredBlock::Text {
+                    text: "done".into(),
+                }],
+                Some("end_turn".into()),
+                None,
+            ),
+            attribution,
+        )
+        .await
+        .unwrap();
+        let committed = db
+            .commit_task_result(&crate::CommitTaskResult {
+                task_id: "run".into(),
+                run_id: "run".into(),
+                expected_task_version: 0,
+                status: crate::ResultStatus::Complete,
+                content: "done".into(),
+                media_type: "text/markdown".into(),
+                error_code: None,
+                cleanup_status: crate::CleanupStatus::Confirmed,
+                verification_status: crate::VerificationStatus::NotRequested,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            committed,
+            crate::CommitTaskResultOutcome::Committed { .. }
+        ));
+        let source = db.get_session("source").await.unwrap().unwrap().messages;
+        let result = db.fork_session("with-steering", request).await.unwrap();
+        let target = db.get_session(&result.session_id).await.unwrap().unwrap();
+        assert_eq!(target.messages.len(), source.len());
+        for (slot, from) in [0, 1, 3, 5, 2, 4, 6].into_iter().enumerate() {
+            let message = &target.messages[slot];
+            assert_eq!(message.content, source[from].content);
+            assert_eq!(message.seq_num, source[slot].seq_num);
+            let meta = message.meta.as_ref().unwrap();
+            assert_eq!(meta["forkSourceMessageId"], source[from].id);
+            assert!(meta.get("steering").is_none());
+        }
+        let sealed: String = db
+            .with_conn_blocking(|conn| {
+                Ok(conn.query_row(
+                    "SELECT snapshot_json FROM session_fork_snapshots",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let snapshot: Value = serde_json::from_str(&sealed).unwrap();
+        for (i, message) in source.iter().enumerate() {
+            assert_eq!(snapshot["messages"][i]["id"], message.id);
+        }
+        assert_eq!(
+            db.get_session("source").await.unwrap().unwrap().messages,
+            source
+        );
+    }
+
+    fn tool_result(id: &str) -> NewMessage {
+        NewMessage {
+            role: MessageRole::User,
+            content: vec![StoredBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: "data".into(),
+                is_error: false,
+                metadata: None,
+            }],
+            meta: None,
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_user_turn_cannot_bridge_a_tool_batch_and_steering_cannot_close_it() {
+        let (db, request) = fixture().await;
+        let call = StoredBlock::ToolUse {
+            id: "pending".into(),
+            name: "Read".into(),
+            input: json!({}),
+        };
+        db.append_message("source", NewMessage::assistant(vec![call], None, None))
+            .await
+            .unwrap();
+        let mut text = NewMessage {
+            role: MessageRole::User,
+            content: vec![StoredBlock::Text {
+                text: "new instruction".into(),
+            }],
+            meta: Some(json!({"steering":true})),
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        db.append_message("source", text.clone()).await.unwrap();
+        assert!(matches!(
+            db.fork_session("missing", request.clone()).await,
+            Err(DbError::Conflict(code)) if code == "FORK_INCOMPLETE_TOOL_BATCH"
+        ));
+        text.meta = None;
+        db.append_message("source", text).await.unwrap();
+        db.append_message("source", tool_result("pending"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.fork_session("late", request).await,
+            Err(DbError::Conflict(code)) if code == "FORK_INCOMPLETE_TOOL_BATCH"
+        ));
+        assert_eq!(db.list_sessions(None, 100).await.unwrap().sessions.len(), 1);
+    }
+
+    #[tokio::test]
     async fn active_and_unclosed_sources_fail_without_any_target() {
         let (db, request) = fixture().await;
         db.start_run("running", "source", None, None, "gpt-5.4-mini")
@@ -394,24 +646,9 @@ mod tests {
             Err(DbError::Conflict(_))
         ));
         assert_eq!(db.list_sessions(None, 100).await.unwrap().sessions.len(), 1);
-        db.append_message(
-            "source",
-            NewMessage {
-                role: MessageRole::User,
-                content: vec![StoredBlock::ToolResult {
-                    tool_use_id: "call".into(),
-                    content: "data".into(),
-                    is_error: false,
-                    metadata: None,
-                }],
-                meta: None,
-                stop_reason: None,
-                input_tokens: 0,
-                output_tokens: 0,
-            },
-        )
-        .await
-        .unwrap();
+        db.append_message("source", tool_result("call"))
+            .await
+            .unwrap();
         assert_eq!(
             db.fork_session("closed", request)
                 .await

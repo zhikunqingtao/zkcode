@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 
-# Real, bounded qwen3.8-max connectivity gate. The selected credential source
+# Real, bounded qwen4-max connectivity gate. The selected credential source
 # is read as data and its value is never printed. Set ZK_QWEN_USE_DEMO_DB=1 to
 # verify the exact tracked first-run credential instead of the local .env.
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 REFERENCE_ENV=${ZK_REFERENCE_ENV:-$ROOT_DIR/.env}
 DEMO_DB="$ROOT_DIR/configuration/bootstrap/demo-credentials.db"
-MODEL=${ZK_REAL_DASHSCOPE_TOKEN_PLAN_MODEL:-qwen3.8-max}
+MODEL=${ZK_REAL_DASHSCOPE_TOKEN_PLAN_MODEL:-qwen4-max}
 
 if [ "${ZK_QWEN_USE_DEMO_DB:-0}" = "1" ]; then
     "$ROOT_DIR/scripts/parity/check-demo-credential-db.sh" >/dev/null

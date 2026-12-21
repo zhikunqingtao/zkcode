@@ -12,8 +12,8 @@ import { openCommandPanel } from './commandPanels';
  */
 
 import { isPermissionMode, WS_PROTOCOL_VERSION } from '@/types';
-import type { Message, MessageCompletePayload, ServerMessage, ServerMessagePayload, RuntimeServerEnvelope, PermissionRequest, TokenWarningPayload, ToolPermissionDeniedPayload, InteractionUpdatedPayload, InteractionTerminalPayload, RuntimeEventContext, RuntimeRunSnapshot, RuntimeTaskSnapshot, TaskState, Usage, PricingStatus } from '@/types';
-import type { ActivityData } from '@/types/apos';
+import type { Message, MessageCompletePayload, ServerMessage, ServerMessagePayload, RuntimeServerEnvelope, PermissionRequest, TokenWarningPayload, ToolPermissionDeniedPayload, InteractionUpdatedPayload, InteractionTerminalPayload, RuntimeEventContext, RuntimeRunSnapshot, RuntimeTaskSnapshot, TaskDependencySnapshot, TaskState, Usage, PricingStatus } from '@/types';
+import { activityKey, type ActivityData } from '@/types/apos';
 import { belongsToRun, useMessageStore } from '@/store/messageStore';
 import { useActivityStore } from '@/store/activityStore';
 import { useSessionStore } from '@/store/sessionStore';
@@ -319,6 +319,7 @@ export function isSessionBound(sessionId: string): boolean {
 
 /** 重置绑定状态 — WS 重连时调用，确保下次发消息时重新发送 bind-session */
 export function resetBoundSession(): void {
+    useEvidenceStore.getState().reset();
     cancelInteractionRefresh();
     if (activeRecoveryId) finishBind(activeRecoveryId, false, false);
     usePermissionStore.getState().clearModeChange();
@@ -467,6 +468,18 @@ export function dispatch(data: RawServerMessage): void {
         else pending.queued.push(data);
         return;
     }
+    // Reject a mismatched notification before touching the replay cursor.
+    if (data.type === 'verify_attention') {
+        const context = data.eventContext;
+        if (!context?.sessionId || context.sessionId !== data.sessionId
+            || data.sessionId !== useSessionStore.getState().sessionId
+            || data.sessionId !== boundSessionId || (data._sessionId && data._sessionId !== data.sessionId)
+            || typeof context.runId !== 'string' || !context.runId || context.runId !== context.sourceRunId
+            || typeof context.taskId !== 'string' || !context.taskId || context.sourceTaskId !== context.taskId
+            || typeof data.bundleId !== 'string' || !data.bundleId.trim() || data.bundleId === '.' || data.bundleId === '..'
+            || data.verdict !== 'failed' || data.requiresApproval !== true
+            || typeof data.timestamp !== 'string' || !Number.isFinite(Date.parse(data.timestamp))) return;
+    }
     if (!acceptV4Event(data)) return;
     if (interactionRefresh && ['interaction_created', 'interaction_updated', 'interaction_terminal', 'permission_request'].includes(data.type)
             && 'interactionId' in data && typeof data.interactionId === 'string') {
@@ -511,7 +524,14 @@ const handlers: Record<string, (data: any) => void> = {
     },
     'task_boundary': d => {
         if (!isRootRuntimeEvent(d.eventContext)) return;
-        useMessageStore.getState().addMessage({type: 'system', uuid: d.message_id ?? d.messageId ?? d.eventContext.eventId, timestamp: d.ts, content: '', subtype: 'task_boundary', metadata: {task_id: d.task_id ?? d.taskId, title: d.title, seq: d.seq, turn_index: d.turn_index ?? d.turnIndex}});
+        useMessageStore.getState().addMessage({
+            type: 'system', subtype: 'task_boundary', content: '', timestamp: d.ts,
+            uuid: d.message_id ?? d.messageId ?? d.eventContext.eventId,
+            metadata: {
+                runId: d.eventContext.runId, task_id: d.task_id ?? d.taskId,
+                title: d.title, seq: d.seq, turn_index: d.turn_index ?? d.turnIndex,
+            },
+        });
     },
     'protocol_error': (d: { code: string; supportedVersion: number; bindRequestId?: string; bindingEpoch?: number }) => {
         const pending = d.bindRequestId
@@ -667,9 +687,9 @@ const handlers: Record<string, (data: any) => void> = {
     'permission_request': (d) => handlePermissionRequest(d, useSessionStore.getState().sessionId),
 
     // === activityStore: 权限拒绝后清除 changedFiles (1 种) ===
-    'tool_permission_denied': (d: ToolPermissionDeniedPayload) => {
-        useActivityStore.getState().markToolUseDenied(d.toolUseId);
-        console.log('[APOS] tool_permission_denied: cleared changedFiles for', d.toolUseId, d.toolName);
+    'tool_permission_denied': (d: ToolPermissionDeniedPayload & Partial<RuntimeServerEnvelope>) => {
+        if (d.eventContext && !isRootRuntimeEvent(d.eventContext)) return;
+        useActivityStore.getState().markToolUseDenied(activityKey(d.eventContext?.runId, d.toolUseId));
     },
 
     // === costStore (1 种) ===
@@ -938,40 +958,19 @@ const handlers: Record<string, (data: any) => void> = {
     },
 
     // === #38-40: Swarm 消息 (3 种) ===
-    'swarm_state_update':  (d: import('@/types').SwarmStateUpdatePayload) => {
+    'swarm_state_update':  (d: import('@/types').SwarmStateUpdatePayload & Partial<RuntimeServerEnvelope>) => {
         useSwarmStore.getState().updateSwarmState(d);
         useCoordinatorStore.getState().updateSwarmState(d);
+        const owner = d.eventContext?.sessionId ?? d._sessionId;
+        if (owner && owner === boundSessionId && owner === useSessionStore.getState().sessionId
+            && (!d._sessionId || d._sessionId === owner)) {
+            anomalyEngine.applySnapshot(d, owner);
+        }
     },
     'worker_progress':     (d: import('@/types').WorkerProgressPayload) => {
         useSwarmStore.getState().updateWorkerProgress(d);
         useCoordinatorStore.getState().updateWorkerProgress(d);
 
-        // Phase 2: 异常检测触发 — 独立 try-catch 保护，不影响主流程
-        if (d.recentToolCalls && Array.isArray(d.recentToolCalls) && d.recentToolCalls.length > 0) {
-            try {
-                const firstItem = d.recentToolCalls[0];
-                if (typeof firstItem === 'object' && firstItem !== null && 'toolName' in firstItem) {
-                    const swarms = useSwarmStore.getState().swarms;
-                    let worker: import('@/types').WorkerInfo | undefined;
-                    for (const [, swarm] of swarms) {
-                        if (swarm.workers[d.workerId]) {
-                            worker = swarm.workers[d.workerId];
-                            break;
-                        }
-                    }
-                    if (worker) {
-                        const anomalies = anomalyEngine.evaluate(worker, d.recentToolCalls as unknown as import('@/types/apos').ToolCallRecord[]);
-                        anomalies.forEach(a => {
-                            a.swarmId = d.swarmId || '';
-                            useAnomalyStore.getState().addAnomaly(a);
-                        });
-                    }
-                }
-            } catch (err) {
-                console.error('[dispatch] worker_progress anomaly detection failed:', err);
-                // 异常检测失败不影响 Worker 进度更新（updateWorkerProgress 已在上方执行）
-            }
-        }
     },
     // === #41: Coordinator 工作流 (1 种) ===
     'workflow_phase_update': (d: import('@/types').WorkflowPhaseUpdatePayload) => {
@@ -1082,21 +1081,14 @@ const handlers: Record<string, (data: any) => void> = {
         console.debug('[APOS] verify_progress:', d.operationId, d.check, d.progress);
     },
 
-    // === RV-4: 证据包待审批通知（推送至移动端审批面板） ===
-    'verify_attention': (d: any) => {
-        if (!d?.bundleId) {
-            console.warn('[RV-4] verify_attention missing bundleId:', d);
-            return;
-        }
+    // Keep references only. Opening the notice rechecks REST ownership,
+    // provenance, run and verdict before displaying any evidence.
+    'verify_attention': (d: Extract<ServerMessage, { type: 'verify_attention' }>) => {
         useEvidenceStore.getState().addAttention({
-            type: 'verify_attention',
-            sessionId: d.sessionId ?? '',
+            sessionId: d.sessionId,
             bundleId: d.bundleId,
-            verdict: d.verdict ?? 'inconclusive',
-            claim: d.claim ?? '',
-            summary: d.summary ?? '',
-            requiresApproval: d.requiresApproval !== false,
-            timestamp: d.timestamp ?? new Date().toISOString(),
+            runId: d.eventContext.runId!,
+            timestamp: d.timestamp,
         });
     },
 };
@@ -1198,7 +1190,7 @@ function recoverAuthoritativeSession(sessionId: string | null): void {
 
 /** API 错误 — messageStore + sessionStore */
 function handleError(
-    data: { code?: string; message: string; retryable?: boolean; requestId?: string; errorCode?: string; httpStatus?: number },
+    data: Extract<ServerMessagePayload, { type: 'error' }>,
     context: RuntimeEventContext,
 ): void {
     // Child failures are surfaced by agent_failed/task_update. Projecting the
@@ -1241,24 +1233,35 @@ function handleError(
     }
     const partition = conversationTerminalPartition(context);
     if (partition === null) return;
-    if (data.errorCode) {
+    const interrupted = data.code === 'MODEL_RESPONSE_INTERRUPTED' || data.errorCode === 'MODEL_RESPONSE_INTERRUPTED';
+    if (data.errorCode && !interrupted) {
         useNotificationStore.getState().addNotification({ key: `provider-error-${data.errorCode}`, level: 'error', message: data.message, timeout: 0 });
     }
-    useMessageStore.getState().failAllRunningToolCalls(data.message, partition);
+    if (interrupted) {
+        const awaitingApproval = new Set(usePermissionStore.getState().pendingPermissions
+            .filter(request => request.source !== 'subagent' && request.actorType !== 'descendant'
+                && (!request.actorRunId || request.actorRunId === context.runId))
+            .map(request => request.toolUseId));
+        useMessageStore.getState().interruptRunningToolCalls(partition, awaitingApproval);
+    } else {
+        useMessageStore.getState().failAllRunningToolCalls(data.message, partition);
+    }
     useMessageStore.getState().finalizeStream(EMPTY_USAGE, partition, { endConversationRun: true });
     useMessageStore.getState().addMessage({
         type: 'system',
         uuid: generateUUID(),
         timestamp: Date.now(),
         content: data.message,
-        subtype: data.errorCode ? 'provider_error' : 'error',
-        errorCode: data.errorCode ?? data.code,
-        retryable: data.retryable,
+        subtype: data.errorCode && !interrupted ? 'provider_error' : 'error',
+        errorCode: interrupted ? 'MODEL_RESPONSE_INTERRUPTED' : data.errorCode ?? data.code,
+        retryable: interrupted ? false : data.retryable,
         metadata: {
             ...(context.runId ? { runId: context.runId } : {}),
             ...(context.sourceTaskId ? { sourceTaskId: context.sourceTaskId } : {}),
             ...(context.sourceRunId ? { sourceRunId: context.sourceRunId } : {}),
-            ...(data.errorCode ? { httpStatus: data.httpStatus } : {}),
+            ...(data.httpStatus !== undefined ? { httpStatus: data.httpStatus } : {}),
+            ...(data.upstreamOutcome ? { upstreamOutcome: data.upstreamOutcome } : {}),
+            ...(data.usageStatus ? { usageStatus: data.usageStatus } : {}),
         },
     } as Message);
     useSessionStore.getState().setStatus('idle');
@@ -1310,6 +1313,7 @@ function handleSessionRestore(data: {
     hasMore?: boolean;
     metadata: {
         sessionId: string;
+        workingDirectory?: string;
         model: string;
         permissionMode: string;
         status: 'idle' | 'interrupted';
@@ -1317,6 +1321,7 @@ function handleSessionRestore(data: {
     };
     runSnapshot?: RuntimeRunSnapshot | null;
     taskTree?: RuntimeTaskSnapshot[];
+    taskDependencies?: TaskDependencySnapshot[];
     snapshotEventSeq?: number;
     activeToolCalls?: Array<{
         toolUseId: string;
@@ -1326,7 +1331,7 @@ function handleSessionRestore(data: {
         phase?: 'preparing' | 'running';
         eventContext?: RuntimeEventContext;
     }>;
-    costSummary?: { sessionCost?: number; totalCost?: number; usage?: Usage; usageComplete?: boolean; sessionPricingStatus?: PricingStatus; totalPricingStatus?: PricingStatus };
+    costSummary?: { turnCost?: number | null; sessionCost?: number; totalCost?: number; usage?: Usage; usageComplete?: boolean; sessionPricingStatus?: PricingStatus; totalPricingStatus?: PricingStatus };
 }): void {
     const pending = pendingBinds.get(data.bindRequestId);
     if (!pending || pending.sessionId !== data.metadata.sessionId
@@ -1376,7 +1381,9 @@ function handleSessionRestore(data: {
     useToolPresentationStore.getState().activate(data.metadata.sessionId, true);
     usePermissionStore.getState().clearPermissions();
     useAppUiStore.setState({ elicitationDialog: null });
-    useTaskStore.getState().replaceTasks((data.taskTree ?? []).map(projectRestoredTask));
+    useTaskStore.getState().replaceTasks(projectRestoredTasks(
+        data.metadata.sessionId, data.taskTree ?? [], data.taskDependencies ?? [],
+    ));
     useCoordinatorStore.getState().clearAll();
     useSwarmStore.getState().clearAll();
     useInboxStore.setState({ messages: [], unreadCount: 0 });
@@ -1395,13 +1402,7 @@ function handleSessionRestore(data: {
         cooldownMap: new Map(),
     });
     useJourneyVerifyStore.getState().reset();
-    useEvidenceStore.setState({
-        currentBundle: null,
-        sessionBundles: [],
-        loading: false,
-        error: null,
-        attentions: [],
-    });
+    useEvidenceStore.getState().reset();
     useRunStore.setState({
         manifests: new Map(),
         verificationResults: new Map(),
@@ -1427,6 +1428,7 @@ function handleSessionRestore(data: {
                     ? runtimePartitionKey(call.eventContext)
                     : data.runSnapshot?.id ? `run:${data.runSnapshot.id}` : 'root',
             })) : [],
+        runCanHaveActiveTools ? restoredRunId : null,
     );
     if (data.runSnapshot?.id) {
         useRunStore.getState().replaceRecoverySnapshot(
@@ -1452,7 +1454,7 @@ function handleSessionRestore(data: {
         }
     }
     // 4. 恢复会话元数据
-    useSessionStore.getState().resumeSession(data.metadata.sessionId);
+    useSessionStore.getState().resumeSession(data.metadata.sessionId, data.metadata.workingDirectory);
     useSessionStore.setState({ model: data.metadata.model, purpose: data.metadata.purpose === 'mcp' ? 'mcp' : 'chat' });
     usePermissionStore.getState().setPermissionMode(restoredPermissionMode);
     // session_restored 是服务端 bind-session 的确认；只有收到它才记为已绑定。
@@ -1482,8 +1484,7 @@ function handleSessionRestore(data: {
     }
 
     useCostStore.getState().updateCost({
-        sessionCost: data.costSummary?.sessionCost
-            ?? data.costSummary?.totalCost ?? 0,
+        sessionCost: data.costSummary?.sessionCost ?? 0,
         totalCost: data.costSummary?.totalCost ?? 0,
         usage: data.costSummary?.usage ?? {
             inputTokens: 0,
@@ -1492,37 +1493,43 @@ function handleSessionRestore(data: {
             cacheCreationInputTokens: 0,
         },
         usageComplete: data.costSummary?.usageComplete ?? true,
-        sessionPricingStatus: data.costSummary?.sessionPricingStatus,
-        totalPricingStatus: data.costSummary?.totalPricingStatus,
+        sessionPricingStatus: data.costSummary?.sessionCost == null ? 'unavailable' : data.costSummary.sessionPricingStatus,
+        totalPricingStatus: data.costSummary?.totalCost == null ? 'unavailable' : data.costSummary.totalPricingStatus,
     });
 
     // 6. 更新连接状态
     useBridgeStore.getState().updateBridgeStatus({ status: 'connected', url: '' });
 
     // 7. 恢复 Activity 数据（从后端持久化存储，最多 50 条最近记录）
-    const activityStore = useActivityStore.getState();
-    activityStore.clearAll();
-    if (data.activities && data.activities.length > 0) {
-        data.activities.forEach(a => {
-            // 防御性规范化：确保 changedFiles 始终为数组（后端可能为 null）
-            const normalized = {
-                ...a,
-                changedFiles: Array.isArray(a.changedFiles) ? a.changedFiles : [],
-                sessionId: a.sessionId ?? data.metadata.sessionId,
-            };
-            activityStore.addActivity(normalized);
-        });
-
-        // Phase 2: hasMore 标志处理 — 通知 activityStore 有更多历史数据可按需加载
-        if (data.hasMore && data.totalActivityCount) {
-            activityStore.setHasMoreHistory(true, data.totalActivityCount);
-        }
-    }
+    useActivityStore.getState().restoreHistory(
+        data.metadata.sessionId, data.activities ?? [], data.totalActivityCount, data.hasMore,
+    );
 
     // The server replays pending interactions after this snapshot. A duplicate
     // REST request must neither hold the binding gate nor resurrect stale prompts.
     useNotificationStore.getState().removeNotification('session-sync-failed');
     finishBind(data.bindRequestId, true, true);
+}
+
+function projectRestoredTasks(
+    sessionId: string, tree: RuntimeTaskSnapshot[], dependencies: TaskDependencySnapshot[],
+): TaskState[] {
+    const tasks = new Map(tree.filter(task => task.sessionId === sessionId).map(task => [task.id, task]));
+    const edges = new Map(dependencies.map(edge => [edge.childTaskId, edge]));
+    return Array.from(tasks.values(), task => {
+        const projected = projectRestoredTask(task);
+        const edge = edges.get(task.id);
+        const parent = task.parentTaskId && tasks.get(task.parentTaskId);
+        // Only a verified takeover can differ from the creating run. A retry cannot.
+        if (edge && parent && parent.id === edge.parentTaskId
+                && parent.rootTaskId === edge.rootTaskId && task.rootTaskId === edge.rootTaskId
+                && parent.currentRunId && parent.currentRunId === (edge.parentTakeoverRunId ?? edge.parentRunId)
+                && task.currentRunId && task.currentRunId === edge.childRunId
+                && (!task.creatorRunId || task.creatorRunId === edge.parentRunId)) {
+            projected.restoredDependency = edge;
+        }
+        return projected;
+    });
 }
 
 function projectRestoredTask(task: RuntimeTaskSnapshot): TaskState {

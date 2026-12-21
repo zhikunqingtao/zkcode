@@ -29,3 +29,14 @@ it('does not apply a response to an activity belonging to another session',async
  useActivityStore.setState({activities:new Map([['a',{...activity,sessionId:'other'}]])});resolve();await pending;
  expect(useActivityStore.getState().activities.get('a')?.decision).toBeUndefined();
 });
+
+it('leaves reviewed entries unchanged in later batch operations', async () => {
+  const store = useActivityStore.getState();
+  store.clearSelection();
+  await store.submitDecision('a', 'rejected');
+  store.selectAll();
+  expect(useActivityStore.getState().selectedIds.size).toBe(0);
+  store.approveActivity('a');
+  expect(updateActivityDecision).toHaveBeenCalledTimes(1);
+  expect(useActivityStore.getState().activities.get('a')?.decision).toBe('rejected');
+});

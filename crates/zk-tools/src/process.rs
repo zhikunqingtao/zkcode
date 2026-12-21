@@ -77,6 +77,32 @@ const READ_CHUNK_BYTES: usize = 8 * 1024;
 /// retained head from the retained tail without relying only on metadata.
 const TRUNCATION_MARKER: &[u8] = b"\n...[output truncated; tail follows]...\n";
 
+/// Bounded human-readable preview. Keep room for the final diagnostics and
+/// count both the marker and retained text in Unicode scalar values.
+pub(crate) fn preview(text: String, limit: usize) -> (String, bool) {
+    let count = text.chars().count();
+    if count <= limit {
+        return (text, false);
+    }
+    let marker = |omitted| format!("\n...[output truncated: {omitted} chars omitted]...\n");
+    let remaining = limit.saturating_sub(marker(count).len());
+    if remaining < 3 {
+        return (text.chars().take(limit).collect(), true);
+    }
+    let head = remaining / 3;
+    let tail = remaining - head;
+    let prefix = text.char_indices().nth(head).expect("within budget").0;
+    let suffix = text
+        .char_indices()
+        .nth_back(tail - 1)
+        .expect("within budget")
+        .0;
+    let mut result = text[..prefix].to_owned();
+    result.push_str(&marker(count - remaining));
+    result.push_str(&text[suffix..]);
+    (result, true)
+}
+
 /// SIGTERM 终止退出码（`128 + 15`；取消路径回报值）。
 const SIGTERM_EXIT_CODE: i32 = SIGNAL_EXIT_BASE + 15;
 
@@ -570,6 +596,21 @@ where
         }
     }
     if truncated {
+        // The byte cap may split a multi-byte scalar at either end of the
+        // omission. Discard only those fragments, preserving invalid input
+        // elsewhere for the normal strict/lossy handling below.
+        collected.truncate(capture_limit - TRUNCATION_MARKER.len());
+        if let Err(error) = std::str::from_utf8(&collected)
+            && error.error_len().is_none()
+        {
+            collected.truncate(error.valid_up_to());
+        }
+        for _ in 0..3 {
+            if tail.front().is_none_or(|byte| byte & 0xc0 != 0x80) {
+                break;
+            }
+            tail.pop_front();
+        }
         collected.extend_from_slice(TRUNCATION_MARKER);
         collected.extend(tail);
     }
@@ -1194,6 +1235,34 @@ mod tests {
             "non-sensitive var {KEEP_VAR} was wrongly stripped"
         );
         assert!(names.contains(&"PATH"), "PATH was wrongly stripped");
+    }
+
+    #[test]
+    fn preview_preserves_diagnostics_and_counts_unicode_and_marker() {
+        let text = format!("START{}END", "🧪中".repeat(90));
+        let (bounded, clipped) = preview(text.clone(), 90);
+        assert!(clipped);
+        assert!(bounded.starts_with("START"));
+        assert!(bounded.ends_with("END"));
+        assert!(bounded.contains("chars omitted"));
+        assert!(bounded.chars().count() <= 90);
+        assert!(!bounded.contains('�'));
+        assert_eq!(preview(text.clone(), text.chars().count()), (text, false));
+        assert_eq!(preview("🧪中文".into(), 1), ("🧪".into(), true));
+        assert_eq!(preview("x".into(), 0), (String::new(), true));
+    }
+
+    #[tokio::test]
+    async fn stream_truncation_does_not_split_unicode_at_the_marker() {
+        let text = format!("A{}Z", "🧪".repeat(100));
+        for limit in 80..88 {
+            let (result, truncated) =
+                pump_with_utf8(Some(text.as_bytes()), None, true, limit).await;
+            assert!(truncated);
+            assert!(result.starts_with('A') && result.ends_with('Z'));
+            assert!(result.len() <= limit);
+            assert!(!result.contains('�'), "{result}");
+        }
     }
 
     #[tokio::test]

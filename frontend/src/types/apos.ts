@@ -38,7 +38,20 @@ export interface FileChange {
 
 // === Activity ===
 
+// Shared with zk-db's terminal root tool projection. Tool ids are unique per Run.
+export function activityKey(runId: string | null | undefined, toolUseId: string) {
+  return runId ? `tool:${runId}:${toolUseId}` : toolUseId;
+}
+
 export interface ActivityData {
+  runId?: string;
+  invocationId?: string;
+  executionStatus?: string;
+  cleanupStatus?: string;
+  evidenceVerdict?: string;
+  evidenceBundleId?: string;
+  evidenceItemStatus?: 'pass' | 'fail' | 'skip';
+  projectCheck?: { summary: string; verificationStatus: string; bundleId?: string };
   id: string;
   sessionId?: string;
   operationType: OperationType;
@@ -121,14 +134,6 @@ export interface AISuggestion {
 
 // === Verification API ===
 
-export interface RunChecksRequest {
-  sessionId: string;
-  operationId: string;
-  checks: string[];
-  filePaths: string[];
-  timeout: number;
-}
-
 export interface RunChecksResponse {
   status: 'all_pass' | 'has_warning' | 'has_error';
   results: Array<{
@@ -178,7 +183,7 @@ export const APOS_FLAG_DEPENDENCIES: Record<string, string[]> = {
 
 export const SIGNAL_CONFIG: Record<Signal, { color: string; label: string }> = {
   // v2 令牌实色块，映射与 SignalBadge 的 SIGNAL_MAP 保持一致（ok / warn / accent2 / err）
-  auto_approve: { color: 'bg-ok', label: '自动通过' },
+  auto_approve: { color: 'bg-ok', label: '低风险' },
   review_recommended: { color: 'bg-warn', label: '建议审查' },
   manual_required: { color: 'bg-accent2', label: '需人工' },
   blocked: { color: 'bg-err', label: '阻塞' },
@@ -214,18 +219,9 @@ export interface InsightServiceInterface {
 
 // === Utility Functions ===
 
-/**
- * 三重禁用判定：按钮是否应该被禁用
- * 1. 无 changedFiles 数据
- * 2. 验证状态为 pending
- * 3. 已有 decision
- * @param _hasResult - 可选，是否已有 toolResult（L3 场景使用）
- */
+/** 审查针对执行记录。只读工具或已恢复的摘要也能被审查。 */
 export function computeButtonDisabled(activity: ActivityData, _hasResult?: boolean): boolean {
-  if (activity.decision !== undefined) return true;
-  if (activity.changedFiles.length === 0 && activity.insight?.verificationStatus === 'pending') return true;
-  if (activity.insight?.verificationStatus === 'pending') return true;
-  return false;
+  return activity.decision !== undefined || activity.insight?.verificationStatus === 'pending';
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -271,6 +267,8 @@ export interface ToolCallRecord {
 }
 
 export interface AnomalyEvent {
+    sessionId?: string;
+    runId?: string;
     id: string;
     swarmId: string;
     workerId: string;

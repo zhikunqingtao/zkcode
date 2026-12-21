@@ -146,6 +146,21 @@
     },
     {
       "method": "GET",
+      "path": "/api/runs/session/{sessionId}/usage",
+      "workPackage": "WP-06"
+    },
+    {
+      "method": "GET",
+      "path": "/api/usage/summary",
+      "workPackage": "WP-06"
+    },
+    {
+      "method": "GET",
+      "path": "/api/admin/usage/summary",
+      "workPackage": "WP-06"
+    },
+    {
+      "method": "GET",
       "path": "/api/runs/{runId}/manifest",
       "workPackage": "WP-06"
     },

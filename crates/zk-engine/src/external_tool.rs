@@ -460,6 +460,7 @@ impl Engine {
             .with_ephemeral_content(ephemeral)
             .with_working_dir(&session.working_dir)
             .with_session_id(&call.session_id)
+            .with_assistant_message(record.id)
             .with_run_id(&call.run_id);
         let flushed = FlushedCall {
             id: tool_use_id.clone(),

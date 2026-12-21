@@ -4,6 +4,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Only the runtime can attest cancellation. A tool's nested payload alone is insufficient. */
+export function toolCancellationLabel(metadata?: Record<string, unknown>): '未启动' | '已取消' | undefined {
+    if (metadata?.executionStatus !== 'cancelled') return undefined;
+    const detail = metadata.structuredResult;
+    return isRecord(detail) && detail.code === 'TOOL_NOT_STARTED' && detail.effectState === 'NOT_STARTED'
+        ? '未启动' : '已取消';
+}
+
 export function structuredResultSchema(
     metadata: Record<string, unknown> | undefined,
 ): string | null {

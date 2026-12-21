@@ -60,7 +60,8 @@ fn provider_label(name: &str) -> &'static str {
         "kimi-code" => "Kimi Code",
         "openrouter" => "OpenRouter",
         "zhipu" => "智谱 (GLM)",
-        "minimax" => "MiniMax",
+        "minimax" => "MiniMax (按量)",
+        "minimax-token-plan" => "MiniMax (M Plan 订阅)",
         "zenmux" => "ZenMux",
         "anthropic" => "Anthropic (Claude)",
         "openai" => "OpenAI",
@@ -326,7 +327,11 @@ fn build_provider_registry_from_configs(
                     "openai-compat",
                     config.llm_base_url.clone(),
                     zk_llm::ApiKeyRing::from_csv(&legacy_keys),
-                    config.default_model.clone(),
+                    if config.llm_base_url.trim_end_matches('/') == zk_llm::DASHSCOPE_BASE_URL {
+                        "dashscope/qwen4-max".to_owned()
+                    } else {
+                        zk_llm::DEFAULT_MODEL.to_owned()
+                    },
                     Vec::new(),
                 )])?
             }
@@ -335,9 +340,28 @@ fn build_provider_registry_from_configs(
     } else {
         zk_llm::ProviderRegistry::from_configs(configs)?
     };
-    Ok(registry
-        .with_default_model(config.default_model.clone())
-        .with_fallback_chain(zk_llm::config::fallback_chain_from_env()))
+    let default_model = if registry.names() == ["openai-compat"]
+        && config.llm_base_url.trim_end_matches('/') == zk_llm::DASHSCOPE_BASE_URL
+        && (config.default_model == zk_llm::DEFAULT_MODEL
+            || zk_llm::config::retired_model(&config.default_model))
+    {
+        // The legacy single-key endpoint is DashScope pay-as-you-go.
+        "dashscope/qwen4-max"
+    } else if zk_llm::config::retired_model(&config.default_model) {
+        zk_llm::DEFAULT_MODEL
+    } else {
+        &config.default_model
+    };
+    // Keep the first registered channel's own default when the global route
+    // is unavailable. Its *_DEFAULT_MODEL need not be first in *_MODELS.
+    let registry = if registry.supports_model(default_model)
+        || zk_llm::config::model_tier(default_model).is_some()
+    {
+        registry.with_default_model(default_model)
+    } else {
+        registry
+    };
+    Ok(registry.with_fallback_chain(zk_llm::config::fallback_chain_from_env()))
 }
 
 // ── Handlers ──
@@ -436,6 +460,10 @@ pub(crate) async fn put_llm_keys(
         })?;
 
     // Persist the unchanged key-map shape and provenance companion atomically.
+    let aliases = super::config::load_stored_user_config(&state)
+        .await?
+        .model_aliases;
+    let registry = registry.with_model_aliases(&aliases);
     persist_db_key_state(&state, &current, &provenance).await?;
 
     state.replace_llm_provider_keys(current.clone());
@@ -520,7 +548,7 @@ mod tests {
             .find(|config| config.name == "openai")
             .expect("OpenAI provider is registered from its DB key");
         assert_eq!(openai.base_url, zk_llm::OPENAI_BASE_URL);
-        assert_eq!(openai.default_model, "gpt-4o");
+        assert_eq!(openai.default_model, "gpt-6.3-astra");
         assert!(openai.models.iter().all(|model| !model.starts_with("qwen")));
     }
 
@@ -655,6 +683,87 @@ mod tests {
     }
 
     #[test]
+    fn example_env_with_one_provider_uses_its_registered_model_and_own_key() {
+        use zk_llm::config::{PROVIDER_CATALOG, api_key_env};
+        let template: BTreeMap<_, _> = include_str!("../../../../.env.example")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        let mut config = crate::config::Config::test_config();
+        config.default_model = template["ZK_DEFAULT_MODEL"].into();
+        config.llm_base_url = template["ZK_LLM_BASE_URL"].into();
+        let catalog = crate::demo_credentials::load_catalog(&config.demo_credentials_path)
+            .expect("tracked public demo catalog");
+        for entry in PROVIDER_CATALOG {
+            let key_var = api_key_env(entry.name);
+            assert_eq!(template.get(key_var.as_str()), Some(&""));
+            let lookup = |key: &str| {
+                if key == key_var {
+                    Some("synthetic-env-key".to_owned())
+                } else {
+                    template.get(key).map(|value| (*value).to_owned())
+                }
+            };
+            let registry =
+                build_provider_registry_with_lookup(&config, &catalog, &BTreeMap::new(), lookup)
+                    .expect("single-channel registry");
+            assert_eq!(registry.names(), [entry.name]);
+            assert_eq!(registry.effective_default_model(), entry.default_model);
+            assert_eq!(
+                registry.model_owner(registry.default_model()),
+                Some(entry.name)
+            );
+
+            let saved = BTreeMap::from([(entry.name.to_owned(), "synthetic-db-key".to_owned())]);
+            let merged =
+                build_merged_provider_configs_with_lookup(&config, &catalog, &saved, lookup);
+            assert_eq!(merged.len(), 1);
+            let key = merged[0].api_keys.next_key().expect("saved key");
+            assert_eq!(key, zk_llm::ApiKey::new("synthetic-db-key"));
+        }
+    }
+
+    #[test]
+    fn missing_global_route_uses_channel_default_and_legacy_dashscope_stays_on_payg() {
+        let mut config = crate::config::Config::test_config();
+        let catalog = crate::demo_credentials::load_catalog(&config.demo_credentials_path)
+            .expect("tracked public demo catalog");
+        config.llm_api_key = zk_llm::ApiKey::new("synthetic-legacy");
+        let registry =
+            build_provider_registry_with_lookup(&config, &catalog, &BTreeMap::new(), |_| None)
+                .expect("legacy registry");
+        assert_eq!(registry.default_model(), "dashscope/qwen4-max");
+
+        config.default_model = "light".into();
+        let registry =
+            build_provider_registry_with_lookup(&config, &catalog, &BTreeMap::new(), |_| None)
+                .expect("legacy tier fallback");
+        assert_eq!(registry.default_model(), "dashscope/qwen4-max");
+        let registry = registry.with_model_aliases(&BTreeMap::from([(
+            "light".to_owned(),
+            "custom-id".to_owned(),
+        )]));
+        assert_eq!(registry.default_model(), "custom-id");
+        config.default_model = zk_llm::DEFAULT_MODEL.to_owned();
+
+        let registry = build_provider_registry_with_lookup(
+            &config,
+            &catalog,
+            &BTreeMap::new(),
+            |key| match key {
+                "LLM_PROVIDER_DASHSCOPE_API_KEY" => Some("synthetic-named".into()),
+                "LLM_PROVIDER_DASHSCOPE_MODELS" => Some("custom,qwen4-max".into()),
+                "LLM_PROVIDER_DASHSCOPE_DEFAULT_MODEL" => Some("qwen4-max".into()),
+                _ => None,
+            },
+        )
+        .expect("named registry");
+        assert_eq!(registry.models(), ["custom", "dashscope/qwen4-max"]);
+        assert_eq!(registry.default_model(), "dashscope/qwen4-max");
+    }
+
+    #[test]
     fn opted_out_legacy_ring_filters_public_members_across_provider_names() {
         let mut config = crate::config::Config::test_config();
         let catalog = crate::demo_credentials::load_catalog(&config.demo_credentials_path)
@@ -772,7 +881,33 @@ mod tests {
             registry.model_owner("kimi-k3.1-pro-highspeed"),
             Some("moonshot")
         );
-        assert_eq!(registry.model_owner("glm-5.3"), Some("zhipu"));
+        assert_eq!(registry.model_owner("glm-5.4"), Some("zhipu"));
+    }
+
+    #[test]
+    fn minimax_key_changes_never_route_a_subscription_to_a_paid_channel() {
+        let config = crate::config::Config::test_config();
+        let catalog = crate::demo_credentials::load_catalog(&config.demo_credentials_path)
+            .expect("tracked public demo catalog");
+        for (paid, plan) in [(true, false), (false, true), (true, true)] {
+            let mut keys = BTreeMap::new();
+            if paid {
+                keys.insert("minimax".into(), "synthetic-payg-key".into());
+            }
+            if plan {
+                keys.insert("minimax-token-plan".into(), "synthetic-plan-key".into());
+            }
+            let registry = build_provider_registry_with_lookup(&config, &catalog, &keys, |_| None)
+                .expect("synthetic MiniMax registry");
+            assert_eq!(
+                registry.model_owner("MiniMax-M4"),
+                paid.then_some("minimax")
+            );
+            assert_eq!(
+                registry.model_owner("minimax-plan/MiniMax-M4"),
+                plan.then_some("minimax-token-plan")
+            );
+        }
     }
 
     #[test]
@@ -794,12 +929,11 @@ mod tests {
                 registry.model_owner("kimi-k3.1-pro-highspeed"),
                 direct.then_some("moonshot")
             );
-            for model in ["k3.1-pro-highspeed", "kimi-for-coding"] {
-                assert_eq!(
-                    registry.model_owner(model),
-                    subscription.then_some("kimi-code")
-                );
-            }
+            assert_eq!(
+                registry.model_owner("k3.1-pro-highspeed"),
+                subscription.then_some("kimi-code")
+            );
+            assert!(registry.model_owner("kimi-for-coding").is_none());
         }
     }
 

@@ -64,7 +64,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       if (request.url().includes('/api/') && request.method() !== 'GET') writes.push(request.url());
     });
     await page.goto('/');
-    const heading = page.getByRole('heading', { name: '今天想构建什么？' });
+    const heading = page.getByRole('heading', { name: '今天想创造什么？' });
     await expect(heading).toBeVisible();
     const hero = heading.locator('..');
     await expect(hero.getByText('zkcode', { exact: true })).toBeVisible();
@@ -93,14 +93,14 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
 
 test('a committed selection survives reload; clearing it returns home', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: '今天想构建什么？' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '今天想创造什么？' })).toBeVisible();
   // The existing list activates a candidate; the matching V4 restore commits it.
   await selectExistingSession(page);
   await page.reload();
   await expect(page.locator('[data-message-uuid="restored-user"]').getByText(RESTORED_TEXT, { exact: true })).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem('zkcode.activeSessionId'))).toBe(SESSION_ID);
   await page.getByRole('button', { name: '返回首页', exact: true }).click();
-  await expect(page.getByRole('heading', { name: '今天想构建什么？' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '今天想创造什么？' })).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem('zkcode.activeSessionId'))).toBeNull();
 });
 
@@ -115,7 +115,7 @@ for (const width of [390, 900]) {
     await expect(page.locator('aside')).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath(`session-menu-${width}.png`) });
     await page.getByRole('button', { name: '返回', exact: true }).click();
-    await expect(page.getByRole('heading', { name: '今天想构建什么？' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '今天想创造什么？' })).toBeVisible();
   });
 }
 
@@ -123,7 +123,7 @@ for (const width of [390, 900, 1440]) {
   test(`logo clears the selection and returns home at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/');
-    await expect(page.getByRole('heading', { name: '今天想构建什么？' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '今天想创造什么？' })).toBeVisible();
     await selectExistingSession(page);
     if (width < 1024) await page.getByRole('button', { name: '打开会话列表' }).click();
     const writes: string[] = [];
@@ -131,10 +131,10 @@ for (const width of [390, 900, 1440]) {
       if (request.url().includes('/api/') && request.method() !== 'GET') writes.push(request.url());
     });
     await page.getByRole('button', { name: '返回首页' }).click();
-    await expect(page.getByRole('heading', { name: '今天想构建什么？' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '今天想创造什么？' })).toBeVisible();
     expect(await page.evaluate(() => sessionStorage.getItem('zkcode.activeSessionId'))).toBeNull();
     await page.reload();
-    await expect(page.getByRole('heading', { name: '今天想构建什么？' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '今天想创造什么？' })).toBeVisible();
     expect(writes).toEqual([]);
   });
 }

@@ -20,7 +20,8 @@ async fn external_context_has_dedicated_default_session_and_cannot_widen_or_forg
     config.workspace_default_root = root.to_string_lossy().into_owned();
     config.mcp_registry_path = root.join("mcp.json");
     config.snapshot_dir = Some(root.join("snapshots"));
-    let state = AppState::new(db.clone(), config);
+    let state = AppState::new(db.clone(), config)
+        .with_providers(zk_llm::ProviderRegistry::new().with_default_model("dashscope/qwen4-max"));
     state
         .set_startup_epoch(db.begin_runtime_startup_epoch().await.unwrap())
         .unwrap();
@@ -47,6 +48,10 @@ async fn external_context_has_dedicated_default_session_and_cannot_widen_or_forg
     let context: Value = json_body(&response.2);
     let run = context["runId"].as_str().unwrap();
     let session = context["sessionId"].as_str().unwrap();
+    assert_eq!(
+        db.get_session(session).await.unwrap().unwrap().model,
+        "dashscope/qwen4-max"
+    );
     let token = context["contextToken"].as_str().unwrap();
     assert_eq!(context["permissionMode"], "DEFAULT");
     let session_owned = session.to_owned();

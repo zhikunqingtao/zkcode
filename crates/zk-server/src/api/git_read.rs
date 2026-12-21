@@ -153,8 +153,17 @@ async fn scope(
     Ok(binding)
 }
 async fn run(binding: &Binding, job: &Job, args: &[String]) -> Result<String, ApiError> {
-    let timeout = job.deadline.saturating_duration_since(Instant::now());
-    if timeout.is_zero() || job.cancel.is_cancelled() {
+    read_git(&binding.root, &job.cancel, job.deadline, args).await
+}
+
+pub(super) async fn read_git(
+    root: &Path,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    args: &[String],
+) -> Result<String, ApiError> {
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() || cancel.is_cancelled() {
         return Err(failure(
             StatusCode::CONFLICT,
             "GIT_READ_CANCELLED",
@@ -162,8 +171,8 @@ async fn run(binding: &Binding, job: &Job, args: &[String]) -> Result<String, Ap
         ));
     }
     let (progress, _receiver) = tokio::sync::mpsc::channel(1);
-    let context = zk_tools::ToolContext::with_bounded_progress(job.cancel.clone(), progress)
-        .with_working_dir(&binding.root);
+    let context = zk_tools::ToolContext::with_bounded_progress(cancel.clone(), progress)
+        .with_working_dir(root);
     let mut safe = vec![
         "--no-pager",
         "--no-lazy-fetch",
@@ -183,7 +192,7 @@ async fn run(binding: &Binding, job: &Job, args: &[String]) -> Result<String, Ap
     .map(str::to_owned)
     .collect::<Vec<_>>();
     safe.extend_from_slice(args);
-    let output = zk_tools::process::run_git_program(&safe, &binding.root, timeout, &context)
+    let output = zk_tools::process::run_git_program(&safe, root, timeout, &context)
         .await
         .map_err(|_| {
             failure(

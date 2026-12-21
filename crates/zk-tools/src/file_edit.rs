@@ -107,7 +107,8 @@ impl Tool for EditFileTool {
 
     fn description(&self) -> &'static str {
         "Make a targeted edit to a file by replacing a specific string with a new string. \
-         Requires the file to have been read first."
+         Read the entire file first, starting at line 1 and using each nextOffset. \
+         Read it again after every edit. Omit the line numbers and tab prefixes from Read."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -299,6 +300,7 @@ impl EditFileTool {
             "modified",
             outcome.new_hash.as_deref(),
             new_bytes.len(),
+            history_recorded,
         )
         .await;
         if artifact.is_none() {
@@ -355,7 +357,7 @@ impl EditFileTool {
         }
         let request = SnapshotRequest {
             session_id: session_id.to_owned(),
-            message_id: ctx.tool_use_id().map(str::to_owned),
+            message_id: ctx.snapshot_message_id(),
             file_path: path.to_owned(),
             content: original.to_owned(),
             original_bytes: original_bytes.map(<[u8]>::to_vec),
@@ -474,6 +476,7 @@ async fn create_file(
         "created",
         outcome.new_hash.as_deref(),
         new_string.len(),
+        false,
     )
     .await;
     if artifact.is_none() {
@@ -577,10 +580,7 @@ fn find_actual_string(file_content: &str, search: &str) -> Option<String> {
     }
 
     // 策略 3：行尾空白归一化——逐行滑窗比对去尾空白后的行。
-    let trimmed_search = trim_trailing_whitespace(search);
-    if trimmed_search != search
-        && let Some(candidate) = match_trailing_whitespace(file_content, &trimmed_search)
-    {
+    if let Some(candidate) = match_trailing_whitespace(file_content, search) {
         return Some(candidate);
     }
 
@@ -604,7 +604,11 @@ fn find_actual_string(file_content: &str, search: &str) -> Option<String> {
 
 /// 策略 3 的滑窗匹配（旧实现逐行 `replaceAll("\\s+$", "")` 后比对，命中则
 /// 用**原文行**拼回候选串）。
-fn match_trailing_whitespace(file_content: &str, trimmed_search: &str) -> Option<String> {
+fn match_trailing_whitespace(file_content: &str, search: &str) -> Option<String> {
+    let trimmed_search = trim_trailing_whitespace(search);
+    if trimmed_search == search {
+        return None;
+    }
     let file_lines: Vec<&str> = file_content.split('\n').collect();
     let search_lines: Vec<&str> = trimmed_search.split('\n').collect();
     let last_start = file_lines.len().checked_sub(search_lines.len())?;
@@ -614,10 +618,14 @@ fn match_trailing_whitespace(file_content: &str, trimmed_search: &str) -> Option
             .enumerate()
             .all(|(offset, expected)| trim_line_end(file_lines[start + offset]) == *expected);
         if matched {
-            let candidate = file_lines[start..start + search_lines.len()].join("\n");
-            if file_content.contains(&candidate) {
-                return Some(candidate);
+            let end = start + search_lines.len();
+            let mut candidate = file_lines[start..end].join("\n");
+            // split('\n') keeps the CR of the next line break in the last
+            // segment. Leave that CRLF intact outside the replacement.
+            if end < file_lines.len() && candidate.ends_with('\r') && !search.ends_with('\r') {
+                candidate.pop();
             }
+            return Some(candidate);
         }
     }
     None
@@ -670,6 +678,27 @@ fn replacement_text(
     new: &str,
     replace_all: bool,
 ) -> Result<(String, usize), ToolOutput> {
+    // Read renders CRLF as LF. Translate its plain-LF snippets back only for
+    // uniform CRLF files; leave explicit carriage returns and mixed files alone.
+    let (old_crlf, new_crlf);
+    let (old, new) = if (old.contains('\n') || new.contains('\n'))
+        && !old.contains('\r')
+        && content.contains("\r\n")
+        && content
+            .match_indices('\n')
+            .all(|(at, _)| content[..at].ends_with('\r'))
+    {
+        old_crlf = old.replace('\n', "\r\n");
+        let replacement = if new.contains('\r') {
+            new
+        } else {
+            new_crlf = new.replace('\n', "\r\n");
+            &new_crlf
+        };
+        (old_crlf.as_str(), replacement)
+    } else {
+        (old, new)
+    };
     let actual = find_actual_string(content, old).ok_or_else(|| failure("FILE_EDIT_MATCH_NOT_FOUND", format!("No match found for the specified old_string in {file_path}.\n{MATCH_NOT_FOUND_HINT}")))?;
     if actual.is_empty() {
         return Err(failure(
@@ -684,6 +713,14 @@ fn replacement_text(
             format!(
                 "Found {count} matches. Set replace_all=true or provide more context to uniquely identify."
             ),
+        ));
+    }
+    // Quote, whitespace or newline matching can resolve distinct arguments
+    // to the exact bytes already on disk. Do not publish a fictitious edit.
+    if actual == new {
+        return Err(failure(
+            "FILE_EDIT_NO_CHANGE",
+            "The matched text already equals new_string after normalization.",
         ));
     }
     let next = if replace_all {
@@ -878,6 +915,46 @@ mod tests {
             .await;
         assert!(output.content.starts_with("FILE_VERSION_CONFLICT:"));
         assert_eq!(std::fs::read_to_string(path).expect("read"), "raced");
+    }
+
+    #[tokio::test]
+    async fn normalized_noop_does_not_emit_a_delivery_or_invalidate_the_read() {
+        let session = "edit-normalized-noop";
+        let sink = Arc::new(RecordingSink::default());
+        let tool = EditFileTool::with_snapshot_sink(Arc::clone(&sink) as Arc<dyn SnapshotSink>);
+        let body = "say \"hello\"\r\nend\r\n";
+        let path = seed("normalized-noop", "a.txt", body, session);
+        for (old, new) in [
+            ("say “hello”", "say \"hello\""),
+            ("say \"hello\"\nend", "say \"hello\"\r\nend"),
+        ] {
+            let output = tool
+                .execute(
+                    json!({"file_path": path, "old_string": old, "new_string": new}),
+                    ctx(session).with_authorized_write_path(path.clone()),
+                )
+                .await;
+            assert!(
+                output.is_error && output.content.starts_with("FILE_EDIT_NO_CHANGE"),
+                "{}",
+                output.content
+            );
+            assert!(output.file_artifact_receipt().is_none());
+            assert!(sink.seen.lock().unwrap().is_empty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+        let changed = tool
+            .execute(
+                json!({"file_path": path, "old_string": "hello", "new_string": "hi"}),
+                ctx(session).with_authorized_write_path(path.clone()),
+            )
+            .await;
+        assert!(!changed.is_error, "{}", changed.content);
+        assert_eq!(sink.seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "say \"hi\"\r\nend\r\n"
+        );
     }
 
     #[tokio::test]

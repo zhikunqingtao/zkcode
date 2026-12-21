@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 use zk_tools::{McpToolIdentity, Tool, ToolContext, ToolOutput};
 
 use crate::connection::McpServerConnection;
@@ -22,6 +23,7 @@ pub struct McpPromptAdapter {
     connection: Arc<McpServerConnection>,
     definition: PromptDefinition,
     identity: McpToolIdentity,
+    publication: Option<(u64, CancellationToken)>,
 }
 
 impl McpPromptAdapter {
@@ -77,7 +79,22 @@ impl McpPromptAdapter {
             connection,
             definition,
             identity,
+            publication: None,
         }
+    }
+
+    pub(crate) fn with_publication(mut self, generation: u64, revoked: CancellationToken) -> Self {
+        self.publication = Some((generation, revoked));
+        self
+    }
+
+    fn is_current(&self) -> bool {
+        self.publication
+            .as_ref()
+            .is_none_or(|(generation, revoked)| {
+                !revoked.is_cancelled()
+                    && self.connection.is_transport_generation_current(*generation)
+            })
     }
 
     fn arguments(&self, input: &Value) -> Result<BTreeMap<String, String>, ToolOutput> {
@@ -142,6 +159,9 @@ impl Tool for McpPromptAdapter {
 
     fn execute(&self, input: Value, _ctx: ToolContext) -> BoxFuture<'_, ToolOutput> {
         Box::pin(async move {
+            if !self.is_current() {
+                return ToolOutput::error("MCP_PROMPT_DISABLED: prompt publication expired");
+            }
             let arguments = match self.arguments(&input) {
                 Ok(arguments) => arguments,
                 Err(error) => return error,
@@ -168,7 +188,7 @@ impl Tool for McpPromptAdapter {
     }
 
     fn is_connection_generation_current(&self, generation: u64) -> bool {
-        self.connection.is_transport_generation_current(generation)
+        self.is_current() && self.connection.is_transport_generation_current(generation)
     }
 }
 

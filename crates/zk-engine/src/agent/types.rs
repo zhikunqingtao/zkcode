@@ -83,6 +83,9 @@ impl AgentStatus {
                 | "TOKEN_BUDGET_EXHAUSTED"
                 | "COST_BUDGET_EXHAUSTED",
             ) => Self::BudgetExhausted,
+            Some(
+                "max_tokens" | "length" | "OUTPUT_RECOVERY_EXHAUSTED" | "TRUNCATED_TOOL_CALLS",
+            ) => Self::Failed,
             _ if has_error => Self::Failed,
             Some("end_turn" | "stop") => Self::Completed,
             Some("max_turns") => Self::MaxTurns,
@@ -220,7 +223,7 @@ impl AgentResult {
 // ═══ 代理定义 ═══
 
 /// 内置代理默认最大轮次（对照旧 `BuiltInAgentDefinition.DEFAULT_MAX_TURNS`）。
-pub const DEFAULT_MAX_TURNS: u32 = 50;
+pub const DEFAULT_MAX_TURNS: u32 = 100;
 
 /// 代理定义（对照旧 `SubAgentExecutor.AgentDefinition` record）。
 ///
@@ -505,6 +508,17 @@ mod tests {
 
     #[test]
     fn agent_status_classify() {
+        for stop in [
+            "max_tokens",
+            "length",
+            "OUTPUT_RECOVERY_EXHAUSTED",
+            "TRUNCATED_TOOL_CALLS",
+        ] {
+            assert_eq!(
+                AgentStatus::classify(Some(stop), true, false),
+                AgentStatus::Failed
+            );
+        }
         assert_eq!(
             AgentStatus::classify(Some("end_turn"), true, false),
             AgentStatus::Completed

@@ -29,9 +29,6 @@ pub const MAX_LIST_MAX_ENTRIES: usize = 5_000;
 /// 结果字符上限（旧 `GlobTool.MAX_RESULT_SIZE_CHARS = 100_000`）。
 pub const MAX_LIST_RESULT_CHARS: usize = 100_000;
 
-/// VCS 元目录（旧 `GlobTool.VCS_EXCLUDE` 六项逐字对照）。
-const VCS_EXCLUDE: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
-
 /// 目录列举工具（名 `ListDir`）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ListDirectoryTool;
@@ -45,6 +42,10 @@ struct Listing {
 }
 
 impl Tool for ListDirectoryTool {
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Independent
+    }
+
     fn name(&self) -> &'static str {
         "ListDir"
     }
@@ -155,12 +156,7 @@ fn collect(root: &Path, recursive: bool, respect_gitignore: bool, max_entries: u
         .parents(respect_gitignore)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_none_or(|name| !VCS_EXCLUDE.contains(&name))
-        });
+        .filter_entry(crate::safe_file::search_entry);
     if !recursive {
         builder.max_depth(Some(1));
     }

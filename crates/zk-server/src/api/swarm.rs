@@ -3,6 +3,7 @@ use crate::{error::ApiError, state::AppState};
 use axum::{
     Json,
     extract::{Path, State},
+    http::{HeaderMap, StatusCode},
 };
 use serde_json::{Value, json};
 
@@ -366,32 +367,132 @@ pub(crate) async fn destroy_swarm(
     state.db.delete_team_if_quiescent(&id).await?;
     Ok(Json(json!({"swarmId":id,"status":"destroyed"})))
 }
+// Ignore untrusted reason and triggeredBy fields, including for logging.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkerAbortRequest {
+    session_id: String,
+    // Omitting the attempt is supported by the original panel. An explicit
+    // null or non-string must never silently target the latest attempt.
+    #[serde(default, deserialize_with = "explicit_run_id")]
+    run_id: Option<String>,
+}
+
+fn explicit_run_id<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    serde::Deserialize::deserialize(value).map(Some)
+}
+
+fn stale_worker() -> ApiError {
+    ApiError {
+        status: StatusCode::CONFLICT,
+        code: "TASK_RUN_STALE".into(),
+        message: "This worker attempt is no longer current. Refresh the team state.".into(),
+    }
+}
+
+fn worker_unavailable(code: &str, message: &str) -> ApiError {
+    ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
 pub(crate) async fn abort_worker(
     State(state): State<AppState>,
     Path((id, worker)): Path<(String, String)>,
+    headers: HeaderMap,
+    request: Result<Json<WorkerAbortRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     ready(&state)?;
-    let team = team(&state, &id).await?;
-    if !state
-        .db
-        .team_work_items(&id)
-        .await?
-        .iter()
-        .any(|item| item.task_id.as_deref() == Some(&worker))
+    let Json(request) = request.map_err(|_| ApiError::invalid_request_body())?;
+    let session = &request.session_id;
+    if session.trim().is_empty()
+        || request
+            .run_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
     {
-        return Err(ApiError::not_found(
-            "WORKER_NOT_FOUND",
-            "Worker is not owned by this team",
+        return Err(ApiError::validation(
+            "Expected a nonempty sessionId and, if provided, runId",
         ));
     }
-    state
+    let team = team(&state, &id).await?;
+    let mut asserted = headers.get_all("x-session-id").iter();
+    if asserted
+        .next()
+        .is_some_and(|value| value.as_bytes() != session.as_bytes())
+        || asserted.next().is_some()
+        || !crate::session_access::can_access_session(&state, &team.session_id, session).await?
+    {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            code: "SESSION_ACCESS_DENIED".into(),
+            message: "Only the owning session can stop a team worker".into(),
+        });
+    }
+    let run = state
+        .db
+        .owned_team_worker_run(&id, session, &worker)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found("WORKER_NOT_FOUND", "Worker is not bound to this team")
+        })?;
+    if request
+        .run_id
+        .as_ref()
+        .is_some_and(|expected| expected != &run)
+    {
+        return Err(stale_worker());
+    }
+
+    // The DB has authorized this precise attempt. TaskRuntime verifies it
+    // again when signalling, so a recovered attempt cannot inherit a stale stop.
+    let receipt = state
         .task_runtime
-        .cancel_owned(&team.session_id, &worker, "Team worker stopped")
+        .cancel_run_with_cause(
+            &run,
+            zk_db::run::EXIT_USER_CANCELLED,
+            zk_db::AnomalyEventRecord::WORKER_ABORT_DETAIL,
+        )
         .await
-        .map_err(|e| failure(e.to_string()))?;
-    Ok(Json(
-        json!({"swarmId":id,"workerId":worker,"status":"aborting"}),
-    ))
+        .map_err(|error| match error.code.as_str() {
+            "TASK_RUN_STALE" | "TASK_RUN_NOT_FOUND" | "TASK_NOT_FOUND" => stale_worker(),
+            "TASK_CANCELLATION_PERSISTENCE_PENDING" => worker_unavailable(
+                "TASK_CANCELLATION_PERSISTENCE_PENDING",
+                "Local stop requested. Durable cancellation is still unconfirmed.",
+            ),
+            _ => worker_unavailable(
+                "WORKER_ABORT_UNCONFIRMED",
+                "Cannot confirm the worker stop. Check its current state.",
+            ),
+        })?;
+    let task = receipt.task;
+    if task.session_id != *session
+        || task.id != worker
+        || task.current_run_id.as_ref() != Some(&run)
+    {
+        return Err(stale_worker());
+    }
+    let audit_error = || {
+        worker_unavailable(
+            "WORKER_ABORT_AUDIT_UNCONFIRMED",
+            "The worker request was processed but its audit is unconfirmed. Inspect the worker state.",
+        )
+    };
+    let audited = state
+        .db
+        .record_worker_abort(&id, session, &worker, &run)
+        .await
+        .map_err(|_| audit_error())?;
+    if receipt.cancel_requested && !audited {
+        return Err(audit_error());
+    }
+    Ok(Json(json!({
+        "swarmId":id, "sessionId":session, "workerId":worker, "runId":run,
+        "cancelRequested":receipt.cancel_requested, "status":task.status,
+        "cleanupStatus":task.cleanup_status, "auditRecorded":audited,
+    })))
 }
 pub(crate) async fn broadcast(
     State(state): State<AppState>,

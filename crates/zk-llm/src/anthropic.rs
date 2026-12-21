@@ -1,6 +1,6 @@
 //! `Anthropic` 原生 Provider：Messages API 请求构建与六类 SSE 事件解析。
 //!
-//! 逐字段对照旧 `llm/impl/AnthropicProvider.java`（338 行，只读权威规格）：
+//! 逐字段对照旧 `llm/impl/AnthropicProvider.java`：
 //!
 //! - 请求（`buildRequestBody` L145-186 / `executeStreamRequest` L189-200）：
 //!   `POST {base_url}/v1/messages`，头 `x-api-key` + `anthropic-version:
@@ -20,45 +20,16 @@
 //!   `{type:"adaptive"}`；`Disabled` → 不发 thinking，发 `temperature: 1.0`。
 //! - HTTP 错误（L196-199）：`retryable = code == 429 || code == 529 ||
 //!   code == 503`——比 `OpenAI` 兼容路径**更窄**（500 / 502 在旧实现里致命）。
-//! - SSE（`parseAnthropicSSE` L221-337）：`event: <type>` 行记录待定事件类型，
+//! - SSE（`parseAnthropicSSE`）：`event: <type>` 行记录待定事件类型，
 //!   空行清空，`data: {json}` 行携带载荷。
 //!
-//! # SSE 事件映射表（旧 `LlmStreamEvent` → [`ProviderEvent`]）
-//!
-//! | `Anthropic` 事件 | 旧回调事件 | 本实现产出 |
-//! |---|---|---|
-//! | `message_start` | `MessageStart(id)` + usage 暂存 | 无事件（usage 暂存至 `message_delta`） |
-//! | `content_block_start` / `text` | `TextStart(index)` | 无事件（块起始不建模） |
-//! | `content_block_start` / `thinking` | `ThinkingStart(index)` | 无事件 |
-//! | `content_block_start` / `tool_use` | `ToolUseStart(id, name)` | [`ProviderEvent::ToolUseStart`] |
-//! | `content_block_delta` / `text_delta` | `TextDelta(text)` | [`ProviderEvent::TextDelta`] |
-//! | `content_block_delta` / `thinking_delta` | `ThinkingDelta(thinking)` | [`ProviderEvent::ThinkingDelta`] |
-//! | `content_block_delta` / `input_json_delta` | `ToolInputDelta(null, partial_json)` | [`ProviderEvent::ToolInputDelta`]（id 由块索引补齐） |
-//! | `content_block_stop` | `BlockStop(index)` | 无事件（引擎在 Finish 时统一 flush，§3） |
-//! | `message_delta`（`stop_reason` 非空） | `MessageDelta(usage, reason)` | [`ProviderEvent::Finish`] |
-//! | `message_delta`（`stop_reason` 空） | `MessageDelta(usage, null)` | [`ProviderEvent::UsageUpdate`] |
-//! | `message_stop` | 无（caller `onComplete`） | 流终止 |
-//! | `event: error` | `throw LlmApiException(msg, retryable, 0)` | [`ProviderEvent::Error`] + 终止 |
-//!
-//! # 与旧实现的差异（留痕 docs/compatibility.md §5）
-//!
-//! 1. `ToolInputDelta.id`：旧实现传 `null`（消费侧靠「当前块」隐式关联），本
-//!    实现以 `content_block_start` 的 `index` → `tool_use.id` 映射补齐——该
-//!    字段在 2.2 冻结面里非 Option，且显式关联杜绝并发块错配。
-//! 2. `event: error` 的可重试性：[`ProviderError`] 无「流内自定义 retryable」
-//!    变体（2.2 冻结面，不新增变体），故以**合成状态码**复用既有分类：
-//!    `overloaded_error` → 529、`rate_limit_error` → 429（`is_retryable()`
-//!    为真），其余 → 400（致命）——与旧 `retryable` 判定逐值等价。
-//! 3. 块起始 / 块结束事件（`TextStart` / `ThinkingStart` / `BlockStop`）不
-//!    建模（2.2 已裁定引擎在 `Finish` 时统一 flush 工具草稿）。
-//! 4. `message_stop` 终止流（旧实现空操作、依赖字节源耗尽）——避免 keep-alive
-//!    连接上无限等待；语义等价，行为更收敛。
-//! 5. 消息转换：旧 `messages` 由上游 `MessageParamConverter` 直接给出
-//!    `Anthropic` 形状；本 crate 的 [`ChatRequest`] 是统一形状，故在此转换
-//!    （连续 tool 结果合并进**一条** user 消息——`Anthropic` 协议要求同轮
-//!    全部 `tool_result` 在一条 user turn 内）。
+//! 消息块按索引跟踪。工具增量必须关联到未关闭的工具块。
+//! 用量快照到达后立即上报。只有收到停止原因、全部块已关闭并收到
+//! `message_stop` 才发出 [`ProviderEvent::Finish`]，此时引擎才可采用工具草稿。
+//! `event: error` 的 overloaded 和 rate limit 映射为 529、429，其余映射为 400。
+//! 已开始生成的请求遇到流内错误时禁止透明重放。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::pin::Pin;
 
 use bytes::Bytes;
@@ -170,10 +141,7 @@ impl ChatProvider for AnthropicProvider {
                 message: format!("provider '{provider}' has empty api key"),
             })?;
             let signed = build_signed_request(&client, &url, &key, &body)?;
-            let response = client
-                .execute(signed)
-                .await
-                .map_err(ProviderError::from_transport)?;
+            let response = crate::generation_transport::send(&client, signed).await?;
             let status = response.status();
             if !status.is_success() {
                 if status.as_u16() == 429 {
@@ -197,6 +165,7 @@ impl ChatProvider for AnthropicProvider {
             |result: Result<reqwest::Response, ProviderError>| match result {
                 Ok(response) => response
                     .bytes_stream()
+                    .inspect(crate::registry::observe_body_read)
                     .map(|r| r.map_err(ProviderError::from_transport))
                     .left_stream(),
                 Err(error) => {
@@ -360,11 +329,15 @@ fn convert_messages(messages: &[crate::provider::ChatMessage]) -> Vec<Value> {
     let mut tool_results: Vec<Value> = Vec::new();
     for message in messages {
         if message.role == Role::Tool {
-            tool_results.push(json!({
+            let mut result = json!({
                 "type": "tool_result",
                 "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
                 "content": message.content,
-            }));
+            });
+            if message.tool_result_is_error() == Some(true) {
+                result["is_error"] = Value::Bool(true);
+            }
+            tool_results.push(result);
             continue;
         }
         // 非 tool 消息前先冲刷已积累的 tool_result（合并成一条 user turn）。
@@ -440,7 +413,8 @@ fn flush_tool_results(tool_results: &mut Vec<Value>, out: &mut Vec<Value>) {
 /// [`FinishReason::from_openai`]——后者会把 `end_turn` 落到 `Other`）。
 fn finish_reason_from_anthropic(raw: &str) -> FinishReason {
     match raw {
-        "end_turn" => FinishReason::EndTurn,
+        "end_turn" | "stop_sequence" => FinishReason::EndTurn,
+        "refusal" => FinishReason::ContentFilter,
         "max_tokens" => FinishReason::MaxTokens,
         "tool_use" => FinishReason::ToolUse,
         other => FinishReason::Other(other.to_owned()),
@@ -449,16 +423,7 @@ fn finish_reason_from_anthropic(raw: &str) -> FinishReason {
 
 /// 将 `Anthropic` 原生 SSE 字节流转换为统一事件流（惰性求值）。
 ///
-/// 终止语义：
-/// - `message_stop` → 终止（积压事件先吐完，见差异 §4）；
-/// - 字节源耗尽 → 正常终止；
-/// - 字节源 `Err`（网络 / HTTP 状态）→ 产出 [`ProviderEvent::Error`] 后终止；
-/// - `event: error` → 产出 [`ProviderEvent::Error`]（合成状态码）后终止
-///   （对齐旧 `throw LlmApiException` 的中断语义）；
-/// - `data:` 载荷 JSON 解析失败 → 产出 [`ProviderEvent::Error`] 后终止
-///   （旧 `readTree` 抛 `IOException` 走 `onError`，与 `OpenAI` 兼容路径的
-///   宽容策略不同——此处对齐 `Anthropic` 侧旧行为）；
-/// - `cancel` 触发 → 静默终止（不产出任何事件，D-S6-5）。
+/// 收到完整消息或错误时终止。提前 EOF 视为中断，取消保持静默。
 pub fn anthropic_event_stream<S>(
     byte_source: S,
     cancel: CancellationToken,
@@ -506,9 +471,9 @@ where
                 };
                 match next {
                     None => {
-                        if let Some(line) = st.splitter.flush() {
-                            st.parser.feed_line(&line, &mut st.pending, &mut st.done);
-                        }
+                        st.pending.push_back(ProviderEvent::Error {
+                            error: incomplete_stream("message_stop missing"),
+                        });
                         st.done = true;
                     }
                     Some(Ok(bytes)) => {
@@ -530,6 +495,13 @@ where
                         }
                     }
                     Some(Err(error)) => {
+                        let error = match error {
+                            ProviderError::Network { message } => ProviderError::Stream {
+                                code: "INTERRUPTED_ANTHROPIC_STREAM".into(),
+                                message,
+                            },
+                            other => other,
+                        };
                         st.pending.push_back(ProviderEvent::Error { error });
                         st.done = true;
                     }
@@ -539,201 +511,288 @@ where
     )
 }
 
-/// `Anthropic` SSE 逐行状态机（对照旧 `parseAnthropicSSE` 的局部变量集）。
-///
-/// 持有：待定事件类型（`event:` 行）、块索引 → `tool_use` id 映射（补齐
-/// `ToolInputDelta.id`，见差异 §1）、usage 四计数（`message_start` 暂存的
-/// input / cache 读写 + `message_delta` 的 output）。
+fn incomplete_stream(message: &str) -> ProviderError {
+    ProviderError::Stream {
+        code: "INCOMPLETE_ANTHROPIC_STREAM".into(),
+        message: message.into(),
+    }
+}
+
+#[derive(Debug)]
+enum ContentBlock {
+    Text,
+    Thinking,
+    Tool(String),
+    Static,
+    Closed,
+}
+
 #[derive(Debug, Default)]
 struct SseParser {
     pending_event_type: Option<String>,
-    tool_ids: BTreeMap<u64, String>,
+    message_started: bool,
+    blocks: BTreeMap<u64, ContentBlock>,
+    tool_ids: HashSet<String>,
+    stop_reason: Option<FinishReason>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
-    cache_read_input_tokens: i64,
+    output_updated: bool,
+    cache_read_input_tokens: Option<i64>,
+    cache_long_write_tokens: i64,
     cache_creation_input_tokens: i64,
 }
 
 impl SseParser {
-    /// 处理一行 SSE 文本。
     fn feed_line(&mut self, line: &str, pending: &mut VecDeque<ProviderEvent>, done: &mut bool) {
-        // 空行：一个 SSE 事件结束，清空待定类型（旧 L233-236）。
         if line.is_empty() {
             self.pending_event_type = None;
-            return;
-        }
-        if let Some(rest) = line.strip_prefix("event:") {
+        } else if let Some(rest) = line.strip_prefix("event:") {
             self.pending_event_type = Some(rest.trim().to_owned());
-            return;
-        }
-        let Some(data) = line.strip_prefix("data:") else {
-            return;
-        };
-        let data = data.strip_prefix(' ').unwrap_or(data);
-        // error 事件：合成状态码复用可重试分类后终止（旧 L247-256）。
-        if self.pending_event_type.as_deref() == Some("error") {
-            pending.push_back(ProviderEvent::Error {
-                error: parse_error_event(data),
-            });
-            *done = true;
-            return;
-        }
-        let event: Value = match serde_json::from_str(data) {
-            Ok(value) => value,
-            Err(err) => {
-                pending.push_back(ProviderEvent::Error {
-                    error: ProviderError::Parse {
-                        message: format!("anthropic sse chunk parse failed: {err}"),
-                    },
-                });
-                *done = true;
-                return;
-            }
-        };
-        let event_type = event
-            .get("type")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| self.pending_event_type.clone())
-            .unwrap_or_else(|| "unknown".to_owned());
-        match event_type.as_str() {
-            "message_start" => self.on_message_start(&event, pending),
-            "content_block_start" => self.on_block_start(&event, pending),
-            "content_block_delta" => self.on_block_delta(&event, pending, done),
-            "message_delta" => self.on_message_delta(&event, pending),
-            // content_block_stop / message_stop / 未知事件：无事件产出。
-            "message_stop" => *done = true,
-            _ => {}
-        }
-    }
-
-    /// `message_start`：暂存输入侧 usage（旧 L262-271）。
-    fn on_message_start(&mut self, event: &Value, pending: &mut VecDeque<ProviderEvent>) {
-        let usage = event.pointer("/message/usage");
-        if let Some(usage) = usage {
-            self.input_tokens = usage
-                .get("input_tokens")
-                .and_then(Value::as_i64)
-                .filter(|n| *n >= 0);
-            self.cache_read_input_tokens = json_i64(usage, "cache_read_input_tokens");
-            self.cache_creation_input_tokens = json_i64(usage, "cache_creation_input_tokens");
-            self.output_tokens = usage
-                .get("output_tokens")
-                .and_then(Value::as_i64)
-                .filter(|n| *n >= 0);
-            if let Some(usage) = self.usage_snapshot() {
-                pending.push_back(ProviderEvent::UsageUpdate { usage });
-            }
-        }
-    }
-
-    /// `content_block_start`：仅 `tool_use` 块产出事件并登记 id（旧 L272-285）。
-    fn on_block_start(&mut self, event: &Value, pending: &mut VecDeque<ProviderEvent>) {
-        let index = event.get("index").and_then(Value::as_u64).unwrap_or(0);
-        let Some(block) = event.get("content_block") else {
-            return;
-        };
-        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-            return;
-        }
-        let id = block
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let name = block
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        self.tool_ids.insert(index, id.clone());
-        pending.push_back(ProviderEvent::ToolUseStart { id, name });
-    }
-
-    /// `content_block_delta`：三类 delta 分派（旧 L286-300）。
-    fn on_block_delta(
-        &mut self,
-        event: &Value,
-        pending: &mut VecDeque<ProviderEvent>,
-        done: &mut bool,
-    ) {
-        let index = event.get("index").and_then(Value::as_u64).unwrap_or(0);
-        let Some(delta) = event.get("delta") else {
-            return;
-        };
-        match delta.get("type").and_then(Value::as_str) {
-            Some("text_delta") => pending.push_back(ProviderEvent::TextDelta {
-                text: json_str(delta, "text"),
-            }),
-            Some("thinking_delta") => pending.push_back(ProviderEvent::ThinkingDelta {
-                thinking: json_str(delta, "thinking"),
-            }),
-            Some("input_json_delta") => {
-                // id 由块索引补齐（差异 §1）；无对应 tool_use 块 = 流身份缺失，
-                // 与 OpenAI 兼容路径的 INVALID_TOOL_CALL_STREAM 同为致命。
-                let Some(id) = self.tool_ids.get(&index).cloned() else {
-                    pending.push_back(ProviderEvent::Error {
-                        error: ProviderError::Parse {
-                            message: format!(
-                                "INVALID_TOOL_CALL_STREAM: input_json_delta for unknown block {index}"
-                            ),
-                        },
-                    });
+        } else if let Some(data) = line.strip_prefix("data:") {
+            match self.on_data(data, pending) {
+                Ok(terminal) => *done = terminal,
+                Err(error) => {
+                    pending.push_back(ProviderEvent::Error { error });
                     *done = true;
-                    return;
-                };
-                pending.push_back(ProviderEvent::ToolInputDelta {
-                    id,
-                    delta: json_str(delta, "partial_json"),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    /// `message_delta`：`stop_reason` 有值 → Finish，否则 usage-only（旧 L305-318）。
-    fn on_message_delta(&mut self, event: &Value, pending: &mut VecDeque<ProviderEvent>) {
-        if let Some(output_tokens) = event.get("usage").and_then(|usage| {
-            usage
-                .get("output_tokens")
-                .and_then(Value::as_i64)
-                .filter(|n| *n >= 0)
-        }) {
-            self.output_tokens = Some(output_tokens);
-        }
-        let usage = self.usage_snapshot();
-        let stop_reason = event
-            .pointer("/delta/stop_reason")
-            .filter(|value| !value.is_null())
-            .and_then(Value::as_str);
-        match stop_reason {
-            Some(raw) => pending.push_back(ProviderEvent::Finish {
-                finish_reason: finish_reason_from_anthropic(raw),
-                usage,
-            }),
-            None => {
-                if let Some(usage) = usage {
-                    pending.push_back(ProviderEvent::UsageUpdate { usage });
                 }
             }
         }
     }
 
+    fn on_data(
+        &mut self,
+        data: &str,
+        pending: &mut VecDeque<ProviderEvent>,
+    ) -> Result<bool, ProviderError> {
+        let event: Value =
+            serde_json::from_str(data).map_err(|_| incomplete_stream("invalid Anthropic event"))?;
+        let header = self.pending_event_type.as_deref();
+        let kind = event["type"]
+            .as_str()
+            .or(header)
+            .ok_or_else(|| incomplete_stream("missing event type"))?;
+        let started = self.message_started || !self.blocks.is_empty() || self.stop_reason.is_some();
+        if kind == "error" || header == Some("error") {
+            if let Some(usage) = event.get("usage") {
+                self.capture_usage(usage, pending, true);
+            }
+            return Err(parse_error_event(&event, started));
+        }
+        if header.is_some_and(|name| name != kind && name != "message") {
+            return Err(incomplete_stream("conflicting event type"));
+        }
+        match kind {
+            "message_start" => {
+                if started {
+                    return Err(incomplete_stream("unexpected message_start"));
+                }
+                self.message_started = true;
+                if let Some(usage) = event.pointer("/message/usage") {
+                    self.capture_usage(usage, pending, false);
+                }
+            }
+            "content_block_start" | "content_block_delta" | "content_block_stop" => {
+                if self.stop_reason.is_some() {
+                    return Err(incomplete_stream("block after stop_reason"));
+                }
+                let index = event["index"]
+                    .as_u64()
+                    .ok_or_else(|| incomplete_stream("invalid block index"))?;
+                if kind == "content_block_start" {
+                    self.on_block_start(index, &event["content_block"], pending)?;
+                } else {
+                    let block = self
+                        .blocks
+                        .get_mut(&index)
+                        .filter(|block| !matches!(block, ContentBlock::Closed))
+                        .ok_or_else(|| incomplete_stream("unknown or closed content block"))?;
+                    if kind == "content_block_stop" {
+                        *block = ContentBlock::Closed;
+                    } else {
+                        Self::on_block_delta(block, &event["delta"], pending)?;
+                    }
+                }
+            }
+            "message_delta" => self.on_message_delta(&event, pending)?,
+            "message_stop" => {
+                let finish_reason = self
+                    .stop_reason
+                    .take()
+                    .ok_or_else(|| incomplete_stream("stop_reason missing"))?;
+                if self
+                    .blocks
+                    .values()
+                    .any(|block| !matches!(block, ContentBlock::Closed))
+                {
+                    return Err(incomplete_stream("content_block_stop missing"));
+                }
+                finish_reason.validate_batch(!self.tool_ids.is_empty())?;
+                pending.push_back(ProviderEvent::Finish {
+                    finish_reason,
+                    usage: self.usage_snapshot().filter(|_| self.output_updated),
+                });
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn capture_usage(
+        &mut self,
+        usage: &Value,
+        pending: &mut VecDeque<ProviderEvent>,
+        terminal: bool,
+    ) {
+        self.input_tokens = usage
+            .get("input_tokens")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0);
+        self.cache_read_input_tokens = crate::usage::count(&usage["cache_read_input_tokens"]);
+        self.cache_long_write_tokens =
+            crate::usage::count(&usage["cache_creation"]["ephemeral_1h_input_tokens"]).unwrap_or(0);
+        self.cache_creation_input_tokens =
+            crate::usage::count(&usage["cache_creation_input_tokens"]).unwrap_or(0);
+        self.output_tokens = usage
+            .get("output_tokens")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0);
+        if let Some(usage) = self.usage_snapshot() {
+            pending.push_back(if terminal {
+                ProviderEvent::UsageUpdate { usage }
+            } else {
+                ProviderEvent::PartialUsage { usage }
+            });
+        }
+    }
+
+    fn on_block_start(
+        &mut self,
+        index: u64,
+        block: &Value,
+        pending: &mut VecDeque<ProviderEvent>,
+    ) -> Result<(), ProviderError> {
+        if self.blocks.contains_key(&index) {
+            return Err(incomplete_stream("duplicate content block index"));
+        }
+        let block = match block["type"].as_str() {
+            Some("text") => ContentBlock::Text,
+            Some("thinking") => ContentBlock::Thinking,
+            Some("tool_use") => {
+                let id = required_string(&block["id"])?;
+                let name = required_string(&block["name"])?;
+                if id.trim().is_empty()
+                    || name.trim().is_empty()
+                    || !self.tool_ids.insert(id.to_owned())
+                {
+                    return Err(incomplete_stream("invalid tool identity"));
+                }
+                // Native streaming starts with an empty object. Do not silently
+                // replace a gateway's fully supplied input with an empty draft.
+                let input = match block.get("input") {
+                    None => None,
+                    Some(Value::Object(fields)) => (!fields.is_empty()).then_some(&block["input"]),
+                    _ => return Err(incomplete_stream("invalid tool input")),
+                };
+                pending.push_back(ProviderEvent::ToolUseStart {
+                    id: id.into(),
+                    name: name.into(),
+                });
+                if let Some(input) = input {
+                    pending.push_back(ProviderEvent::ToolInputDelta {
+                        id: id.into(),
+                        delta: input.to_string(),
+                    });
+                    ContentBlock::Static
+                } else {
+                    ContentBlock::Tool(id.into())
+                }
+            }
+            Some(_) => ContentBlock::Static,
+            None => return Err(incomplete_stream("missing content block type")),
+        };
+        self.blocks.insert(index, block);
+        Ok(())
+    }
+
+    fn on_block_delta(
+        block: &ContentBlock,
+        delta: &Value,
+        pending: &mut VecDeque<ProviderEvent>,
+    ) -> Result<(), ProviderError> {
+        let event = match (block, required_string(&delta["type"])?) {
+            (ContentBlock::Text, "text_delta") => ProviderEvent::TextDelta {
+                text: required_string(&delta["text"])?.into(),
+            },
+            (ContentBlock::Thinking, "thinking_delta") => ProviderEvent::ThinkingDelta {
+                thinking: required_string(&delta["thinking"])?.into(),
+            },
+            (ContentBlock::Tool(id), "input_json_delta") => ProviderEvent::ToolInputDelta {
+                id: id.clone(),
+                delta: required_string(&delta["partial_json"])?.into(),
+            },
+            (ContentBlock::Tool(_), _)
+            | (_, "input_json_delta" | "text_delta" | "thinking_delta") => {
+                return Err(incomplete_stream("delta does not match content block"));
+            }
+            // Signatures, citations and future non-tool metadata do not produce content.
+            _ => return Ok(()),
+        };
+        pending.push_back(event);
+        Ok(())
+    }
+
+    fn on_message_delta(
+        &mut self,
+        event: &Value,
+        pending: &mut VecDeque<ProviderEvent>,
+    ) -> Result<(), ProviderError> {
+        if let Some(output_tokens) = crate::usage::count(&event["usage"]["output_tokens"]) {
+            self.output_tokens = Some(output_tokens);
+            self.output_updated = true;
+        }
+        if let Some(usage) = self.usage_snapshot() {
+            let final_counts = self.output_updated
+                && (event
+                    .pointer("/delta/stop_reason")
+                    .is_some_and(Value::is_string)
+                    || self.stop_reason.is_some());
+            pending.push_back(if final_counts {
+                ProviderEvent::UsageUpdate { usage }
+            } else {
+                ProviderEvent::PartialUsage { usage }
+            });
+        }
+        if let Some(reason) = event.pointer("/delta/stop_reason").filter(|v| !v.is_null()) {
+            let raw = required_string(reason)?;
+            if raw.trim().is_empty() || self.stop_reason.is_some() {
+                return Err(incomplete_stream("invalid stop_reason"));
+            }
+            self.stop_reason = Some(finish_reason_from_anthropic(raw));
+        }
+        Ok(())
+    }
+
     fn usage_snapshot(&self) -> Option<Usage> {
-        self.input_tokens
-            .zip(self.output_tokens)
-            .map(|(input_tokens, output_tokens)| Usage {
-                input_tokens,
-                output_tokens,
-                cache_read_input_tokens: self.cache_read_input_tokens,
-                cache_creation_input_tokens: self.cache_creation_input_tokens,
-            })
+        let cached = self.cache_read_input_tokens.unwrap_or(0);
+        let input_tokens = self
+            .input_tokens?
+            .checked_add(cached)?
+            .checked_add(self.cache_creation_input_tokens)?;
+        let output_tokens = self.output_tokens?;
+        input_tokens.checked_add(output_tokens)?;
+        Some(Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens: cached,
+            cache_read_reported: self.cache_read_input_tokens.is_some(),
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            cache_long_write_tokens: self.cache_long_write_tokens,
+        })
     }
 }
 
-/// `event: error` 载荷 → [`ProviderError`]（合成状态码，见差异 §2）。
-fn parse_error_event(data: &str) -> ProviderError {
-    let parsed: Value = serde_json::from_str(data).unwrap_or(Value::Null);
+fn parse_error_event(parsed: &Value, started: bool) -> ProviderError {
     let error_type = parsed
         .pointer("/error/type")
         .and_then(Value::as_str)
@@ -752,21 +811,14 @@ fn parse_error_event(data: &str) -> ProviderError {
         status,
         message,
         retry_after_ms: None,
-        retryable: matches!(status, 429 | 529),
+        retryable: !started && matches!(status, 429 | 529),
     }
 }
 
-/// 取整数字段（缺失 / 类型不符为 0，对齐 `asInt(0)`）。
-fn json_i64(node: &Value, key: &str) -> i64 {
-    node.get(key).and_then(Value::as_i64).unwrap_or(0)
-}
-
-/// 取字符串字段（缺失为空串，对齐 `asText()`）。
-fn json_str(node: &Value, key: &str) -> String {
-    node.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+fn required_string(value: &Value) -> Result<&str, ProviderError> {
+    value
+        .as_str()
+        .ok_or_else(|| incomplete_stream("invalid Anthropic string field"))
 }
 
 #[cfg(test)]
@@ -1103,8 +1155,8 @@ mod tests {
                     },
                 ],
             ))
-            .with_message(ChatMessage::tool("call_1", "a.txt"))
-            .with_message(ChatMessage::tool("call_2", "/tmp"));
+            .with_message(ChatMessage::tool_result("call_1", "a.txt", false))
+            .with_message(ChatMessage::tool_result("call_2", "unavailable", true));
         let body = build_request_body(&request);
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3, "user / assistant / merged tool results");
@@ -1121,7 +1173,10 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["type"], "tool_result");
         assert_eq!(results[0]["tool_use_id"], "call_1");
+        assert!(results[0].get("is_error").is_none());
         assert_eq!(results[1]["tool_use_id"], "call_2");
+        assert_eq!(results[1]["content"], "unavailable");
+        assert_eq!(results[1]["is_error"], true);
     }
 
     /// 判据主测：mock SSE 流覆盖 thinking + text + `tool_use` 三种 block 类型。
@@ -1146,6 +1201,7 @@ mod tests {
             "event: content_block_delta\n",
             r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}"#,
             "\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
             "event: content_block_start\n",
             r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_9","name":"read_file"}}"#,
             "\n\n",
@@ -1155,6 +1211,7 @@ mod tests {
             "event: content_block_delta\n",
             r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":":\"a.txt\"}"}}"#,
             "\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
             "event: message_delta\n",
             r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":25}}"#,
             "\n\n",
@@ -1164,6 +1221,14 @@ mod tests {
         );
         let (events, done) = parse_lines(fixture);
         assert!(done, "message_stop terminates the stream");
+        let final_usage = Usage {
+            input_tokens: 52,
+            output_tokens: 25,
+            cache_read_input_tokens: 7,
+            cache_creation_input_tokens: 3,
+            cache_read_reported: true,
+            cache_long_write_tokens: 0,
+        };
         assert_eq!(
             events,
             vec![
@@ -1185,14 +1250,10 @@ mod tests {
                     id: "toolu_9".into(),
                     delta: ":\"a.txt\"}".into()
                 },
+                ProviderEvent::UsageUpdate { usage: final_usage },
                 ProviderEvent::Finish {
                     finish_reason: FinishReason::ToolUse,
-                    usage: Some(Usage {
-                        input_tokens: 42,
-                        output_tokens: 25,
-                        cache_read_input_tokens: 7,
-                        cache_creation_input_tokens: 3,
-                    }),
+                    usage: Some(final_usage),
                 },
             ]
         );
@@ -1213,12 +1274,13 @@ mod tests {
         assert!(!done);
         assert_eq!(
             events,
-            vec![ProviderEvent::UsageUpdate {
+            vec![ProviderEvent::PartialUsage {
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 11,
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0,
+                    ..Usage::default()
                 }
             }]
         );
@@ -1230,10 +1292,10 @@ mod tests {
         let (initial, done) = parse_lines(start);
         assert!(!done);
         assert!(
-            matches!(initial.as_slice(), [ProviderEvent::UsageUpdate { usage }] if usage.input_tokens == 10 && usage.output_tokens == 0)
+            matches!(initial.as_slice(), [ProviderEvent::PartialUsage { usage }] if usage.input_tokens == 10 && usage.output_tokens == 0)
         );
         let (events, _) = parse_lines(&format!(
-            "{start}data: {{\"type\":\"message_delta\",\"delta\":{{}},\"usage\":{{\"output_tokens\":5}}}}\n\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":null}}\n\n"
+            "{start}data: {{\"type\":\"message_delta\",\"delta\":{{}},\"usage\":{{\"output_tokens\":5}}}}\n\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":null}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
         ));
         assert!(
             matches!(events.last(), Some(ProviderEvent::Finish { usage: Some(usage), .. }) if usage.input_tokens == 10 && usage.output_tokens == 5)
@@ -1244,10 +1306,23 @@ mod tests {
         assert!(matches!(
             failed.as_slice(),
             [
-                ProviderEvent::UsageUpdate { .. },
+                ProviderEvent::PartialUsage { .. },
                 ProviderEvent::Error { .. }
             ]
         ));
+    }
+
+    #[test]
+    fn error_with_final_usage_keeps_the_reported_counts() {
+        let (events, done) = parse_lines(
+            r#"data: {"type":"error","error":{"type":"api_error"},"usage":{"input_tokens":10,"cache_read_input_tokens":5,"output_tokens":2}}
+
+"#,
+        );
+        assert!(done);
+        assert!(matches!(events.as_slice(), [
+            ProviderEvent::UsageUpdate { usage }, ProviderEvent::Error { .. }
+        ] if (usage.input_tokens,usage.output_tokens)==(15,2)));
     }
 
     /// `stop_reason` 全域映射（`Anthropic` 值即内部统一名）。
@@ -1257,7 +1332,7 @@ mod tests {
             ("end_turn", FinishReason::EndTurn),
             ("max_tokens", FinishReason::MaxTokens),
             ("tool_use", FinishReason::ToolUse),
-            ("stop_sequence", FinishReason::Other("stop_sequence".into())),
+            ("stop_sequence", FinishReason::EndTurn),
         ] {
             assert_eq!(finish_reason_from_anthropic(raw), expected);
         }
@@ -1294,36 +1369,17 @@ mod tests {
         }
     }
 
-    /// 载荷 JSON 非法 → Error 后终止（对齐旧 `readTree` 抛 `IOException` 路径）。
     #[test]
-    fn malformed_data_payload_terminates_with_parse_error() {
-        let (events, done) = parse_lines("event: content_block_delta\ndata: {not json\n\n");
-        assert!(done);
-        assert!(matches!(
-            events.as_slice(),
-            [ProviderEvent::Error {
-                error: ProviderError::Parse { .. }
-            }]
-        ));
-    }
-
-    /// `input_json_delta` 找不到 `tool_use` 块 → 身份缺失致命终止。
-    #[test]
-    fn input_json_delta_without_tool_block_is_fatal() {
-        let fixture = concat!(
-            "event: content_block_delta\n",
-            r#"data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
-            "\n\n",
-        );
-        let (events, done) = parse_lines(fixture);
-        assert!(done);
-        match events.as_slice() {
-            [
-                ProviderEvent::Error {
-                    error: ProviderError::Parse { message },
-                },
-            ] => assert!(message.contains("INVALID_TOOL_CALL_STREAM")),
-            other => panic!("expected fatal parse error, got {other:?}"),
+    fn malformed_frames_and_orphan_arguments_interrupt_the_message() {
+        for data in [
+            "{not json",
+            r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+        ] {
+            let (events, done) =
+                parse_lines(&format!("event: content_block_delta\ndata: {data}\n\n"));
+            assert!(done);
+            assert!(matches!(events.as_slice(), [ProviderEvent::Error { error }]
+                if error.diagnostic_code() == "MODEL_RESPONSE_INTERRUPTED" && !error.is_retryable()));
         }
     }
 
@@ -1395,7 +1451,9 @@ mod tests {
         let chunks = vec![
             Ok(Bytes::from_static(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")),
             Ok(Bytes::from_static(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n")),
+            Ok(Bytes::from_static(b"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n")),
             Ok(Bytes::from_static(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")),
+            Ok(Bytes::from_static(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")),
         ];
         let source = futures::stream::iter(chunks);
         let events: Vec<ProviderEvent> = anthropic_event_stream(source, CancellationToken::new())

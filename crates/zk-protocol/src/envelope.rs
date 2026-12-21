@@ -50,8 +50,7 @@
 //!
 //! - `verify_attention` 旧路径（`NotificationService` 直接发 record）**不携带
 //!   `ts`**；zkcode 新实现恒发 `ts`。本信封将 `ts` 定为必填强类型——解析旧
-//!   存量抓包中的 `verify_attention` 帧会失败，属已知且接受的边界（该类型
-//!   Phase 2+ 未激活，届时如需解析旧流量再行决策）。
+//!   存量抓包中的 `verify_attention` 帧会失败。新通知使用持久事件信封。
 //! - `swarm_state_update` / `worker_progress` 旧 `pushToUser` record 路径嵌套于
 //!   `payload` 键；本信封统一平铺（见 `server_message` 模块文档差异 1）。
 

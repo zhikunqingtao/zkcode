@@ -226,11 +226,13 @@ const CustomTreemapTooltip: React.FC<CustomTooltipProps> = ({ active, payload })
   if (!active || !payload || payload.length === 0) return null;
   const data = payload[0].payload;
   if (!data || !data.originalNode) return null;
-  const node = data.originalNode;
+  return <NodeDetails node={data.originalNode} />;
+};
 
+function NodeDetails({ node }: { node: ComplexityNode }) {
   return (
     <div
-      className="z-50 px-3 py-2.5 rounded-[14px] shadow-e4\n        border border-[var(--v2-border-hairline)] bg-[var(--v2-bg-surface)]"
+      className="z-50 px-3 py-2.5 rounded-[14px] shadow-e4 border border-[var(--v2-border-hairline)] bg-[var(--v2-bg-surface)]"
       style={{ maxWidth: 280 }}
     >
       <div className="flex items-center gap-1.5 mb-1.5">
@@ -273,7 +275,7 @@ const CustomTreemapTooltip: React.FC<CustomTooltipProps> = ({ active, payload })
       )}
     </div>
   );
-};
+}
 
 // ── 风险等级过滤下拉 ──
 
@@ -453,11 +455,16 @@ function filterChildren(
   riskLevelFilter: string[] | null
 ): ComplexityNode[] {
   if (!children) return [];
-  return children.filter(child => {
+  if (!languageFilter && !riskLevelFilter?.length) return children;
+  // Directory scores are weighted averages, and directories have no
+  // language. Keep a branch when it leads to a matching file.
+  function matches(child: ComplexityNode): boolean {
+    if (child.type === 'directory' || child.type === 'project') return !!child.children?.some(matches);
     if (languageFilter && child.language && child.language !== languageFilter) return false;
     if (riskLevelFilter && riskLevelFilter.length > 0 && !riskLevelFilter.includes(child.risk_level)) return false;
     return true;
-  });
+  }
+  return children.filter(matches);
 }
 
 function collectLanguages(node: ComplexityNode | null): string[] {
@@ -634,6 +641,11 @@ const ComplexityResults: React.FC = () => {
               <Tooltip content={<CustomTreemapTooltip />} />
             </Treemap>
           </ResponsiveContainer>
+        ) : currentNode.type === 'file' && !currentNode.children?.length &&
+          filterChildren([currentNode], languageFilter, riskLevelFilter).length ? (
+          <div className="flex h-full items-center justify-center" aria-label="文件复杂度指标" role="group">
+            <NodeDetails node={currentNode} />
+          </div>
         ) : (
           <div className="flex flex-col items-center justify-center h-full text-center">
             <X className="w-8 h-8 text-[var(--v2-text-2)] mb-2 opacity-40" />
@@ -677,11 +689,11 @@ function ComplexityRequestForm({ hint }: { hint: Record<string, unknown> | null 
     const selected = String(data.get('language') ?? '');
     void useComplexityStore.getState().fetchComplexity(String(data.get('projectRoot') ?? '').trim(), String(data.get('targetPath') ?? '').trim() || undefined, selected ? [selected] : undefined);
   }}>
-    <p className="text-[13px] text-t2">启发式复杂度指标，不是测试或验证结果。支持 Python、Java、TypeScript、JavaScript。</p>
+    <p className="text-[13px] text-t2">支持 Python、Java、TypeScript、JavaScript 和 Rust。复杂度指标来自启发式分析，仅供排查参考。</p>
     <label className="block text-[13px] text-t2">项目内路径（可选）<input aria-label="复杂度分析目标路径" name="targetPath" defaultValue={typeof target === 'string' ? target : ''} className="panel-control mt-1 w-full rounded border border-border-hairline bg-surface2 p-2 text-t1" /></label>
     <details><summary className="cursor-pointer text-[13px] text-t2">分析范围</summary>
       <label className="block text-[13px] text-t2">已授权项目目录（留空使用当前会话）<input aria-label="复杂度分析项目目录" name="projectRoot" defaultValue={typeof root === 'string' ? root : ''} className="panel-control mt-1 w-full rounded border border-border-hairline bg-surface2 p-2 text-t1" /></label>
-      <label className="block text-[13px] text-t2">语言<select aria-label="复杂度分析语言" name="language" defaultValue={typeof language === 'string' ? language : ''} className="panel-control m-2 rounded bg-surface2 p-1"><option value="">全部支持的语言</option>{['python', 'java', 'typescript', 'javascript'].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
+      <label className="block text-[13px] text-t2">语言<select aria-label="复杂度分析语言" name="language" defaultValue={typeof language === 'string' ? language : ''} className="panel-control m-2 rounded bg-surface2 p-1"><option value="">全部支持的语言</option>{['python', 'java', 'typescript', 'javascript', 'rust'].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
     </details>
     <button type="submit" disabled={loading} className="panel-control rounded bg-accent2-soft px-3 py-1.5 text-sm text-accent2-ink disabled:opacity-50">分析复杂度</button>
     {loading && <button type="button" onClick={cancelPendingComplexityAnalysis} className="panel-control ml-2 rounded bg-surface2 px-3 py-1.5 text-sm text-t1">取消分析</button>}

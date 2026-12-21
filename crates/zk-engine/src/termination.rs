@@ -8,7 +8,7 @@
 //!
 //! 1. **无 `SWITCH_STRATEGY` 决策**——旧 `TerminationDecision` 有 6 个值，其中
 //!    `SWITCH_STRATEGY` 服务于旧仓「多策略切换」框架（连续错误 ≥3 时切换恢复
-//!    策略）。Rust 端未移植策略切换框架，故本枚举仅 5 值；连续错误改为直接以
+//!    策略）。Rust 端未移植策略切换框架，连续错误改为直接以
 //!    更高阈值（10）触发 [`TerminationDecision::TerminateError`]。
 //! 2. **固定阈值取代旧动态/比例阈值**——旧默认策略用 `TOKEN_BUDGET_THRESHOLD
 //!    =0.95`、`CONSECUTIVE_ERROR_THRESHOLD=3`（→SWITCH）、动态
@@ -16,15 +16,14 @@
 //!    - `token_budget > 0 && total_tokens >= token_budget` → `TerminateBudget`
 //!      （旧为 `> budget*0.95`；此处收紧到「用满即止」）；
 //!    - `consecutive_errors >= 10` → `TerminateError`（旧 3→SWITCH）；
-//!    - `turn >= max_turns` → `TerminateError`（旧为动态上界）；
+//!    - `turn >= max_turns` → `MaxTurns`（旧为动态上界）；
 //!    - `is_window_all_failed(5)` → `RequestUserInput`（与旧一致）。
 //! 3. **正常成功判据保留**——`stop_reason ∈ {end_turn, stop} && !has_tool_calls`
 //!    → `TerminateSuccess`，逐字对齐旧 evaluate 第 3 分支。
 //!
 //! # 评估优先级
 //!
-//! 预算 → 连续错误 → 正常成功 → 轮次上界 → 滑动窗口 → 继续。与旧 evaluate
-//! 的短路顺序一致（仅把 `SWITCH_STRATEGY` 分支替换为 `TerminateError`）。
+//! 预算 → 正常成功 → 连续错误 → 轮次上界 → 滑动窗口 → 继续。
 
 use crate::tool_tracker::ToolCallRecord;
 
@@ -43,7 +42,9 @@ pub enum TerminationDecision {
     TerminateSuccess,
     /// Token 预算耗尽终止。
     TerminateBudget,
-    /// 错误终止（连续错误超阈 / 轮次上界）。
+    /// 达到最大轮数，保留已完成操作及部分结果。
+    MaxTurns,
+    /// 错误终止（连续错误超阈）。
     TerminateError,
     /// 请求用户输入（滑动窗口全失败）。
     RequestUserInput,
@@ -114,7 +115,7 @@ pub fn evaluate(ctx: &LoopContext) -> TerminationDecision {
 
     // 4. 轮次上界（旧为动态 max + errors*2，本 Batch 固定 max_turns）。
     if ctx.turn >= ctx.max_turns {
-        return TerminationDecision::TerminateError;
+        return TerminationDecision::MaxTurns;
     }
 
     // 5. 滑动窗口全失败 → 请求用户输入。
@@ -186,11 +187,14 @@ mod tests {
     }
 
     #[test]
-    fn max_turns_terminate_error() {
+    fn max_turns_retains_partial_work_unless_finished() {
         let mut ctx = base_ctx();
         ctx.turn = 10;
         ctx.max_turns = 10;
-        assert_eq!(evaluate(&ctx), TerminationDecision::TerminateError);
+        assert_eq!(evaluate(&ctx), TerminationDecision::MaxTurns);
+        ctx.has_tool_calls = false;
+        ctx.stop_reason = Some("end_turn".into());
+        assert_eq!(evaluate(&ctx), TerminationDecision::TerminateSuccess);
     }
 
     #[test]

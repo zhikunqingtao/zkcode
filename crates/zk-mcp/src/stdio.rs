@@ -338,6 +338,28 @@ impl McpTransport for StdioTransport {
             if let Some(context) = &context {
                 builder.current_dir(context.working_dir());
             }
+            // A server receives its own explicit credentials. In particular, never
+            // inherit GITHUB_TOOLSETS, loader hooks or another provider's tokens.
+            builder.env_clear();
+            for key in [
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+                "LC_CTYPE",
+                "TZ",
+                "USER",
+                "SHELL",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    builder.env(key, value);
+                }
+            }
             builder
                 .args(&self.args)
                 .envs(&self.env)

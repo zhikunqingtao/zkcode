@@ -11,6 +11,8 @@ use zk_llm::{
 use crate::llm_summarizer::SummaryObserverFactory;
 use crate::query_config::usage_cost_usd;
 
+mod cny;
+
 /// Pricing must be both model-specific and non-zero. A registry entry with zero
 /// rates is not sufficient evidence that a physical call is free.
 #[must_use]
@@ -197,12 +199,37 @@ impl LlmCallObserver for DbLlmCallObserver {
     fn call_finished(&self, call: LlmCallFinished) -> BoxFuture<'static, Result<(), String>> {
         let db = self.db.clone();
         Box::pin(async move {
-            let pricing_known = has_known_price(&call.model);
-            let cost_nanos_usd = call
-                .usage
-                .as_ref()
-                .filter(|_| pricing_known)
-                .and_then(|usage| usd_to_nanos(usage_cost_usd(&call.model, usage)));
+            // Only the registry can establish non-dispatch. Missing usage on
+            // an unobserved connection failure must still block budgeted retries.
+            let no_dispatch = matches!(
+                call.error_code.as_deref(),
+                Some("PROVIDER_PREFLIGHT" | "PROVIDER_UNREACHABLE")
+            ) && call.usage == Some(zk_protocol::Usage::default());
+            let final_usage = call.usage.filter(|_| call.usage_complete);
+            let cost_nanos_usd = if no_dispatch {
+                Some(0)
+            } else {
+                final_usage
+                    .as_ref()
+                    .filter(|_| has_known_price(&call.model))
+                    .and_then(|usage| usd_to_nanos(usage_cost_usd(&call.model, usage)))
+            };
+            let metrics = zk_db::usage::CallMetrics {
+                estimated_cost_cny: if no_dispatch {
+                    Some(0.0)
+                } else {
+                    final_usage.and_then(|usage| {
+                        cny::estimate(&call.model, usage, zk_db::time::now_millis())
+                    })
+                },
+                cache_read_reported: call.usage.map(|usage| usage.cache_read_reported),
+                cache_long_write_tokens: call.usage.map(|usage| usage.cache_long_write_tokens),
+                transport: call.transport,
+                stream_duration_us: call.stream_duration_us,
+                conversation: Some(call.conversation),
+                context_window: (call.conversation && is_known_model(&call.model))
+                    .then(|| zk_llm::capabilities_for(&call.model).context_window),
+            };
             let usage = LlmUsageCompletion {
                 input_tokens: call.usage.as_ref().map(|usage| usage.input_tokens),
                 output_tokens: call.usage.as_ref().map(|usage| usage.output_tokens),
@@ -215,11 +242,11 @@ impl LlmCallObserver for DbLlmCallObserver {
                     .as_ref()
                     .map(|usage| usage.cache_creation_input_tokens),
                 cost_nanos_usd,
-                usage_complete: call.usage.is_some(),
+                usage_complete: call.usage_complete,
                 error_code: call.error_code,
             };
             let outcome = db
-                .finish_llm_call(&call.call_id, call.status.as_str(), &usage)
+                .finish_llm_call_with_metrics(&call.call_id, call.status.as_str(), &usage, metrics)
                 .await
                 .map_err(|error| error.to_string())?;
             match outcome {
@@ -318,6 +345,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn physical_model_drives_the_persisted_conversation_metrics() {
+        let db = Db::open_in_memory().unwrap();
+        let session = db
+            .create_session("custom", "/tmp/llm-ledger")
+            .await
+            .unwrap();
+        db.start_run("run", &session.id, None, Some("query"), "custom")
+            .await
+            .unwrap();
+        let observer = DbLlmCallObserver::new(db.clone());
+        let model = "dashscope/qwen4-max";
+        observer
+            .call_started(LlmCallStarted {
+                call_id: "call".into(),
+                attribution: LlmExecutionAttribution::new("run", "run", "conversation"),
+                provider: "fixture".into(),
+                model: model.into(),
+                route: "{}".into(),
+                provider_request_id: None,
+            })
+            .await
+            .unwrap();
+        let transport = zk_protocol::model::LlmTransport {
+            request_bytes: 1024,
+            consumed_bytes: 1024,
+            http_status: Some(200),
+            headers_ms: Some(10),
+            first_byte_ms: Some(20),
+            body_reads: 3,
+            elapsed_ms: 520,
+        };
+        let completion = LlmCallFinished {
+            call_id: "call".into(),
+            model: model.into(),
+            status: LlmCallStatus::Completed,
+            conversation: true,
+            transport: Some(transport),
+            stream_duration_us: Some(500_000),
+            usage_complete: true,
+            usage: Some(Usage {
+                input_tokens: 100,
+                output_tokens: 5,
+                cache_read_input_tokens: 50,
+                cache_creation_input_tokens: 30,
+                cache_read_reported: true,
+                cache_long_write_tokens: 10,
+            }),
+            error_code: None,
+        };
+        observer.call_finished(completion.clone()).await.unwrap();
+        observer.call_finished(completion).await.unwrap();
+        let diagnostic = db.find_task_diagnostic("run").await.unwrap().unwrap();
+        assert_eq!(diagnostic.llm_calls.len(), 1);
+        assert_eq!(diagnostic.llm_calls[0].transport, Some(transport));
+        let snapshot = db.session_usage(&session.id).await.unwrap().unwrap();
+        assert_eq!(snapshot.session.total_tokens, 105);
+        assert_eq!(snapshot.turn.cache_read_tokens, Some(50));
+        assert_eq!(snapshot.turn.estimated_cost_cny, Some(0.000_825));
+        assert_eq!(snapshot.output_tps, Some(10.0));
+        assert_eq!(
+            snapshot.context.unwrap().max_tokens,
+            i64::from(zk_llm::capabilities_for(model).context_window)
+        );
+    }
+
+    #[tokio::test]
     async fn persists_exact_usage_with_unknown_pricing_independent_of_cost() {
         let db = Db::open_in_memory().expect("db");
         let session = db
@@ -345,14 +438,19 @@ mod tests {
                 .expect("start");
             observer
                 .call_finished(LlmCallFinished {
+                    transport: None,
+                    stream_duration_us: None,
+                    conversation: true,
                     call_id: call_id.into(),
                     model: model.into(),
                     status: LlmCallStatus::Completed,
+                    usage_complete: true,
                     usage: Some(Usage {
                         input_tokens: 10,
                         output_tokens: 4,
                         cache_read_input_tokens: 2,
                         cache_creation_input_tokens: 1,
+                        ..Usage::default()
                     }),
                     error_code: None,
                 })
@@ -410,6 +508,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provisional_usage_survives_interruption_without_pricing_the_partial_amount() {
+        let db = Db::open_in_memory().unwrap();
+        let model = "gpt-5.4-mini";
+        let session = db.create_session(model, "/tmp/llm-partial").await.unwrap();
+        db.start_run("run", &session.id, None, Some("query"), model)
+            .await
+            .unwrap();
+        let observer = DbLlmCallObserver::new(db.clone());
+        observer
+            .call_started(LlmCallStarted {
+                call_id: "interrupted".into(),
+                attribution: LlmExecutionAttribution::new("run", "run", "conversation"),
+                provider: "script".into(),
+                model: model.into(),
+                route: "{}".into(),
+                provider_request_id: None,
+            })
+            .await
+            .unwrap();
+        observer
+            .call_finished(LlmCallFinished {
+                transport: None,
+                stream_duration_us: None,
+                conversation: true,
+                call_id: "interrupted".into(),
+                model: model.into(),
+                status: LlmCallStatus::Failed,
+                usage_complete: false,
+                usage: Some(Usage {
+                    input_tokens: 10,
+                    ..Usage::default()
+                }),
+                error_code: Some("MODEL_RESPONSE_INTERRUPTED".into()),
+            })
+            .await
+            .unwrap();
+        let row: (i64, i64, Option<i64>, bool) = db
+            .with_conn_blocking(|conn| {
+                conn.query_row(
+                    "SELECT input_tokens,output_tokens,cost_nanos_usd,usage_complete FROM llm_calls",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(row, (10, 0, None, false));
+    }
+
+    #[tokio::test]
     async fn unknown_pricing_invalid_usage_is_not_settled_as_complete() {
         let db = Db::open_in_memory().unwrap();
         let session = db
@@ -434,9 +582,13 @@ mod tests {
             .unwrap();
         let failure = observer
             .call_finished(LlmCallFinished {
+                transport: None,
+                stream_duration_us: None,
+                conversation: true,
                 call_id: "invalid-usage".into(),
                 model: "custom".into(),
                 status: LlmCallStatus::Completed,
+                usage_complete: true,
                 usage: Some(Usage {
                     input_tokens: -1,
                     output_tokens: 3,
@@ -483,9 +635,13 @@ mod tests {
             .expect("start failed call");
         observer
             .call_finished(LlmCallFinished {
+                transport: None,
+                stream_duration_us: None,
+                conversation: true,
                 call_id: "failed-call".into(),
                 model: "gpt-5.4-mini".into(),
                 status: LlmCallStatus::Failed,
+                usage_complete: false,
                 usage: None,
                 error_code: Some("HTTP_503".into()),
             })
@@ -508,12 +664,17 @@ mod tests {
             output_tokens: 5,
             cache_read_input_tokens: 1,
             cache_creation_input_tokens: 2,
+            ..Usage::default()
         };
         observer
             .call_finished(LlmCallFinished {
+                transport: None,
+                stream_duration_us: None,
+                conversation: true,
                 call_id: "idempotent-call".into(),
                 model: "gpt-5.4-mini".into(),
                 status: LlmCallStatus::Completed,
+                usage_complete: true,
                 usage: Some(authoritative_usage),
                 error_code: None,
             })
@@ -523,9 +684,13 @@ mod tests {
         // terminal signal must not rewrite the immutable row or double-count.
         observer
             .call_finished(LlmCallFinished {
+                transport: None,
+                stream_duration_us: None,
+                conversation: true,
                 call_id: "idempotent-call".into(),
                 model: "gpt-5.4-mini".into(),
                 status: LlmCallStatus::Failed,
+                usage_complete: false,
                 usage: None,
                 error_code: Some("LATE_ERROR".into()),
             })

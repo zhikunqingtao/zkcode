@@ -110,7 +110,9 @@ const PromptTextarea: React.FC<PromptTextareaProps> = ({
                 }
 
                 // 检测 / 命令触发
-                onSlashIntent(text.startsWith('/'));
+                // Once a command has an argument, Enter submits the draft instead of
+                // confirming an empty palette. Skill display names may contain spaces.
+                onSlashIntent(text.startsWith('/') && (!/\s/.test(text) || text.startsWith('/skill ')));
             }}
             onKeyDown={onKeyDown}
             onPaste={onPaste}

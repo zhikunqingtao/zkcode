@@ -1,7 +1,7 @@
 {
   "version": 1,
   "frozenDefaultCount": 39,
-  "frozenDefaultSchemaSha256": "9cf070a498aea955528188ea7b15fa1fd77a706ca30cb975b3d5d316c770a95c",
+  "frozenDefaultSchemaSha256": "16457896349deeec2bfe7de09faf3344b8330155f1af53f06098a75729c2d987",
   "frozenDefault": [
     "AskUserQuestion",
     "Bash",
@@ -56,10 +56,11 @@
       "child:Bash"
     ],
     "ZK_SHARED_WORKSPACE_ENABLED": [
-      "Agent:isolation=sharedWorkspace"
+      "Agent:isolation=sharedWorkspace",
+      "Agent:writePaths=1..32 exact workspace-relative files (Edit/Write only)"
     ],
     "ZK_AUTO_RESUME_SAFE_TASKS": [
-      "runtime:safeTaskAutoResume (not executable)"
+      "runtime:safeTaskAutoResume (one report after verified reads or settled read-only child results)"
     ],
     "ZK_CRON_ENABLED": [
       "CronCreate",

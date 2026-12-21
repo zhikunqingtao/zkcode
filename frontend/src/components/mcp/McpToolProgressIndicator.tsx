@@ -1,66 +1,25 @@
-/**
- * MCP 工具执行进度指示器 — M4 长操作支持
- * <p>
- * 在消息流中展示当前 MCP 工具调用的进度，并允许用户点击取消。
- * 进度数据由 {@link useMcpStore} 的 inflightMcpCalls 维护，
- * 来源于 WebSocket {@code mcp_tool_progress} 消息。
- */
-import React from 'react';
+import { useMcpStore } from '@/store/mcpStore';
 
-export interface McpToolProgress {
-    progressToken: string;
-    serverName: string;
-    toolName: string;
-    progress: number;
-    total: number;
-    message: string;
-}
-
-interface Props {
-    progress: McpToolProgress;
-    onCancel: (progressToken: string) => void;
-}
-
-export const McpToolProgressIndicator: React.FC<Props> = ({ progress, onCancel }) => {
-    const percentage = progress.total > 0
-        ? Math.round((progress.progress / progress.total) * 100)
-        : 0;
-
-    const statusLabel = percentage > 0
-        ? `${percentage}%`
-        : (progress.message || '执行中…');
+/** MCP calls carry the original server/tool names; published names can be
+ * sanitized. Match the actual run and tool-use pair, never labels alone. */
+export function McpToolProgressIndicator({ runId, toolUseId }: { runId: string; toolUseId: string }) {
+    const call = useMcpStore(state => {
+        for (const item of state.inflightMcpCalls.values()) {
+            if (item.runId === runId && item.toolUseId === toolUseId) return item;
+        }
+    });
+    if (!call) return null;
+    const percent = Number.isFinite(call.total) && call.total > 0 && Number.isFinite(call.progress)
+        ? Math.max(0, Math.min(100, Math.round(call.progress / call.total * 100)))
+        : undefined;
 
     return (
-        <div className="flex items-center gap-2 p-2 bg-surface2 rounded-md text-sm">
-            <div className="flex-1 min-w-0">
-                <div className="flex justify-between text-[13px] text-t2 mb-1">
-                    <span className="truncate" title={`${progress.serverName}:${progress.toolName}`}>
-                        {progress.serverName}: {progress.toolName}
-                    </span>
-                    <span className="ml-2 flex-shrink-0">{statusLabel}</span>
-                </div>
-                <div className="w-full bg-sunken2 rounded-full h-1.5">
-                    <div
-                        className="bg-accent2 h-1.5 rounded-full transition-[width] duration-slow"
-                        style={{ width: `${Math.max(percentage, 5)}%` }}
-                    />
-                </div>
-                {progress.message && percentage > 0 && (
-                    <div className="text-[13px] text-t2 mt-1 truncate" title={progress.message}>
-                        {progress.message}
-                    </div>
-                )}
+        <div className="min-w-0 rounded-md bg-surface2 p-2 text-[13px] text-t2">
+            <div className="flex justify-between gap-2">
+                <span>MCP 调用进度</span>
+                <span className="shrink-0 tabular-nums">{percent === undefined ? '执行中…' : `${percent}%`}</span>
             </div>
-            <button
-                type="button"
-                onClick={() => onCancel(progress.progressToken)}
-                className="panel-control text-[13px] text-err hover:text-err px-2 py-1 rounded hover:bg-errsoft"
-                title="取消"
-            >
-                取消
-            </button>
+            <progress aria-label="MCP 调用进度" className="block h-1.5 w-full" value={percent} max={100} />
         </div>
     );
-};
-
-export default McpToolProgressIndicator;
+}

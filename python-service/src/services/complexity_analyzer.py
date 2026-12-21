@@ -1,7 +1,7 @@
 """
 Complexity Analyzer — F3 代码复杂度分析服务
 
-基于 radon (Python) 和 tree-sitter (Java/TS) 的启发式圈复杂度分析，
+基于 radon (Python) 和 tree-sitter (Rust/Java/TS) 的启发式圈复杂度分析，
 构建项目级树形 ComplexityNode 结构，用于前端 Treemap 可视化。
 """
 
@@ -79,7 +79,11 @@ def count_loc(file_path: str) -> int:
     """统计代码行数（不含空行和注释行）。优先使用 pygount，降级为简单统计。"""
     if _PYGOUNT_AVAILABLE:
         try:
-            analysis = SourceAnalysis.from_file(file_path, group="pygount", encoding="utf-8")
+            # The scanner already selected these files. Generated Rust/TS bindings
+            # still need LOC when computing directory weights.
+            analysis = SourceAnalysis.from_file(
+                file_path, group="pygount", encoding="utf-8", generated_regexes=[]
+            )
             return analysis.code_count
         except Exception:
             pass
@@ -188,7 +192,7 @@ def analyze_python_file(file_path: str) -> ComplexityNode:
     return node
 
 
-# ── Java/TS 文件分析 (tree-sitter 启发式) ──
+# ── Rust/Java/TS 文件分析 (tree-sitter 启发式) ──
 
 # 分支节点类型 — 每个都贡献 +1 CC
 _BRANCH_NODE_TYPES = {
@@ -196,7 +200,8 @@ _BRANCH_NODE_TYPES = {
     "for_statement", "for_in_statement", "enhanced_for_statement",
     "while_statement", "do_statement",
     "switch_expression", "switch_statement",
-    "catch_clause",
+    "catch_clause", "for_expression", "while_expression", "loop_expression",
+    "try_expression", "match_arm",
     "ternary_expression", "conditional_expression",
     "case_statement", "switch_case",
     "logical_and", "logical_or",  # && || 也贡献分支
@@ -216,9 +221,13 @@ def _get_ts_service():
 
 def _count_branches(node) -> int:
     """递归计数 AST 中的分支节点数量"""
-    count = 1 if node.type in _BRANCH_NODE_TYPES else 0
-    for child in node.children:
-        count += _count_branches(child)
+    count = 0
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type in _BRANCH_NODE_TYPES:
+            count += 1
+        stack.extend(current.named_children)
     return count
 
 
@@ -231,15 +240,13 @@ def _extract_methods_ts(root_node, source: str, language: str) -> list[Complexit
     class_types = ts_svc.CLASS_TYPES
 
     def walk(node, parent_name: Optional[str] = None):
-        if node.type in class_types:
-            name_node = node.child_by_field_name("name")
-            cls_name = source.encode("utf-8")[name_node.start_byte:name_node.end_byte].decode("utf-8") if name_node else "<anonymous>"
+        if node.type in class_types or node.type == "impl_item":
+            cls_name = ts_svc.declaration_name(node) or "<anonymous>"
             for child in node.children:
                 walk(child, parent_name=cls_name)
             return
         if node.type in func_types:
-            name_node = node.child_by_field_name("name")
-            func_name = source.encode("utf-8")[name_node.start_byte:name_node.end_byte].decode("utf-8") if name_node else "<anonymous>"
+            func_name = ts_svc.declaration_name(node) or "<anonymous>"
             display = f"{parent_name}.{func_name}" if parent_name else func_name
             branches = _count_branches(node)
             cc_val = branches + 1
@@ -261,7 +268,7 @@ def _extract_methods_ts(root_node, source: str, language: str) -> list[Complexit
 
 
 def analyze_ts_java_file(file_path: str, language: str) -> ComplexityNode:
-    """使用 tree-sitter 启发式分析 Java/TS 文件复杂度"""
+    """使用 tree-sitter 启发式分析 Rust/Java/TS 文件复杂度"""
     ts_svc = _get_ts_service()
     if not ts_svc.is_available():
         raise RuntimeError("tree-sitter not available")
@@ -294,9 +301,8 @@ def analyze_ts_java_file(file_path: str, language: str) -> ComplexityNode:
         ln_loc = math.log(max(loc, 1))
         mi_raw = 171.0 - 5.2 * ln_loc - 0.23 * file_cc - 16.2 * ln_loc
         mi_score = max(0.0, min(100.0, mi_raw))
-    elif source.strip():
-        raise RuntimeError("Python complexity analyzer is unavailable")
     else:
+        # A comment-only source has no executable lines.
         mi_score = 100.0
 
     risk = cc_to_risk(file_cc)
@@ -320,6 +326,7 @@ LANG_EXTENSIONS: dict[str, list[str]] = {
     "java": [".java"],
     "typescript": [".ts", ".tsx"],
     "javascript": [".js", ".jsx"],
+    "rust": [".rs"],
 }
 
 
@@ -404,7 +411,7 @@ class ComplexityAnalyzer:
     """项目级代码复杂度分析器"""
 
     def __init__(self, languages: Optional[list[str]] = None):
-        self.languages = languages or ["python", "java", "typescript", "javascript"]
+        self.languages = languages or list(LANG_EXTENSIONS)
         if any(language not in LANG_EXTENSIONS for language in self.languages):
             raise ValueError("Unsupported complexity language")
         self._files_analyzed = 0
@@ -458,8 +465,7 @@ class ComplexityAnalyzer:
         for entry, selected in sorted(groups.items()):
             full_path = os.path.join(path, entry)
             child = self._build_tree(full_path, project_root, tuple(selected))
-            if child.type == "file" or child.loc > 0:
-                children.append(child)
+            children.append(child)
         return self._aggregate_directory(name, children, path, project_root)
 
     def _analyze_file(self, file_path: str) -> ComplexityNode:

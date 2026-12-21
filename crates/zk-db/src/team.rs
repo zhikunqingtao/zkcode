@@ -11,6 +11,164 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// Team counters and current-attempt warning codes only. Never contains arguments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TeamWorkerActivity {
+    /// Physical tools started across attempts of this task.
+    pub calls: i64,
+    /// Known input and output tokens, excluding unknown counters.
+    pub tokens: i64,
+    /// Advisory signals from a running attempt. Never an instruction to stop it.
+    pub anomaly_rules: Vec<&'static str>,
+}
+
+/// One scheduled item and its owned task, if dispatch has already bound it.
+pub struct TeamWorkerSnapshot {
+    /// Durable queue row.
+    pub item: TeamWorkItem,
+    /// Task linked by the owned queue row, never a task from another session.
+    pub task: Option<crate::RuntimeTaskRecord>,
+    /// Counts and liveness warnings from the same snapshot.
+    pub activity: TeamWorkerActivity,
+}
+
+fn snapshot_workers(
+    conn: &Connection,
+    team: &TeamDefinition,
+) -> Result<Vec<TeamWorkerSnapshot>, DbError> {
+    use crate::task_runtime::{RUNTIME_TASK_COLUMNS, map_runtime_task};
+    let now = now_millis();
+    let mut tasks = conn.prepare_cached(&format!(
+        "SELECT {RUNTIME_TASK_COLUMNS} FROM tasks WHERE id=?1 AND session_id=?2"
+    ))?;
+    let mut queue = conn.prepare_cached(&format!(
+        "SELECT {ITEM_COLUMNS} FROM team_work_items WHERE team_id=?1 ORDER BY created_at,rowid"
+    ))?;
+    queue
+        .query_map([&team.id], item)?
+        .map(|row| {
+            let item = row?;
+            let task = match &item.task_id {
+                None => None,
+                Some(id) => Some(
+                    tasks
+                        .query_row([id, &team.session_id], |row| map_runtime_task(conn, row))
+                        .optional()?
+                        .ok_or_else(|| DbError::Conflict("TEAM_WORKER_NOT_OWNED".into()))?,
+                ),
+            };
+            let activity = match task.as_ref() {
+                Some(task) => worker_activity(conn, task, now)?,
+                None => TeamWorkerActivity::default(),
+            };
+            Ok(TeamWorkerSnapshot {
+                item,
+                task,
+                activity,
+            })
+        })
+        .collect()
+}
+
+fn worker_activity(
+    conn: &Connection,
+    task: &crate::RuntimeTaskRecord,
+    now: i64,
+) -> Result<TeamWorkerActivity, DbError> {
+    let (calls, tokens) = conn
+        .prepare_cached(
+            "SELECT (SELECT COUNT(*) FROM tool_invocations WHERE run_id IN
+          (SELECT id FROM run_envelopes WHERE task_id=?1) AND task_id=?1
+           AND invocation_kind='tool' AND started_at IS NOT NULL),
+         COALESCE((SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) FROM llm_calls
+           WHERE run_id IN (SELECT id FROM run_envelopes WHERE task_id=?1) AND task_id=?1),0)",
+        )?
+        .query_row([&task.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let anomaly_rules = match (task.status, task.current_run_id.as_deref()) {
+        (crate::TaskStatus::Running, Some(run)) => worker_rules(conn, &task.id, run, now)?,
+        _ => Vec::new(),
+    };
+    Ok(TeamWorkerActivity {
+        calls,
+        tokens,
+        anomaly_rules,
+    })
+}
+
+// Compare bounded arguments inside SQLite. Neither parameters nor fingerprints
+// enter the public projection. An uncomparable row breaks a repeated sequence.
+fn worker_rules(
+    conn: &Connection,
+    task: &str,
+    run: &str,
+    now: i64,
+) -> Result<Vec<&'static str>, DbError> {
+    let mut stmt = conn.prepare_cached(
+        "WITH recent AS (
+           SELECT terminal_at,invocation_id,tool_name,status,
+                  CASE WHEN length(CAST(input_json AS BLOB)) <= 65536 THEN input_json END AS args
+           FROM tool_invocations
+           WHERE run_id=?1 AND task_id=?2
+             AND EXISTS (SELECT 1 FROM run_envelopes WHERE id=?1 AND task_id=?2 AND status='running')
+             AND invocation_kind='tool'
+             AND started_at IS NOT NULL AND terminal_at IS NOT NULL
+           ORDER BY terminal_at DESC,invocation_id DESC LIMIT 10
+         )
+         SELECT terminal_at, status,
+                COALESCE(tool_name=LAG(tool_name) OVER w AND args=LAG(args) OVER w,0)
+         FROM recent WINDOW w AS (ORDER BY terminal_at DESC,invocation_id DESC)
+         ORDER BY terminal_at DESC,invocation_id DESC",
+    )?;
+    let mut rows = stmt.query([run, task])?;
+    let (mut count, mut failures, mut streak, mut longest) = (0, 0, 0, 0);
+    let mut latest = None;
+    while let Some(row) = rows.next()? {
+        if count == 0 {
+            latest = crate::time::parse_rfc3339_millis(&row.get::<_, String>(0)?);
+        }
+        count += 1;
+        failures += i32::from(row.get::<_, String>(1)? == "failed");
+        streak = if row.get::<_, bool>(2)? {
+            streak + 1
+        } else {
+            1
+        };
+        longest = longest.max(streak);
+    }
+    let mut rules = Vec::new();
+    if count >= 8 && longest >= 5 {
+        rules.push("loop_detection");
+    }
+    if count >= 5 && failures >= 4 {
+        rules.push("error_cascade");
+    }
+    // A long command, an active model stream or an outstanding question is not
+    // evidence of a stalled worker. Require a real completed tool sample first.
+    if latest.is_some_and(|t| now.saturating_sub(t) > 90_000) {
+        let last_progress: Option<String> = conn
+            .query_row(
+                "SELECT MAX(t.updated_at, r.updated_at, COALESCE(
+                 (SELECT MAX(updated_at) FROM llm_calls WHERE run_id=r.id),t.updated_at))
+             FROM tasks t JOIN run_envelopes r ON r.task_id=t.id AND t.current_run_id=r.id
+             WHERE t.id=?1 AND r.id=?2 AND t.status='running' AND r.status='running'
+             AND NOT EXISTS(SELECT 1 FROM tool_invocations WHERE run_id=r.id
+                            AND invocation_kind='tool' AND terminal_at IS NULL)
+             AND NOT EXISTS(SELECT 1 FROM llm_calls WHERE run_id=r.id AND status='started')",
+                [task, run],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if last_progress
+            .as_deref()
+            .and_then(crate::time::parse_rfc3339_millis)
+            .is_some_and(|t| now.saturating_sub(t) > 90_000)
+        {
+            rules.push("stall_detection");
+        }
+    }
+    Ok(rules)
+}
+
 /// Logical team policy; its status is an intake switch, not an execution result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,11 +257,14 @@ fn active_capacity(conn: &Connection, team: &str) -> Result<i64, DbError> {
 }
 fn pending_run_work(conn: &Connection, run_id: &str) -> Result<bool, DbError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM team_work_items q LEFT JOIN tasks t ON t.id=q.task_id LEFT JOIN task_dependencies d ON d.parent_task_id=q.parent_task_id AND d.child_task_id=q.task_id WHERE q.parent_run_id=?1 AND (q.status IN ('queued','claimed') OR (q.status='bound' AND (t.status NOT IN ('succeeded','partial','failed','cancelled') OR d.consumed_result_version IS NULL))))",
+        "SELECT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks t ON t.id=d.child_task_id
+            WHERE t.creator_run_id=?1 AND d.required=1 AND d.lifecycle_policy='attached'
+            AND (t.status NOT IN ('succeeded','partial','failed','cancelled') OR d.consumed_result_version IS NULL))
+         OR EXISTS(SELECT 1 FROM team_work_items q LEFT JOIN tasks t ON t.id=q.task_id LEFT JOIN task_dependencies d ON d.parent_task_id=q.parent_task_id AND d.child_task_id=q.task_id WHERE q.parent_run_id=?1 AND (q.status IN ('queued','claimed') OR (q.status='bound' AND (t.status NOT IN ('succeeded','partial','failed','cancelled') OR d.consumed_result_version IS NULL))))",
         [run_id], |row| row.get(0))?)
 }
 impl Db {
-    /// Unclaimed team work and unconsumed bound results are dependencies of the
+    /// Required children, unclaimed team work and unconsumed results belong to the
     /// original parent Run, even before a queued item has a Task identity.
     pub async fn pending_team_work(&self, run_id: &str) -> Result<bool, DbError> {
         let run_id = run_id.to_owned();
@@ -113,10 +274,22 @@ impl Db {
     /// Atomically close team admission at the root's natural final-answer boundary.
     /// False means an accepted dependency must finish before finalization.
     pub async fn seal_team_dispatch_if_quiescent(&self, run_id: &str) -> Result<bool, DbError> {
+        self.seal_dispatch_after_receipts(run_id, i64::MAX).await
+    }
+
+    /// Seal only if no required work or previously unseen durable receipt raced
+    /// the model response. New team submissions consult this same write fence.
+    pub async fn seal_dispatch_after_receipts(
+        &self,
+        run_id: &str,
+        seen: i64,
+    ) -> Result<bool, DbError> {
         let run_id = run_id.to_owned();
         self.with_writer(move |conn| {
             let tx = conn.transaction()?;
-            if pending_run_work(&tx, &run_id)? {
+            if pending_run_work(&tx, &run_id)? || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE run_id=?1 AND origin='task_result' AND seq_num>?2)",
+                params![&run_id,seen],|row|row.get::<_,bool>(0))? {
                 return Ok(false);
             }
             tx.execute(
@@ -128,17 +301,26 @@ impl Db {
         })
         .await
     }
-    /// Physical worker activity, read from the authoritative ledgers. Token count
-    /// is the sum of reported usage; missing provider usage remains visible in
-    /// the LLM ledger rather than being synthesized here.
-    pub async fn team_worker_activity(&self, task_id: &str) -> Result<(i64, i64), DbError> {
-        let task_id = task_id.to_owned();
+    /// Read the queue, bound task states, counters and warnings in one WAL
+    /// snapshot. A team recreated under another owner cannot inherit a poll.
+    pub async fn team_snapshot(
+        &self,
+        team: &TeamDefinition,
+    ) -> Result<(TeamDefinition, Vec<TeamWorkerSnapshot>), DbError> {
+        let id = team.id.clone();
+        let owner = team.session_id.clone();
         self.with_reader(move |conn| {
-            let tools = conn.query_row("SELECT COUNT(*) FROM tool_invocations WHERE task_id=?1 AND invocation_kind='tool' AND started_at IS NOT NULL", [&task_id], |row| row.get(0))?;
-            let tokens = conn.query_row("SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM llm_calls WHERE task_id=?1", [&task_id], |row| row.get(0))?;
-            Ok((tools, tokens))
-        }).await
+            let tx = conn.transaction()?;
+            let current = definition(&tx, &id)?
+                .filter(|value| value.session_id == owner)
+                .ok_or_else(|| DbError::Conflict("TEAM_OWNER_CHANGED".into()))?;
+            let workers = snapshot_workers(&tx, &current)?;
+            tx.commit()?;
+            Ok((current, workers))
+        })
+        .await
     }
+
     /// Delete only after every claimed or bound worker is durably quiescent.
     pub async fn delete_team_if_quiescent(&self, id: &str) -> Result<(), DbError> {
         let id = id.to_owned();
@@ -402,6 +584,79 @@ mod tests {
         );
         root
     }
+    #[tokio::test]
+    async fn warnings_use_only_the_current_running_attempt_without_exporting_arguments() {
+        let db = Db::open_in_memory().unwrap();
+        let root = parent(&db).await;
+        let task = db
+            .find_runtime_task_by_id(&root.task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let run_id = root.run_id.clone();
+        let task_id = task.id.clone();
+        db.with_writer(move |conn| {
+            conn.execute(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<8)
+                 INSERT INTO tool_invocations(invocation_id,task_id,run_id,tool_use_id,tool_name,status,
+                    input_json,started_at,terminal_at,created_at,updated_at)
+                 SELECT printf('id%d',n),?1,?2,printf('call%d',n),'Read',
+                    CASE WHEN n>4 THEN 'failed' ELSE 'succeeded' END,
+                    CASE WHEN n>3 THEN '42' ELSE printf('%d',n) END,
+                    ?3,?3,?3,?3 FROM seq",
+                params![task_id,run_id,format_rfc3339_micros(now_millis())],
+            )?;
+            let now=now_millis();
+            assert_eq!(worker_rules(conn,&task_id,&run_id,now)?,["loop_detection","error_cascade"]);
+            assert!(worker_rules(conn,&task_id,"other-attempt",now)?.is_empty());
+            assert!(worker_rules(conn,&task_id,&run_id,now+91_000)?.contains(&"stall_detection"));
+            Ok(())
+        }).await.unwrap();
+        let expected = task.clone();
+        db.with_reader(move |conn| {
+            let activity = worker_activity(conn, &expected, now_millis())?;
+            assert_eq!(activity.calls, 8);
+            assert_eq!(activity.anomaly_rules, ["loop_detection", "error_cascade"]);
+            let mut stale = expected;
+            stale.current_run_id = Some(id());
+            assert!(
+                worker_activity(conn, &stale, now_millis())?
+                    .anomaly_rules
+                    .is_empty()
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let task_id = task.id;
+        let run_id = root.run_id;
+        db.with_writer(move |conn| {
+            let future=now_millis()+92_000;
+            let stalled=|conn:&Connection| ->Result<bool,DbError>{
+                Ok(worker_rules(conn,&task_id,&run_id,future)?.contains(&"stall_detection"))
+            };
+            let now=format_rfc3339_micros(now_millis());
+            conn.execute(
+                "INSERT INTO llm_calls(call_id,task_id,run_id,provider,model,started_at,created_at,updated_at)
+                 VALUES('stream',?1,?2,'local','test',?3,?3,?3)", params![task_id,run_id,now])?;
+            assert!(!stalled(conn)?);
+            conn.execute("UPDATE llm_calls SET status='completed', finished_at=?1,updated_at=?1 WHERE call_id='stream'",[&now])?;
+            assert!(stalled(conn)?);
+            conn.execute(
+                "INSERT INTO tool_invocations(invocation_id,task_id,run_id,tool_use_id,tool_name,status,
+                    input_json,started_at,created_at,updated_at)
+                 VALUES('pending',?1,?2,'new','Read','running','{}',?3,?3,?3)",
+                params![task_id,run_id,now])?;
+            assert!(!stalled(conn)?);
+            conn.execute("UPDATE tool_invocations SET status='failed', terminal_at=?1 WHERE invocation_id='pending'",[&now])?;
+            assert!(stalled(conn)?);
+            conn.execute("UPDATE tasks SET status='waitingInteraction' WHERE id=?1",[&task_id])?;
+            assert!(!stalled(conn)?);
+            Ok(())
+        }).await.unwrap();
+    }
+
     async fn child(
         db: &Db,
         parent: &CreateTaskWithRunOutcome,

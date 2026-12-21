@@ -1,16 +1,9 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import {
-  waitForAppReady,
-  navigateToAPOSTab,
   injectSwarmData,
-  injectAnomalyData,
   injectChangeImpactData,
   injectActivityData,
   injectFeatureFlags,
-  toggleDetailsPanel,
-  clearAllStoreData,
-  takeTestScreenshot,
-  waitForStoreUpdate,
 } from './helpers/apos2-helpers';
 import {
   createSwarmState,
@@ -18,9 +11,28 @@ import {
   createChangeImpactState,
   createFullPhase2Scenario,
   createPhase2Flags,
-  createWorkerState,
-  createFileChangeData,
 } from './helpers/apos2-data-factory';
+
+// The fixture owns HTTP + WS. No request may reach a running user's backend.
+test.beforeEach(async ({ page }) => {
+  await page.route(url => url.pathname.startsWith('/api/'), route => {
+    const path = new URL(route.request().url()).pathname;
+    return route.fulfill({ json: path === '/api/sessions' ? { sessions: [], hasMore: false }
+      : path === '/api/skills' ? [] : {} });
+  });
+  await page.routeWebSocket(/\/ws(?:\?|$)/, () => {});
+  await page.goto('/');
+  await expect(page.getByRole('combobox', { name: '侧栏面板' })).toBeVisible();
+});
+
+async function navigateToAPOSTab(page: Page) {
+  await page.getByRole('combobox', { name: '侧栏面板' }).selectOption('apos');
+  await expect(page.locator('summary').filter({ hasText: 'Agent Pipeline' })).toBeVisible();
+}
+
+async function takeTestScreenshot(page: Page, id: string, step: string) {
+  await test.info().attach(`${id}-${step}`, { body: await page.screenshot(), contentType: 'image/png' });
+}
 
 // ═══════════════════════════════════════════════════════════════════
 // 类型转换辅助（E2E 运行时 Vite 解析模块，standalone tsc 兼容）
@@ -44,8 +56,6 @@ const impact = (s: ReturnType<typeof createChangeImpactState>) => ({
 
 test.describe('APOS Phase 2 - Integration Tests (TC-APOS2-047~050)', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/');
-    await waitForAppReady(page);
     await injectFeatureFlags(page, flags(createPhase2Flags()));
     await navigateToAPOSTab(page);
   });
@@ -65,12 +75,17 @@ test.describe('APOS Phase 2 - Integration Tests (TC-APOS2-047~050)', () => {
     // Step 2: 通过 page.evaluate 直接调用 dispatch 模拟 WebSocket 推送 verify_progress
     await page.evaluate(async () => {
       const mod = await import('/src/api/dispatch.ts');
-      const { dispatch } = mod;
+      const { dispatch, markSessionBound } = mod;
+      const { useSessionStore } = await import('/src/store/sessionStore.ts');
+      const { runtimeEnvelope } = await import('/src/test/runtimeEnvelope.ts');
+      useSessionStore.setState({ sessionId: 'integration-047' });
+      markSessionBound('integration-047');
 
       // 模拟逐文件推送（3 个文件）
       const files = ['src/App.tsx', 'src/utils/helper.ts', 'src/api/client.ts'];
       for (let i = 0; i < files.length; i++) {
         dispatch({
+          ...runtimeEnvelope({ sessionId: 'integration-047' }),
           type: 'verify_progress',
           ts: Date.now() + i,
           operationId: 'op-integration-047',
@@ -102,121 +117,55 @@ test.describe('APOS Phase 2 - Integration Tests (TC-APOS2-047~050)', () => {
   // ──────────────────────────────────────────────────────────────────────
   // TC-APOS2-048: Worker abort API 调用与状态更新
   // ──────────────────────────────────────────────────────────────────────
-  test('TC-APOS2-048: Worker abort API 调用与状态更新', async ({ page }) => {
-    const SWARM_ID = 'swarm-abort-048';
-    const WORKER_ID = 'worker-001';
+  const abortTarget = {
+    sessionId: '7c4ed377-4791-42eb-a125-5834ed0e3594',
+    swarmId: 'team-048', workerId: 'worker-048',
+    runId: '9a307724-b182-45dc-8c28-5ff14efaf80f',
+  };
+  const accepted = { ...abortTarget, status: 'cancelled', cancelRequested: true,
+    cleanupStatus: 'confirmed', auditRecorded: true };
 
-    // Step 1: 注入 Swarm 数据（含 WORKING 状态 Worker）
-    const workingWorker = createWorkerState('WORKING', {
-      workerId: WORKER_ID,
-      currentTask: 'Implementing abort test feature',
-      progressPercent: 60,
-      totalSteps: 10,
-      completedSteps: 6,
-    });
-
-    await injectSwarmData(page, {
-      swarms: [{
-        swarmId: SWARM_ID,
-        teamName: 'test-abort-team',
-        phase: 'RUNNING',
-        activeWorkers: 1,
-        totalWorkers: 1,
-        completedTasks: 0,
-        totalTasks: 1,
-        workers: { [WORKER_ID]: workingWorker },
-      }] as any,
-      activeSwarmId: SWARM_ID,
-      panelVisible: true,
-    });
-
-    // Step 2: 注入 Anomaly 数据
-    const anomaly = createAnomalyEvent('loop_detection', {
-      swarmId: SWARM_ID,
-      workerId: WORKER_ID,
-      workerName: 'TestWorker-Abort',
-    });
-    await page.evaluate(async (anomalyData) => {
-      const store = (window as any).__anomalyStore__;
-      store.setState({
-        cooldownMap: new Map(),
-        activeAnomalies: [anomalyData],
-        resolvedHistory: [],
+  for (const [label, status, json, message] of [
+    ['禁止跨会话中止', 403, {}, '当前会话无权中止'],
+    ['目标不存在', 404, {}, '不存在'],
+    ['运行已变化', 409, {}, '运行状态已变化'],
+    ['审计未确认', 503, { code: 'WORKER_ABORT_AUDIT_UNCONFIRMED' }, '审计未确认'],
+    ['缺少回执', 200, {}, '中止回执缺失'],
+    ['运行标识不匹配', 200, { ...accepted, runId: 'different' }, '不匹配'],
+    ['资源清理未确认', 200, { ...accepted, cleanupStatus: 'unconfirmed' }, '清理未确认'],
+    ['中止并确认清理', 200, accepted, '已中止。'],
+  ] as const) {
+    test(`TC-APOS2-048: ${label}`, async ({ page }) => {
+      const { swarmId, workerId } = abortTarget;
+      await page.evaluate(async ({ target, anomaly }) => {
+        const { useSessionStore } = await import('/src/store/sessionStore.ts');
+        const { useAnomalyStore } = await import('/src/store/anomalyStore.ts');
+        useSessionStore.setState({ sessionId: target.sessionId });
+        useAnomalyStore.getState().addAnomaly({ ...anomaly, ...target });
+      }, { target: abortTarget, anomaly: createAnomalyEvent('loop_detection') });
+      const path = `/api/swarm/${swarmId}/worker/${workerId}/abort`;
+      let posts = 0;
+      await page.route('**' + path, route => {
+        posts++;
+        return route.fulfill({ status, json });
       });
-    }, anomaly);
-    await page.waitForTimeout(300);
-
-    // Step 3: 验证 anomalyStore 确认有活跃异常
-    const preState = await page.evaluate(async () => {
-      const store = (window as any).__anomalyStore__;
-      return {
-        activeCount: store.getState().activeAnomalies.length,
-        workerName: store.getState().activeAnomalies[0]?.workerName,
-      };
-    });
-    expect(preState.activeCount).toBe(1);
-    expect(preState.workerName).toBe('TestWorker-Abort');
-
-    // Step 4: 设置路由拦截（在 fetch 之前）
-    let interceptedRequest: { url: string; body: any } | null = null;
-    await page.route(`**/api/swarm/${SWARM_ID}/worker/${WORKER_ID}/abort`, async (route) => {
-      const request = route.request();
-      interceptedRequest = {
-        url: request.url(),
-        body: JSON.parse(request.postData() || '{}'),
-      };
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          workerId: WORKER_ID,
-          status: 'aborted',
-          message: `Worker aborted: user_abort`,
-        }),
-      });
-    });
-
-    // Step 5: 通过 page.evaluate 直接模拟 handleAbort 的完整逻辑
-    // （绕过 Zustand+immer setState 不触发 React 重渲染的问题）
-    const fetchResult = await page.evaluate(async ({ swarmId, workerId }) => {
-      const resp = await fetch(`/api/swarm/${swarmId}/worker/${workerId}/abort`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason: 'user_abort', triggeredBy: 'anomaly_alert', sessionId: 'test-session-id' }),
-      });
-      const data = await resp.json();
-      // 调用 resolveAnomaly 将异常从 active 移到 resolved
-      const store = (window as any).__anomalyStore__;
-      const activeAnomaly = store.getState().activeAnomalies[0];
-      if (activeAnomaly) {
-        store.getState().resolveAnomaly(activeAnomaly.id);
+      await page.locator('summary').filter({ hasText: 'Agent Pipeline' }).click();
+      const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: '异常告警' }) }).last();
+      const abort = panel.getByRole('button', { name: '中止 Worker' });
+      await abort.click();
+      if (json === accepted) {
+        await expect(panel.getByRole('status')).toContainText(message);
+        await expect(panel.getByText('当前会话暂无告警')).toBeVisible();
+        await expect(abort).toHaveCount(0);
+      } else {
+        await expect(panel.getByRole('alert')).toContainText(message);
+        await expect(panel.getByRole('status')).toHaveCount(0);
+        await expect(panel.getByText('当前会话暂无告警')).toHaveCount(0);
+        await expect(abort).toBeVisible();
       }
-      return { status: resp.status, data };
-    }, { swarmId: SWARM_ID, workerId: WORKER_ID });
-
-    // Step 6: 验证请求被拦截且参数正确
-    expect(fetchResult.status).toBe(200);
-    expect(fetchResult.data.status).toBe('aborted');
-    expect(interceptedRequest).not.toBeNull();
-    expect(interceptedRequest!.url).toContain(`/api/swarm/${SWARM_ID}/worker/${WORKER_ID}/abort`);
-    expect(interceptedRequest!.body.reason).toBe('user_abort');
-    expect(interceptedRequest!.body.triggeredBy).toBe('anomaly_alert');
-    expect(interceptedRequest!.body.sessionId).toBeDefined();
-
-    // Step 7: 验证 anomalyStore 状态更新 — anomaly 已从 active 移到 resolved
-    await page.waitForTimeout(300);
-    const resolvedState = await page.evaluate(async () => {
-      const store = (window as any).__anomalyStore__;
-      return {
-        activeCount: store.getState().activeAnomalies.length,
-        resolvedCount: store.getState().resolvedHistory.length,
-      };
+      expect(posts).toBe(1);
     });
-    expect(resolvedState.activeCount).toBe(0);
-    expect(resolvedState.resolvedCount).toBe(1);
-
-    await takeTestScreenshot(page, 'TC-APOS2-048', '01-abort-completed');
-  });
+  }
 
   // ──────────────────────────────────────────────────────────────────────
   // TC-APOS2-049: Phase 1 与 Phase 2 组件共存
@@ -404,7 +353,15 @@ test.describe('APOS Phase 2 - Integration Tests (TC-APOS2-047~050)', () => {
     await injectSwarmData(page, swarms(scenario.swarm));
 
     // 注入 Anomaly 数据
-    await injectAnomalyData(page, scenario.anomalies);
+    await page.evaluate(async ({ active, resolved, swarmId }) => {
+      const { useAnomalyStore } = await import('/src/store/anomalyStore.ts');
+      if (!swarmId) throw new Error('Missing swarm fixture');
+      const scoped = (row: typeof active[number]) => ({
+        ...row, swarmId, sessionId: 'default', runId: 'run-' + row.workerId,
+      });
+      useAnomalyStore.setState({ activeAnomalies: active.map(scoped), resolvedHistory: resolved.map(scoped) });
+    }, { active: scenario.anomalies.activeAnomalies, resolved: scenario.anomalies.resolvedHistory,
+      swarmId: scenario.swarm.activeSwarmId });
 
     await page.waitForTimeout(800);
 
@@ -446,37 +403,10 @@ test.describe('APOS Phase 2 - Integration Tests (TC-APOS2-047~050)', () => {
     await takeTestScreenshot(page, 'TC-APOS2-050', '02-pipeline-verified');
 
     // Step 4: 验证 AnomalyAlertPanel 展示活跃异常
-    const anomalyTitle = page.locator('h2').filter({ hasText: 'Anomaly Alerts' });
-    await expect(anomalyTitle).toBeVisible({ timeout: 5000 });
-
-    // 确认 anomalyStore 状态并重新注入（确保组件挂载后 store 有数据）
-    await injectAnomalyData(page, scenario.anomalies);
-    await page.waitForTimeout(800);
-
-    // 验证异常数量 badge（2 个活跃异常）
-    // 用 store API 直接验证数据状态（避免 CSS 选择器与 Tailwind JIT 的兼容性问题）
-    const anomalyBadgeState = await page.evaluate(async () => {
-      const store = (window as any).__anomalyStore__;
-      const state = store.getState();
-      return {
-        activeCount: state.activeAnomalies.length,
-        resolvedCount: state.resolvedHistory.length,
-      };
-    });
-    expect(anomalyBadgeState.activeCount).toBe(2);
-    expect(anomalyBadgeState.resolvedCount).toBe(1);
-
-    // 验证异常条目内容（通过 store 验证，避免组件重渲染时序问题）
-    const anomalyEntries = await page.evaluate(async () => {
-      const store = (window as any).__anomalyStore__;
-      const state = store.getState();
-      return state.activeAnomalies.map((a: any) => ({ workerName: a.workerName, ruleId: a.ruleId }));
-    });
-    expect(anomalyEntries).toHaveLength(2);
-    expect(anomalyEntries[0].workerName).toBe('CodeWriter');
-    expect(anomalyEntries[0].ruleId).toBe('loop_detection');
-    expect(anomalyEntries[1].workerName).toBe('TestRunner');
-    expect(anomalyEntries[1].ruleId).toBe('stall_detection');
+    const alerts = page.locator('section').filter({ has: page.getByRole('heading', { name: '异常告警' }) }).last();
+    await expect(alerts.getByRole('button', { name: '中止 Worker' })).toHaveCount(2);
+    await expect(alerts.getByText(/CodeWriter · 重复操作/)).toBeVisible();
+    await expect(alerts.getByText(/TestRunner · 进度停滞/)).toBeVisible();
 
     await takeTestScreenshot(page, 'TC-APOS2-050', '03-anomaly-verified');
 
@@ -513,7 +443,7 @@ test.describe('APOS Phase 2 - Integration Tests (TC-APOS2-047~050)', () => {
 
     // Anomaly Store 验证
     const anomalyStoreState = await page.evaluate(async () => {
-      const store = (window as any).__anomalyStore__;
+      const { useAnomalyStore: store } = await import('/src/store/anomalyStore.ts');
       const state = store.getState();
       return {
         activeCount: state.activeAnomalies.length,
@@ -543,8 +473,6 @@ test.describe('APOS Phase 2 - Integration Tests (TC-APOS2-047~050)', () => {
 
 test.describe('APOS Phase 2 - Push Notifications (TC-APOS2-025~028)', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/');
-    await waitForAppReady(page);
     await injectFeatureFlags(page, flags(createPhase2Flags()));
     await navigateToAPOSTab(page);
   });
@@ -595,10 +523,12 @@ test.describe('APOS Phase 2 - Push Notifications (TC-APOS2-025~028)', () => {
       workerName: 'NotifyWorker',
     });
     await page.evaluate(async (anomaly) => {
-      const store = (window as any).__anomalyStore__;
+      const { useAnomalyStore: store } = await import('/src/store/anomalyStore.ts');
       // 确保无冷却期
       store.setState({ cooldownMap: new Map() });
-      store.getState().addAnomaly(anomaly);
+      const { useSessionStore } = await import('/src/store/sessionStore.ts');
+      useSessionStore.setState({ sessionId: 'notify' });
+      store.getState().addAnomaly({ ...anomaly, sessionId: 'notify', runId: 'notify-run' });
     }, anomalyData);
     await page.waitForTimeout(500);
 
@@ -626,7 +556,7 @@ test.describe('APOS Phase 2 - Push Notifications (TC-APOS2-025~028)', () => {
     await page.evaluate(async () => {
       const mod = await import('/src/store/notificationStore.ts');
       (mod as any).useNotificationStore.setState({ notifications: [] });
-      const anomalyStore = (window as any).__anomalyStore__;
+      const { useAnomalyStore: anomalyStore } = await import('/src/store/anomalyStore.ts');
       if (anomalyStore) {
         anomalyStore.setState({ activeAnomalies: [], cooldownMap: new Map() });
       }
@@ -639,8 +569,10 @@ test.describe('APOS Phase 2 - Push Notifications (TC-APOS2-025~028)', () => {
       severity: 'critical',
     });
     await page.evaluate(async (anomaly) => {
-      const store = (window as any).__anomalyStore__;
-      store.getState().addAnomaly(anomaly);
+      const { useAnomalyStore: store } = await import('/src/store/anomalyStore.ts');
+      const { useSessionStore } = await import('/src/store/sessionStore.ts');
+      useSessionStore.setState({ sessionId: 'notify' });
+      store.getState().addAnomaly({ ...anomaly, sessionId: 'notify', runId: 'notify-run' });
     }, stallAnomaly);
     await page.waitForTimeout(500);
 
@@ -712,8 +644,6 @@ test.describe('APOS Phase 2 - Push Notifications (TC-APOS2-025~028)', () => {
 
 test.describe('APOS Phase 2 - Phase 1 Regression (TC-APOS2-043~046)', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/');
-    await waitForAppReady(page);
     await injectFeatureFlags(page, flags(createPhase2Flags()));
     await navigateToAPOSTab(page);
   });
@@ -906,8 +836,13 @@ test.describe('APOS Phase 2 - Phase 1 Regression (TC-APOS2-043~046)', () => {
 
     await page.evaluate(async () => {
       const mod = await import('/src/api/dispatch.ts');
-      const { dispatch } = mod;
+      const { dispatch, markSessionBound } = mod;
+      const { useSessionStore } = await import('/src/store/sessionStore.ts');
+      const { runtimeEnvelope } = await import('/src/test/runtimeEnvelope.ts');
+      useSessionStore.setState({ sessionId: 'integration-046' });
+      markSessionBound('integration-046');
       dispatch({
+        ...runtimeEnvelope({ sessionId: 'integration-046' }),
         type: 'verify_progress',
         ts: Date.now(),
         operationId: 'op-regression-046',

@@ -43,7 +43,8 @@ impl Tool for SleepTool {
 
     fn description(&self) -> &'static str {
         "Pause execution for a specified number of seconds (1-300). \
-         Useful for waiting on external processes or rate limiting."
+         Useful for waiting on external processes or rate limiting. \
+         For background Agent results, use TaskOutput with waitMs. Avoid Sleep and file polling."
     }
 
     fn parameters(&self) -> Value {

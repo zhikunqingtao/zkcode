@@ -220,11 +220,8 @@ impl ApprovalPort for ExplicitConfigurationApproval {
 }
 struct ScopeSink(Arc<ToolRegistry>);
 impl McpToolSink for ScopeSink {
-    fn register_dynamic(&self, tool: Arc<dyn Tool>) {
-        self.0.register_dynamic(tool);
-    }
-    fn unregister_by_prefix(&self, prefix: &str) {
-        self.0.unregister_by_prefix(prefix);
+    fn replace_server_tools(&self, server_id: &str, tools: Vec<Arc<dyn Tool>>) -> bool {
+        self.0.replace_mcp_server_tools(server_id, tools)
     }
 }
 struct McpRunScope {

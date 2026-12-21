@@ -189,7 +189,7 @@ export function MobileBottomSheet({
   const activity = liveActivity ?? activityProp;
   const assessment = liveAssessment ?? assessmentProp;
 
-  const signal = activity?.insight?.signal ?? 'auto_approve';
+  const signal = activity?.insight?.signal;
 
   const header = (
     <div className="flex items-center justify-between px-4 pb-3 border-b border-hairline">
@@ -197,7 +197,7 @@ export function MobileBottomSheet({
         <h3 className="text-t1 truncate text-base font-semibold">
           {activity ? activity.summary : '状态详情'}
         </h3>
-        {activity && <SignalBadge signal={signal} size="sm" />}
+        {signal && <SignalBadge signal={signal} size="sm" />}
       </div>
       <button
         onClick={onClose}
@@ -223,10 +223,6 @@ export function MobileBottomSheet({
           ) : (
             <><X size={14} /> 已拒绝 ✗</>
           )}
-        </span>
-      ) : activity.insight?.signal === 'auto_approve' ? (
-        <span className="inline-flex items-center gap-1 px-4 min-h-[44px] text-[13px] font-medium rounded-xl bg-sunken2 text-t3">
-          <Check size={14} /> 已自动放行
         </span>
       ) : (
         <>

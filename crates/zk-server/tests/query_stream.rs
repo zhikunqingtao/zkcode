@@ -60,17 +60,17 @@ impl ChatProvider for Provider {
     }
 }
 
-struct Fixture {
+struct Fixture<P = Provider> {
     path: PathBuf,
     base: String,
     db: Db,
     session: String,
-    provider: Arc<Provider>,
+    provider: Arc<P>,
     interactions: Arc<zk_server::interaction::DurableInteractionService>,
     server: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for Fixture {
+impl<P> Drop for Fixture<P> {
     fn drop(&mut self) {
         self.server.abort();
         let _ = std::fs::remove_dir_all(&self.path);
@@ -87,8 +87,24 @@ impl Fixture {
     }
 
     async fn with_provider(provider: Arc<Provider>, mode: zk_authz::model::PermissionMode) -> Self {
+        let mut models = vec![MODEL.into()];
+        if let Some((_, model)) = provider.route {
+            models.push(model.into());
+        }
+        Self::start(provider, mode, models).await
+    }
+}
+
+impl<P: ChatProvider + 'static> Fixture<P> {
+    async fn start(
+        provider: Arc<P>,
+        mode: zk_authz::model::PermissionMode,
+        models: Vec<String>,
+    ) -> Self {
         let path = std::env::temp_dir().join(format!("zk-query-stream-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
+        // Match workspace registration (macOS /var is an alias of /private/var).
+        let path = path.canonicalize().unwrap();
         let db = Db::open(path.join("query.sqlite")).unwrap();
         let mut config = Config::test_config();
         config.default_model = MODEL.into();
@@ -97,10 +113,6 @@ impl Fixture {
         config.snapshot_dir = Some(path.join("snapshots"));
         config.mcp_registry_path = path.join("mcp.json");
         let mut registry = ProviderRegistry::new();
-        let mut models = vec![MODEL.into()];
-        if let Some((_, model)) = provider.route {
-            models.push(model.into());
-        }
         registry.register(provider.provider_name(), provider.clone(), models);
         let state =
             AppState::new(db.clone(), config).with_providers(registry.with_default_model(MODEL));
@@ -150,6 +162,616 @@ impl Fixture {
     }
 }
 
+async fn merge_for_handoff(fixture: &Fixture, summary: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use zk_db::{MessageRole, NewMessage, SessionMergeRequest, StoredBlock};
+
+    let db = &fixture.db;
+    let other = db
+        .create_session(MODEL, fixture.path.to_str().unwrap())
+        .await
+        .unwrap();
+    db.append_message(
+        &other.id,
+        NewMessage {
+            meta: None,
+            role: MessageRole::User,
+            content: vec![StoredBlock::Text {
+                text: "acceptance-id TQ-8531".into(),
+            }],
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let merge = db
+        .start_session_merge(
+            "handoff-live".into(),
+            SessionMergeRequest {
+                source_session_ids: vec![fixture.session.clone(), other.id.clone()],
+                primary_session_id: fixture.session.clone(),
+                title: None,
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+    db.publish_merge_summary(
+        &merge.operation_id,
+        merge.run_epoch,
+        summary.into(),
+        json!({}),
+        format!("{:x}", Sha256::digest(summary)),
+    )
+    .await
+    .unwrap();
+    db.complete_session_merge(&merge.operation_id, merge.run_epoch)
+        .await
+        .unwrap();
+    db.delete_session(&other.id).await.unwrap();
+    merge.target_session_id
+}
+
+fn finish(finish_reason: FinishReason) -> ProviderEvent {
+    ProviderEvent::Finish {
+        finish_reason,
+        usage: Some(Usage {
+            input_tokens: 5,
+            output_tokens: 2,
+            ..Default::default()
+        }),
+    }
+}
+
+fn answer() -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta {
+            text: "done".into(),
+        },
+        finish(FinishReason::EndTurn),
+    ]
+}
+
+fn tool_request(id: &str, name: &str, input: &Value) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::ToolUseStart {
+            id: id.into(),
+            name: name.into(),
+        },
+        ProviderEvent::ToolInputDelta {
+            id: id.into(),
+            delta: input.to_string(),
+        },
+        finish(FinishReason::ToolUse),
+    ]
+}
+
+#[tokio::test]
+async fn sealed_handoff_reloads_once_per_turn_and_stays_scoped_to_the_merged_session() {
+    let fixture = Fixture::new().await;
+    let summary = "sealed reference in secondary session";
+    let merged = merge_for_handoff(&fixture, summary).await;
+    *fixture.provider.script.lock().unwrap() = Some(
+        [
+            tool_request(
+                "lookup",
+                "HandoffRead",
+                &json!({"action":"search", "query":"acceptance-id"}),
+            ),
+            answer(),
+            answer(),
+        ]
+        .into(),
+    );
+    for session in [&merged, &fixture.session] {
+        let result: Value = fixture
+            .post("/api/query")
+            .json(&json!({
+                "sessionId":session,
+                "prompt":"look up the acceptance number",
+                "tools":["HandoffRead"]
+            }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["result"], "done", "{result}");
+        let stored = fixture
+            .db
+            .latest_agent_checkpoint(result["runId"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.messages.to_string().contains(summary));
+    }
+    let requests = fixture.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[..2] {
+        assert!(!request.system_text().unwrap().contains(summary));
+        let references: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| m.content.contains(summary))
+            .collect();
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].role, zk_llm::Role::User);
+    }
+    let result = requests[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("lookup"))
+        .unwrap();
+    assert_eq!(
+        result.tool_result_is_error(),
+        Some(false),
+        "{}",
+        result.content
+    );
+    assert!(result.content.contains("TQ-8531"), "{}", result.content);
+    assert!(
+        !requests[2]
+            .messages
+            .iter()
+            .any(|m| m.content.contains(summary) || m.content.contains("TQ-8531"))
+    );
+}
+
+async fn two_file_edits() -> Fixture {
+    let fixture = Fixture::with_provider(
+        Arc::new(Provider::default()),
+        zk_authz::model::PermissionMode::AutoApprove,
+    )
+    .await;
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for (index, name) in ["a.txt", "b.txt"].into_iter().enumerate() {
+        std::fs::write(fixture.path.join(name), b"before\r\n").unwrap();
+        let mut read = tool_request(&format!("r{index}"), "Read", &json!({"file_path":name}));
+        read.pop();
+        reads.extend(read);
+        let mut write = if index == 0 {
+            tool_request(
+                "edit-A",
+                "Edit",
+                &json!({"file_path":name,"old_string":"before","new_string":"after"}),
+            )
+        } else {
+            tool_request(
+                "write-B",
+                "Write",
+                &json!({"file_path":name,"content":"changed"}),
+            )
+        };
+        write.pop();
+        writes.extend(write);
+    }
+    reads.push(finish(FinishReason::ToolUse));
+    writes.push(finish(FinishReason::ToolUse));
+    *fixture.provider.script.lock().unwrap() = Some([reads, writes, answer()].into());
+    let result: Value = fixture.post("/api/query")
+        .json(&json!({"sessionId":fixture.session,"prompt":"update two files", "tools":["Read","Edit","Write"]}))
+        .timeout(Duration::from_secs(15)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(result["result"], "done", "{result}");
+    assert_eq!(
+        std::fs::read(fixture.path.join("a.txt")).unwrap(),
+        b"after\r\n"
+    );
+    assert_eq!(
+        std::fs::read(fixture.path.join("b.txt")).unwrap(),
+        b"changed"
+    );
+    fixture
+}
+
+#[tokio::test]
+async fn history_batch_uses_the_assistant_message_for_all_files_and_survives_reopen() {
+    let f = two_file_edits().await;
+    let db = Db::open(f.path.join("query.sqlite")).unwrap();
+    let rows = db.list_file_snapshots(&f.session).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].message_id, rows[1].message_id);
+    let id = rows[0].message_id.as_deref().unwrap();
+    let owner = db.get_message_by_id(id).await.unwrap().unwrap();
+    assert_eq!(owner.role, zk_db::MessageRole::Assistant);
+    assert_eq!(owner.session_id, f.session);
+    let history = zk_engine::FileHistoryService::new(db);
+    let chosen = vec![rows[0].file_path.clone()];
+    let preview = history
+        .preview_rewind(&f.session, id, &chosen)
+        .await
+        .unwrap();
+    assert!(
+        history
+            .confirm_rewind(&f.session, &preview.preview_token)
+            .await
+            .success
+    );
+    assert_eq!(std::fs::read(f.path.join("a.txt")).unwrap(), b"before\r\n");
+    assert_eq!(std::fs::read(f.path.join("b.txt")).unwrap(), b"changed");
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+async fn bind_fixture(fixture: &Fixture) -> Socket {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let mut upgrade = format!("{}/ws", fixture.base.replacen("http://", "ws://", 1))
+        .into_client_request()
+        .unwrap();
+    upgrade
+        .headers_mut()
+        .insert("Origin", "http://127.0.0.1:5273".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+    ws.send(Message::Text(
+        json!({"type":"bind_session", "sessionId":fixture.session,
+        "bindRequestId":"fixture-bind", "bindingEpoch":1, "protocolVersion":4})
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let restored = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(restored.to_text().unwrap().contains("session_restored"));
+    ws
+}
+
+async fn command(ws: &mut Socket, name: &str, args: &str) -> Value {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    ws.send(Message::Text(
+        json!({"type":"slash_command","command":name,"args":args})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Message::Text(frame) = ws.next().await.unwrap().unwrap() {
+                let msg: Value = serde_json::from_str(&frame).unwrap();
+                if matches!(msg["type"].as_str(), Some("command_result" | "error")) {
+                    break msg;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn history_batch_undo_rejects_user_changes_before_any_write_and_keeps_chat() {
+    let f = two_file_edits().await;
+    let mut ws = bind_fixture(&f).await;
+    let panel = command(&mut ws, "rewind", "").await;
+    assert_eq!(panel["data"]["component"], "RewindDialog", "{panel}");
+    assert_eq!(panel["data"]["sessionId"], f.session);
+    for args in ["--help", "a.txt"] {
+        let invalid = command(&mut ws, "undo", args).await;
+        assert_eq!(invalid["code"], "COMMAND_ERROR", "{invalid}");
+        assert!(invalid["message"].as_str().unwrap().contains("/rewind"));
+    }
+    let before =
+        f.db.list_messages(&f.session, None, 100)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages
+            .len();
+    let a = f.path.join("a.txt");
+    let b = f.path.join("b.txt");
+    std::fs::write(&b, "user edit").unwrap();
+    let conflict = command(&mut ws, "undo", "").await;
+    assert!(
+        conflict["code"] == "COMMAND_ERROR"
+            && conflict["message"]
+                .as_str()
+                .unwrap()
+                .contains("REWIND_FILE_CHANGED"),
+        "{conflict:?}"
+    );
+    assert_eq!(std::fs::read(&a).unwrap(), b"after\r\n");
+    assert_eq!(std::fs::read(&b).unwrap(), b"user edit");
+    assert_eq!(f.db.list_file_snapshots(&f.session).await.unwrap().len(), 2);
+    std::fs::write(&b, "changed").unwrap();
+    let result = command(&mut ws, "undo", "").await;
+    assert!(
+        result["type"] == "command_result"
+            && result["output"]
+                .as_str()
+                .unwrap()
+                .contains("restored 2 file"),
+        "{result:?}"
+    );
+    for path in [&a, &b] {
+        assert_eq!(std::fs::read(path).unwrap(), b"before\r\n");
+    }
+    assert_eq!(
+        f.db.list_file_snapshots(&f.session)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|s| s.operation == "rewind")
+            .count(),
+        2
+    );
+    assert_eq!(
+        before,
+        f.db.list_messages(&f.session, None, 100)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages
+            .len()
+    );
+    let again = command(&mut ws, "undo", "").await;
+    assert!(
+        again["output"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing to undo")
+    );
+    assert_eq!(f.provider.calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn external_writes_require_admission_and_only_project_outputs_enter_the_manifest() {
+    use zk_authz::model::PermissionMode;
+    for mode in [PermissionMode::DontAsk, PermissionMode::AutoApprove] {
+        let fixture = Fixture::with_provider(Arc::new(Provider::default()), mode).await;
+        let allowed = mode == PermissionMode::AutoApprove;
+        let external = fixture.path.with_extension("outside.txt");
+        let mut script = std::collections::VecDeque::new();
+        script.push_back(tool_request(
+            "outside",
+            "Write",
+            &json!({"file_path":external,"content":"outside"}),
+        ));
+        if allowed {
+            script.push_back(tool_request(
+                "inside",
+                "Write",
+                &json!({"file_path":"inside.txt","content":"inside"}),
+            ));
+        }
+        script.push_back(answer());
+        *fixture.provider.script.lock().unwrap() = Some(script);
+        let result: Value = fixture
+            .post("/api/query")
+            .json(&json!({
+                "sessionId":fixture.session,
+                "prompt":"write test files",
+                "tools":["Write"]
+            }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if allowed {
+            let written = std::fs::read_to_string(&external).unwrap();
+            std::fs::remove_file(&external).unwrap();
+            assert_eq!(written, "outside");
+        } else {
+            assert!(!external.exists());
+        }
+        assert_eq!(result["result"], "done", "{mode:?} {result}");
+        let manifest = fixture
+            .db
+            .find_artifact_manifest_by_run(result["runId"].as_str().unwrap())
+            .await
+            .unwrap();
+        if allowed {
+            let manifest = manifest.expect("only the workspace file is a project artifact");
+            assert_eq!(manifest.entries.len(), 1);
+            assert_eq!(manifest.entries[0].tool_use_id, "inside");
+            assert_eq!(
+                std::fs::read_to_string(fixture.path.join("inside.txt")).unwrap(),
+                "inside"
+            );
+        } else {
+            assert!(manifest.is_none());
+        }
+        let requests = fixture.provider.requests.lock().unwrap();
+        let receipt = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("outside"))
+            .unwrap();
+        assert_eq!(
+            receipt.tool_result_is_error(),
+            Some(!allowed),
+            "{}",
+            receipt.content
+        );
+    }
+}
+
+async fn reject_first_context(
+    captured: Arc<Mutex<Vec<Value>>>,
+) -> (zk_llm::OpenAiCompatProvider, tokio::task::JoinHandle<()>) {
+    use axum::response::IntoResponse;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            let mut log = captured.lock().unwrap();
+            log.push(body["messages"].clone());
+            if log.len() == 1 {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({
+                        "error":{"message":"maximum context length exceeded: too many tokens"}
+                    })),
+                )
+                    .into_response();
+            }
+            let chunk = json!({
+                "choices":[{"index":0,"delta":{"content":"resumed"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":23,"completion_tokens":7}
+            });
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response()
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = zk_llm::OpenAiCompatProvider::with_client(
+        zk_llm::ProviderConfig::new(
+            "bailian",
+            url,
+            zk_llm::ApiKey::new("local-only"),
+            MODEL,
+            vec![MODEL.into()],
+        ),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    );
+    (provider, server)
+}
+
+#[tokio::test]
+async fn context_rejection_retries_smaller_history_without_fabricating_usage() {
+    use zk_db::model::{MessageRole, NewMessage, StoredBlock};
+
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let (provider, server) = reject_first_context(attempts.clone()).await;
+    let fixture = Fixture::start(
+        Arc::new(provider),
+        zk_authz::model::PermissionMode::DontAsk,
+        vec![MODEL.into()],
+    )
+    .await;
+    for i in 0..10 {
+        let user = i % 2 == 0;
+        fixture
+            .db
+            .append_message(
+                &fixture.session,
+                NewMessage {
+                    role: if user {
+                        MessageRole::User
+                    } else {
+                        MessageRole::Assistant
+                    },
+                    content: vec![StoredBlock::Text {
+                        text: if user {
+                            format!("requirement-{i}")
+                        } else {
+                            "old response ".repeat(700)
+                        },
+                    }],
+                    meta: None,
+                    stop_reason: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let result: Value = fixture
+        .post("/api/query")
+        .json(&fixture.body(&uuid::Uuid::new_v4().to_string()))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(result["result"], "resumed", "{result}");
+    assert_eq!(result["usageComplete"], false);
+    let rejected = fixture
+        .db
+        .with_reader(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM llm_calls WHERE http_status=400
+            AND error_code='PROVIDER_CONTEXT_REJECTED' AND status='failed' AND usage_complete=0
+            AND input_tokens IS NULL AND cost_nanos_usd IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(rejected, 1);
+    let log = attempts.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert!(log[1].to_string().len() < log[0].to_string().len());
+    for i in (0..10).step_by(2) {
+        assert!(
+            log[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "user"
+                    && message["content"] == format!("requirement-{i}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn query_uses_current_model_aliases_for_validation_dispatch_and_session_storage() {
+    let provider = Arc::new(Provider {
+        route: Some(("zhipu", "glm-5.4")),
+        ..Provider::default()
+    });
+    let fixture = Fixture::with_provider(provider, zk_authz::model::PermissionMode::DontAsk).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let put = client
+        .put(format!("{}/api/config", fixture.base))
+        .header("origin", "http://127.0.0.1:5273")
+        .json(&json!({"modelAliases":{"light":"glm-5.4"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), reqwest::StatusCode::OK);
+    fixture.provider.release.notify_one();
+    let response = fixture
+        .post("/api/query")
+        .json(&json!({
+            "sessionId":fixture.session, "model":"light", "prompt":"hello",
+            "tools":[], "thinking":"disabled", "effort":"max"
+        }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let result = response.json::<Value>().await.unwrap();
+    assert_eq!(result["stopReason"], "end_turn", "{result}");
+    assert_eq!(
+        fixture
+            .db
+            .get_session(&fixture.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .model,
+        "glm-5.4"
+    );
+    let requests = fixture.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, "glm-5.4");
+    assert_eq!(requests[0].thinking, zk_llm::ThinkingMode::Enabled);
+}
+
 #[tokio::test]
 async fn query_applies_mandatory_thinking_before_mutating_the_session() {
     for (route, model, unsupported, supported) in [
@@ -158,6 +780,27 @@ async fn query_applies_mandatory_thinking_before_mutating_the_session() {
         ("kimi-code", "kimi-for-coding", "low", Some("max")),
         ("moonshot", "kimi-k3.1-pro", "medium", Some("low")),
         ("kimi-code", "k3.1-pro", "medium", Some("high")),
+        ("openai", "gpt-6.3-astra", "xhigh", Some("max")),
+        ("minimax", "MiniMax-M4", "low", Some("max")),
+        (
+            "minimax-token-plan",
+            "minimax-plan/MiniMax-M4",
+            "low",
+            Some("max"),
+        ),
+        ("zhipu", "glm-5.4", "low", Some("max")),
+        (
+            "dashscope-token-plan",
+            "bailian/glm-5.4",
+            "low",
+            Some("max"),
+        ),
+        (
+            "openrouter",
+            "openrouter/anthropic/claude-fable-5.2",
+            "low",
+            Some("max"),
+        ),
         ("deepseek", "deepseek-v4-pro", "max", None),
         ("custom", "k3.1-pro-highspeed", "max", None),
     ] {
@@ -275,30 +918,9 @@ async fn restore_cancellation_storage(db: &Db) {
 
 #[tokio::test]
 async fn cancellation_outage_keeps_sse_alive_and_delivers_nonterminal_notice_without_outbox() {
-    use futures::SinkExt;
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    use tokio_tungstenite::tungstenite::Message;
     let fixture = Fixture::new().await;
-    let mut upgrade = format!("{}/ws", fixture.base.replacen("http://", "ws://", 1))
-        .into_client_request()
-        .unwrap();
-    upgrade
-        .headers_mut()
-        .insert("Origin", "http://127.0.0.1:5273".parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
-    ws.send(Message::Text(
-        json!({"type":"bind_session", "sessionId":fixture.session,
-        "bindRequestId":"cancel-outage-bind", "bindingEpoch":1, "protocolVersion":4})
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
-    let restored = tokio::time::timeout(Duration::from_secs(5), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(restored.to_text().unwrap().contains("session_restored"));
+    let mut ws = bind_fixture(&fixture).await;
     let request = uuid::Uuid::new_v4().to_string();
     let response = fixture
         .post("/api/query/stream")
@@ -442,6 +1064,89 @@ async fn cancellation_outage_sync_returns_pending_identity_and_keeps_original_ow
     .await
     .unwrap();
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn interrupted_generation_retains_correlated_attempt_evidence_after_reopen() {
+    let fixture = Fixture::new().await;
+    *fixture.provider.script.lock().unwrap() = Some(
+        [vec![
+            ProviderEvent::TextDelta {
+                text: "private-reply".into(),
+            },
+            ProviderEvent::Error {
+                error: ProviderError::Stream {
+                    code: "INTERRUPTED_CHAT_STREAM".into(),
+                    message: "private-upstream-detail".into(),
+                },
+            },
+        ]]
+        .into(),
+    );
+    let result: Value = fixture
+        .post("/api/query")
+        .json(&json!({"sessionId":fixture.session, "prompt":"private-prompt", "tools":[]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run = result["runId"].as_str().unwrap();
+    let reopened = Db::open(fixture.path.join("query.sqlite")).unwrap();
+    let report = reopened.find_task_diagnostic(run).await.unwrap().unwrap();
+    assert_eq!(report.llm_calls.len(), 1);
+    let attempt = &report.llm_calls[0];
+    assert_eq!(attempt.status, "failed");
+    assert_eq!(
+        attempt.error_code.as_deref(),
+        Some("INTERRUPTED_CHAT_STREAM")
+    );
+    assert!(!attempt.usage_complete);
+    assert!(
+        attempt.transport.is_none(),
+        "no HTTP transport in this fixture"
+    );
+    let route: Value = serde_json::from_str(attempt.route.as_ref().unwrap()).unwrap();
+    let request = route["requestId"].as_str().unwrap();
+    assert_ne!(request, attempt.call_id);
+    let log = fixture.path.join(".zk/observability-events.jsonl");
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let raw = std::fs::read_to_string(&log).unwrap_or_default();
+            if raw.ends_with('\n') {
+                let events: Vec<Value> = raw
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .filter(|v| v["domain"] == "llm" && v["runId"] == run)
+                    .collect();
+                if events.iter().any(|v| v["outcome"] == "error") {
+                    break events;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("request end recorded");
+    assert_eq!(events.len(), 3);
+    assert!(
+        events
+            .iter()
+            .all(|v| v["attributes"]["requestId"] == request)
+    );
+    assert_eq!(events[0]["outcome"], "started");
+    assert_eq!(events[1]["action"], "first_token");
+    assert!(events[1]["durationMs"].as_u64().unwrap() <= events[2]["durationMs"].as_u64().unwrap());
+    assert_eq!(
+        events[2]["attributes"]["errorCode"],
+        "MODEL_RESPONSE_INTERRUPTED"
+    );
+    assert!(
+        !serde_json::to_string(&(report, events))
+            .unwrap()
+            .contains("private-")
+    );
 }
 
 #[tokio::test]

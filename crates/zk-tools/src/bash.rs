@@ -25,7 +25,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde_json::json;
 
-use crate::input::{failure, optional_usize, required_str, truncate_chars};
+use crate::input::{failure, optional_usize, required_str};
 use crate::process::{ProcessOutcome, TIMEOUT_EXIT_CODE, run_shell};
 use crate::tool::{MAX_TOOL_TIMEOUT, Tool, ToolContext, ToolOutput};
 
@@ -64,9 +64,6 @@ pub const BASH_MAX_TIMEOUT_MS: u64 = 600_000;
 
 /// 输出预览字符上限（旧 `MAX_OUTPUT_CHARS = 30_000`）。
 pub const BASH_MAX_OUTPUT_CHARS: usize = 30_000;
-
-/// 输出截断标记（旧超限提示逐字）。
-const OUTPUT_TRUNCATED: &str = "\n[Output truncated]";
 
 /// shell 命令执行工具（名 `Bash`）。
 #[derive(Clone, Copy, Debug, Default)]
@@ -156,6 +153,19 @@ impl Tool for BashTool {
         }
         let level = BASH_BLACKLIST.check_command(command).level;
         level == BlockLevel::HighRiskAsk || level == BlockLevel::AbsoluteDeny
+    }
+
+    fn stops_batch(&self, output: &ToolOutput) -> bool {
+        output.is_error
+            && output
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("structuredResult"))
+                .is_some_and(|r| {
+                    r.get("exitCode").is_some()
+                        || r["effectState"] == "UNKNOWN"
+                        || r["code"] == "BASH_SPAWN_FAILED"
+                })
     }
 
     fn produces_declared_artifacts(&self) -> bool {
@@ -252,7 +262,7 @@ async fn run(input: serde_json::Value, ctx: ToolContext) -> ToolOutput {
             }
             declared_outputs::seal(declared, finish(&outcome, timeout_ms))
         }
-        Err(error) => failure("BASH_SPAWN_FAILED", format!("{command}: {error}")),
+        Err(error) => spawn_failure(error),
     }
 }
 
@@ -312,8 +322,14 @@ async fn run_memory(
             }
             declared_outputs::seal(declared, output)
         }
-        Err(error) => failure("BASH_SPAWN_FAILED", error.to_string()),
+        Err(error) => spawn_failure(error),
     }
+}
+
+fn spawn_failure(error: impl std::fmt::Display) -> ToolOutput {
+    let mut output = failure("BASH_SPAWN_FAILED", error.to_string());
+    output.metadata = Some(json!({"structuredResult":{"code":"BASH_SPAWN_FAILED"}}));
+    output
 }
 
 fn authorized_cwd_matches(ctx: &ToolContext, cwd: &std::path::Path) -> bool {
@@ -326,10 +342,7 @@ fn authorized_cwd_matches(ctx: &ToolContext, cwd: &std::path::Path) -> bool {
 /// 结果组装（合并规则 + 30 000 字符预览 + `Exit code:` 前缀）。
 fn finish(outcome: &ProcessOutcome, timeout_ms: u64) -> ToolOutput {
     let merged = merge(&outcome.stdout, &outcome.stderr);
-    let (mut body, char_truncated) = truncate_chars(merged, BASH_MAX_OUTPUT_CHARS);
-    if char_truncated || outcome.truncated {
-        body.push_str(OUTPUT_TRUNCATED);
-    }
+    let (body, char_truncated) = crate::process::preview(merged, BASH_MAX_OUTPUT_CHARS);
     let content = if !outcome.termination_confirmed {
         format!(
             "PROCESS_TERMINATION_UNCONFIRMED: command effects are unknown; inspect before retrying\n{body}"
@@ -580,13 +593,15 @@ mod tests {
     async fn truncates_large_output_at_preview_cap() {
         let output = BashTool
             .execute(
-                json!({ "command": "for i in $(seq 1 5000); do echo 0123456789; done" }),
+                json!({ "command": "echo START; for i in $(seq 1 5000); do echo 0123456789; done; echo END >&2" }),
                 ctx(),
             )
             .await;
         assert!(!output.is_error, "{}", output.content);
-        assert!(output.content.ends_with(OUTPUT_TRUNCATED));
-        assert!(output.content.chars().count() <= BASH_MAX_OUTPUT_CHARS + OUTPUT_TRUNCATED.len());
+        assert!(output.content.starts_with("START\n"));
+        assert!(output.content.ends_with("END\n"));
+        assert!(output.content.contains("chars omitted"));
+        assert!(output.content.chars().count() <= BASH_MAX_OUTPUT_CHARS);
         let metadata = output.metadata.expect("metadata");
         assert_eq!(metadata["structuredResult"]["truncated"], true);
     }

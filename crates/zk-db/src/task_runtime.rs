@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::Db;
 use crate::error::DbError;
-use crate::model::{StoredBlock, parse_blocks};
+use crate::model::StoredBlock;
 use crate::task_budget::{
     parse_execution_budget, reserve_child_budget_in_current_write,
     settle_task_budget_in_current_write,
@@ -257,13 +257,33 @@ fn require_uuid_v4(id: &str, field: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut output = String::with_capacity(64);
     for byte in digest {
         let _ = write!(output, "{byte:02x}");
     }
     output
+}
+
+/// Check the original parent attempt without loading either task's prompt or config.
+fn attached_parent_stopped(conn: &Connection, task_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM tasks child
+           WHERE child.id=?1 AND child.lifecycle_policy='attached' AND child.parent_task_id IS NOT NULL
+             AND NOT EXISTS(
+               SELECT 1 FROM tasks parent JOIN run_envelopes run
+                 ON run.id=parent.current_run_id AND run.task_id=parent.id
+               WHERE parent.id=child.parent_task_id AND run.id=child.creator_run_id
+                 AND parent.status IN ('queued','running','waitingDependencies','waitingInteraction')
+                 AND run.status IN ('queued','running','waitingDependencies','waitingInteraction')
+                 AND run.requested_exit_reason IS NULL
+             )
+         )",
+        [task_id],
+        |row| row.get(0),
+    )?)
 }
 
 impl Db {
@@ -433,6 +453,10 @@ impl Db {
         {
             return Err(DbError::Invalid("TASK_LIFECYCLE_INVALID".to_owned()));
         }
+        // Lifetime, immediate waiting and final delivery are independent.
+        let service = request.task_type == "shell" && config["temporaryService"] == true;
+        let required = lifecycle == "attached" && !service;
+        let wait_now = required && config["waitMode"] != "background";
         let requested_budget = parse_execution_budget(&request.execution_config_json)?;
         let mut request = request.clone();
         self.with_writer(move |conn| {
@@ -681,13 +705,13 @@ impl Db {
                     "INSERT INTO task_dependencies
                         (parent_task_id,child_task_id,lifecycle_policy,required,created_at,updated_at)
                      VALUES(?1,?2,?4,?5,?3,?3)",
-                    params![parent_task_id, request.task_id, now, lifecycle, i64::from(lifecycle == "attached")],
+                    params![parent_task_id, request.task_id, now, lifecycle, i64::from(required)],
                 )?;
 
                 let (parent_status, parent_run_status) = parent_execution_state
                     .as_ref()
                     .ok_or_else(|| DbError::Invalid("TASK_PARENT_STATE_MISSING".to_owned()))?;
-                if lifecycle == "attached" && parent_status != "waitingDependencies" {
+                if wait_now && parent_status != "waitingDependencies" {
                     let parent_run_id = request
                         .parent_run_id
                         .as_deref()
@@ -856,6 +880,13 @@ impl Db {
         .await
     }
 
+    /// Observe the same parent ownership rule used by the admission transaction.
+    pub async fn attached_parent_stopped(&self, task_id: &str) -> Result<bool, DbError> {
+        let task_id = task_id.to_owned();
+        self.with_reader(move |conn| attached_parent_stopped(conn, &task_id))
+            .await
+    }
+
     /// Atomically claims a queued Task and its queued current Run for execution.
     /// Neither row is changed when either half of the ownership/status CAS fails.
     pub async fn claim_task_run_cas(
@@ -868,48 +899,65 @@ impl Db {
         let run_id = run_id.to_owned();
         self.with_writer(move |connection| {
             let tx = connection.transaction()?;
-            let now = format_rfc3339_micros(now_millis());
-            let task_updated = tx.execute(
-                "UPDATE tasks SET status='running',reason=NULL,updated_at=?1,version=version+1
-                 WHERE id=?2 AND current_run_id=?3 AND version=?4 AND status='queued'",
-                params![now, task_id, run_id, expected_task_version],
-            )?;
-            if task_updated != 1 {
-                let current: Option<(i64, String)> = tx
-                    .query_row(
-                        "SELECT version,status FROM tasks WHERE id=?1",
-                        params![task_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                return Ok(match current {
-                    None => CasOutcome::NotFound,
-                    Some((version, _)) if version != expected_task_version => {
-                        CasOutcome::VersionConflict
-                    }
-                    Some(_) => CasOutcome::InvalidTransition,
-                });
+            let outcome = claim_queued_run(&tx, &task_id, &run_id, expected_task_version)?;
+            if outcome == CasOutcome::Applied {
+                tx.commit()?;
             }
-            let run_updated = tx.execute(
-                "UPDATE run_envelopes SET status='running',updated_at=?1,version=version+1
-                 WHERE id=?2 AND task_id=?3 AND status='queued'",
-                params![now, run_id, task_id],
-            )?;
-            if run_updated != 1 {
-                return Ok(CasOutcome::InvalidTransition);
-            }
-            crate::run::append_event_in_current_write(
-                &tx,
-                &run_id,
-                "task_claimed",
-                None,
-                &serde_json::json!({"taskId": task_id, "status": "running"}),
-            )?;
-            tx.commit()?;
-            Ok(CasOutcome::Applied)
+            Ok(outcome)
         })
         .await
     }
+}
+
+/// Only an applied claim may commit. Any other outcome rolls back both
+/// halves of the CAS and, during recovery, the entire new attempt.
+pub(crate) fn claim_queued_run(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    run_id: &str,
+    expected_task_version: i64,
+) -> Result<CasOutcome, DbError> {
+    let now = format_rfc3339_micros(now_millis());
+    let task_updated = tx.execute(
+        "UPDATE tasks SET status='running',reason=NULL,updated_at=?1,version=version+1
+         WHERE id=?2 AND current_run_id=?3 AND version=?4 AND status='queued'",
+        params![now, task_id, run_id, expected_task_version],
+    )?;
+    if task_updated != 1 {
+        let current: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT version,status FROM tasks WHERE id=?1",
+                params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        return Ok(match current {
+            None => CasOutcome::NotFound,
+            Some((version, _)) if version != expected_task_version => CasOutcome::VersionConflict,
+            Some(_) => CasOutcome::InvalidTransition,
+        });
+    }
+    // The task CAS holds the writer lock. A concurrent parent stop must
+    // precede this check or follow both updates, never slip between them.
+    if attached_parent_stopped(tx, task_id)? {
+        return Ok(CasOutcome::InvalidTransition);
+    }
+    let run_updated = tx.execute(
+        "UPDATE run_envelopes SET status='running',updated_at=?1,version=version+1
+         WHERE id=?2 AND task_id=?3 AND status='queued'",
+        params![now, run_id, task_id],
+    )?;
+    if run_updated != 1 {
+        return Ok(CasOutcome::InvalidTransition);
+    }
+    crate::run::append_event_in_current_write(
+        tx,
+        run_id,
+        "task_claimed",
+        None,
+        &serde_json::json!({"taskId": task_id, "status": "running"}),
+    )?;
+    Ok(CasOutcome::Applied)
 }
 
 #[cfg(test)]
@@ -999,6 +1047,58 @@ mod tests {
         })
         .await
         .expect("parent state");
+    }
+
+    #[tokio::test]
+    async fn queued_claim_rechecks_attached_parent_inside_the_write() {
+        let db = Db::open_in_memory().unwrap();
+        let session = db
+            .create_session("m", "/tmp/zk-task-runtime")
+            .await
+            .unwrap();
+        let root = db
+            .create_task_with_run(&root_request(&session.id))
+            .await
+            .unwrap();
+        let attached = db
+            .create_task_with_run(&child_request(&session.id, &root))
+            .await
+            .unwrap();
+        let mut request = child_request(&session.id, &root);
+        request.creator_tool_use_id = Some("detached".to_owned());
+        request.execution_config_json =
+            r#"{"lifecycle":"detached","isolation":"readOnly"}"#.to_owned();
+        let detached = db.create_task_with_run(&request).await.unwrap();
+        set_parent_execution_state(&db, &root.task.id, &root.run_id, TaskStatus::Cancelling).await;
+
+        assert_eq!(
+            db.claim_task_run_cas(&attached.task.id, &attached.run_id, attached.task.version)
+                .await
+                .unwrap(),
+            CasOutcome::InvalidTransition
+        );
+        assert_eq!(
+            db.find_runtime_task_by_id(&attached.task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Queued
+        );
+        assert_eq!(
+            db.find_run_by_id(&attached.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "queued"
+        );
+        assert_eq!(
+            db.claim_task_run_cas(&detached.task.id, &detached.run_id, detached.task.version)
+                .await
+                .unwrap(),
+            CasOutcome::Applied
+        );
     }
 
     async fn commit_complete_child(db: &Db, child: &CreateTaskWithRunOutcome, content: &str) {
@@ -1818,7 +1918,8 @@ mod tests {
             .create_task_with_run(&child_request(&session.id, &root))
             .await
             .expect("remaining budget admits one child");
-        assert_eq!(child.task.cost_budget_nanos_usd, Some(2_000));
+        // 10,000 less 7,500 spent and 2,000 reserved for the parent.
+        assert_eq!(child.task.cost_budget_nanos_usd, Some(500));
         assert_eq!(
             db.claim_task_run_cas(&child.task.id, &child.run_id, child.task.version)
                 .await
@@ -1884,8 +1985,8 @@ mod tests {
             .expect("root budget")
             .expect("root exists");
         assert!(budget.usage_complete);
-        assert_eq!(budget.reserved_cost_nanos_usd, 2_000);
-        assert_eq!(budget.consumed_cost_nanos_usd, 500);
+        assert_eq!(budget.reserved_cost_nanos_usd, 500);
+        assert_eq!(budget.consumed_cost_nanos_usd, 2_000);
         let exhausted = db
             .start_llm_call_with_budget(
                 &NewLlmCall {
@@ -2162,6 +2263,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_result_crosses_only_one_model_boundary_before_final_seal() {
+        let db = Db::open_in_memory().unwrap();
+        let session = db.create_session("m", "/tmp/async").await.unwrap();
+        let root = db
+            .create_task_with_run(&root_request(&session.id))
+            .await
+            .unwrap();
+        set_parent_execution_state(&db, &root.task.id, &root.run_id, TaskStatus::Running).await;
+        let mut req = child_request(&session.id, &root);
+        req.execution_config_json = r#"{"waitMode":"background"}"#.into();
+        let child = db.create_task_with_run(&req).await.unwrap();
+        assert_eq!(
+            db.find_runtime_task_by_id(&root.task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Running
+        );
+        assert!(
+            !db.seal_dispatch_after_receipts(&root.run_id, -1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.collect_child_results(&root.run_id, -1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        commit_complete_child(&db, &child, "background result").await;
+        assert!(
+            !db.seal_dispatch_after_receipts(&root.run_id, -1)
+                .await
+                .unwrap()
+        );
+        let receipts = db.collect_child_results(&root.run_id, -1).await.unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].meta.as_ref().unwrap()["taskResult"], true);
+        let seq = receipts[0].seq_num;
+        assert!(
+            db.collect_child_results(&root.run_id, seq)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !db.seal_dispatch_after_receipts(&root.run_id, seq - 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.seal_dispatch_after_receipts(&root.run_id, seq)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_parent_wakes_after_terminal_child_while_background_work_remains() {
+        let db = Db::open_in_memory().unwrap();
+        let (session, _lease) = db
+            .create_ephemeral_session("m", "/tmp", "DONT_ASK")
+            .await
+            .unwrap();
+        let root = db
+            .create_task_with_run(&root_request(&session))
+            .await
+            .unwrap();
+        set_parent_execution_state(&db, &root.task.id, &root.run_id, TaskStatus::Running).await;
+        let mut req = child_request(&session, &root);
+        req.execution_config_json = r#"{"waitMode":"background"}"#.into();
+        let bg = db.create_task_with_run(&req).await.unwrap();
+        let mut req = child_request(&session, &root);
+        req.creator_tool_use_id = Some("second-call".into());
+        let child = db.create_task_with_run(&req).await.unwrap();
+        commit_complete_child(&db, &child, "terminal").await;
+        let first = db.collect_child_results(&root.run_id, -1).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            db.find_runtime_task_by_id(&root.task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Running
+        );
+        assert!(db.pending_team_work(&root.run_id).await.unwrap());
+        commit_complete_child(&db, &bg, "background").await;
+        let next = db
+            .collect_child_results(&root.run_id, first[0].seq_num)
+            .await
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert!(next[0].visible_text().contains("background"));
+        assert!(
+            db.seal_dispatch_after_receipts(&root.run_id, next[0].seq_num)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn task_pages_round_trip_exact_limits_and_unicode_without_confusing_partial() {
+        let db = Db::open_in_memory().unwrap();
+        let session = db.create_session("m", "/tmp/pages").await.unwrap();
+        for len in [
+            INLINE_RESULT_LIMIT - 1,
+            INLINE_RESULT_LIMIT,
+            INLINE_RESULT_LIMIT + 1,
+            102_400,
+            1_048_576,
+            RESULT_HARD_LIMIT,
+        ] {
+            let root = db
+                .create_task_with_run(&root_request(&session.id))
+                .await
+                .unwrap();
+            let unit = "🦀汉";
+            let text = unit.repeat(len / unit.len()) + &"x".repeat(len % unit.len());
+            commit_complete_child(&db, &root, &text).await;
+            let page = db
+                .read_task_result(&root.task.id, None, 0, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.content, "🦀");
+            assert_eq!(page.next_cursor, Some(4));
+            assert!(
+                db.read_task_result(&root.task.id, None, 1, 80)
+                    .await
+                    .is_err()
+            );
+            let mut pos = 0;
+            loop {
+                let page = db
+                    .read_task_result(&root.task.id, Some(1), pos, INLINE_RESULT_LIMIT)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!page.partial);
+                assert_eq!(page.content, text[pos..pos + page.content.len()]);
+                pos += page.content.len();
+                if page.next_cursor.is_none() {
+                    break;
+                }
+                assert_eq!(page.next_cursor, Some(pos));
+            }
+            assert_eq!(pos, len);
+        }
+    }
+
+    #[tokio::test]
     async fn result_blob_paging_receipt_and_inbox_form_a_durable_closed_loop() {
         let db = Db::open_in_memory().expect("db");
         let session = db
@@ -2251,14 +2505,16 @@ mod tests {
         assert!(latest.content.len() <= INLINE_RESULT_LIMIT);
 
         let receipt = db
-            .insert_task_result_receipt(&root.task.id, &child.task.id, 1, "child done")
+            .ingest_task_result_at_safe_boundary(&root.task.id, &child.task.id, 1, "child done")
             .await
-            .expect("receipt");
+            .expect("receipt")
+            .expect("created");
         assert!(receipt.created);
         let replay = db
-            .insert_task_result_receipt(&root.task.id, &child.task.id, 1, "ignored replay")
+            .ingest_task_result_at_safe_boundary(&root.task.id, &child.task.id, 1, "ignored replay")
             .await
-            .expect("receipt replay");
+            .expect("receipt replay")
+            .expect("existing");
         assert!(!replay.created);
         assert_eq!(replay.message_id, receipt.message_id);
 
@@ -3347,12 +3603,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn engineering_receipt_does_not_require_assistant_pair_but_must_be_terminal() {
+        for engineering in [false, true] {
+            let db = Db::open_in_memory().unwrap();
+            let session = db
+                .create_session("m", "/tmp/verify-boundary")
+                .await
+                .unwrap();
+            let root = db
+                .create_task_with_run(&root_request(&session.id))
+                .await
+                .unwrap();
+            let child = db
+                .create_task_with_run(&child_request(&session.id, &root))
+                .await
+                .unwrap();
+            let invocation = NewToolInvocation {
+                invocation_id: id(),
+                task_id: root.task.id.clone(),
+                run_id: root.run_id.clone(),
+                tool_use_id: "verify-lookalike".into(),
+                tool_name: "Bash".into(),
+                input_json: Some("{}".into()),
+                side_effect_class: "read".into(),
+                directory_generation: Some(1),
+                connection_generation: None,
+            };
+            if engineering {
+                db.create_engineering_invocation(&invocation).await.unwrap();
+            } else {
+                db.create_tool_invocation(&invocation).await.unwrap();
+            }
+            db.transition_tool_invocation_cas(
+                &invocation.invocation_id,
+                0,
+                ToolInvocationStatus::Running,
+                Some("{}"),
+                None,
+                None,
+                CleanupStatus::Pending,
+            )
+            .await
+            .unwrap();
+            set_parent_execution_state(
+                &db,
+                &root.task.id,
+                &root.run_id,
+                TaskStatus::WaitingDependencies,
+            )
+            .await;
+            commit_complete_child(&db, &child, "child").await;
+            let consume = || {
+                db.ingest_task_result_at_safe_boundary(&root.task.id, &child.task.id, 1, "child")
+            };
+            assert!(consume().await.unwrap().is_none());
+            db.transition_tool_invocation_cas(
+                &invocation.invocation_id,
+                1,
+                ToolInvocationStatus::Succeeded,
+                Some("{}"),
+                Some("evidenceBlob:test"),
+                None,
+                CleanupStatus::Confirmed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(consume().await.unwrap().is_some(), engineering);
+            db.with_writer(|conn| {
+                assert!(conn.execute("UPDATE tool_invocations SET invocation_origin=CASE invocation_origin WHEN 'engineering' THEN 'conversation' ELSE 'engineering' END",[]).is_err());
+                Ok(())
+            }).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn safe_boundary_orders_tool_result_before_child_result_message() {
         let db = Db::open_in_memory().expect("db");
         let session = db
             .create_session("m", "/tmp/result-order")
             .await
             .expect("session");
+        let previous = db
+            .create_task_with_run(&root_request(&session.id))
+            .await
+            .unwrap();
         let root = db
             .create_task_with_run(&root_request(&session.id))
             .await
@@ -3366,43 +3700,54 @@ mod tests {
             .creator_tool_use_id
             .clone()
             .expect("creator tool");
-        // A provider may reuse tool-use IDs across physical Runs. A prior result in the
-        // same Session must not satisfy the current invocation's pairing boundary.
-        db.append_message(
+        // The previous Run finishes late, after the new Run has already
+        // emitted a tool use with the same provider ID in this session.
+        let owner = |attempt: &CreateTaskWithRunOutcome, origin: &str| MessageAttribution {
+            task_id: Some(attempt.task.id.clone()),
+            run_id: Some(attempt.run_id.clone()),
+            origin: origin.to_owned(),
+            source_task_id: None,
+        };
+        for attempt in [&previous, &root] {
+            db.append_attributed_message(
+                &session.id,
+                NewMessage {
+                    meta: None,
+                    role: MessageRole::Assistant,
+                    content: vec![StoredBlock::ToolUse {
+                        id: tool_use_id.clone(),
+                        name: "Agent".to_owned(),
+                        input: serde_json::json!({"prompt":"child"}),
+                    }],
+                    stop_reason: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                owner(attempt, "conversation"),
+            )
+            .await
+            .expect("tool use message");
+        }
+        let result = |text: &str| NewMessage {
+            meta: None,
+            role: MessageRole::User,
+            content: vec![StoredBlock::ToolResult {
+                tool_use_id: tool_use_id.clone(),
+                content: text.to_owned(),
+                is_error: false,
+                metadata: None,
+            }],
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        db.append_attributed_message(
             &session.id,
-            NewMessage {
-                meta: None,
-                role: MessageRole::User,
-                content: vec![StoredBlock::ToolResult {
-                    tool_use_id: tool_use_id.clone(),
-                    content: "stale result from a prior run".to_owned(),
-                    is_error: false,
-                    metadata: None,
-                }],
-                stop_reason: None,
-                input_tokens: 0,
-                output_tokens: 0,
-            },
+            result("stale result from a prior run"),
+            owner(&previous, "tool_result"),
         )
         .await
         .expect("stale tool result message");
-        db.append_message(
-            &session.id,
-            NewMessage {
-                meta: None,
-                role: MessageRole::Assistant,
-                content: vec![StoredBlock::ToolUse {
-                    id: tool_use_id.clone(),
-                    name: "Agent".to_owned(),
-                    input: serde_json::json!({"prompt":"child"}),
-                }],
-                stop_reason: None,
-                input_tokens: 0,
-                output_tokens: 0,
-            },
-        )
-        .await
-        .expect("tool use message");
         let invocation_id = id();
         db.create_tool_invocation(&NewToolInvocation {
             invocation_id: invocation_id.clone(),
@@ -3466,21 +3811,10 @@ mod tests {
                 .expect("stale result must not satisfy the current invocation")
                 .is_none()
         );
-        db.append_message(
+        db.append_attributed_message(
             &session.id,
-            NewMessage {
-                meta: None,
-                role: MessageRole::User,
-                content: vec![StoredBlock::ToolResult {
-                    tool_use_id: tool_use_id.clone(),
-                    content: "Agent completed".to_owned(),
-                    is_error: false,
-                    metadata: None,
-                }],
-                stop_reason: None,
-                input_tokens: 0,
-                output_tokens: 0,
-            },
+            result("Agent completed"),
+            owner(&root, "tool_result"),
         )
         .await
         .expect("current tool result message");
@@ -3496,8 +3830,9 @@ mod tests {
             .with_conn_blocking(move |connection| {
                 let tool_use_seq: i64 = connection.query_row(
                     "SELECT message.seq_num FROM messages message,json_each(message.content_json) block
-                     WHERE message.session_id=?1 AND json_extract(block.value,'$.type')='tool_use'",
-                    params![session_id],
+                     WHERE message.session_id=?1 AND message.run_id=?2
+                       AND json_extract(block.value,'$.type')='tool_use'",
+                    params![session_id, root.run_id],
                     |row| row.get(0),
                 )?;
                 let tool_result_seq: i64 = connection.query_row(
@@ -3564,6 +3899,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let history = db.get_session(&session.id).await.unwrap().unwrap();
+        let record = history
+            .messages
+            .iter()
+            .find(|row| row.id == receipt.message_id)
+            .unwrap();
+        assert_eq!(record.meta.as_ref().unwrap()["taskResult"], true);
         let projected: String = db
             .with_conn_blocking(move |conn| {
                 conn.query_row(
@@ -3594,6 +3936,215 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!replay.created);
+    }
+
+    #[tokio::test]
+    async fn family_receipts_survive_reopen_and_keep_the_creating_attempt() -> Result<(), DbError> {
+        use crate::family_receipts::{consume, plan};
+        let directory = std::env::temp_dir().join(format!("zk-family-{}", id()));
+        let path = directory.join("runtime.db");
+        let db = Db::open(&path)?;
+        let session = db.create_session("m", "/tmp/family").await?.id;
+        let root = db.create_task_with_run(&root_request(&session)).await?;
+        let mut children = Vec::new();
+        for (index, body) in [
+            "<pending & safe>".to_owned(),
+            "测".repeat(24000),
+            "second pending".to_owned(),
+            "seen".to_owned(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut request = child_request(&session, &root);
+            request.creator_tool_use_id = Some(format!("agent-{index}"));
+            let child = db.create_task_with_run(&request).await?;
+            commit_complete_child(&db, &child, body).await;
+            children.push(child.task.id);
+        }
+        for (index, summary) in [
+            (3, "seen".to_owned()),
+            (
+                1,
+                format!(
+                    "{}\n[result summary truncated; use TaskOutput]",
+                    "测".repeat(1365)
+                ),
+            ),
+        ] {
+            assert!(
+                db.ingest_task_result_at_safe_boundary(
+                    &root.task.id,
+                    &children[index],
+                    1,
+                    &summary
+                )
+                .await?
+                .unwrap()
+                .created
+            );
+        }
+        drop(db);
+
+        let db = Db::open(&path)?;
+        db.reconcile_runtime_after_restart().await?;
+        let parent = root.task.id.clone();
+        let creator = root.run_id.clone();
+        db.with_writer(move |conn| {
+            // Every malformed relation excludes the entire family.
+            for sql in [
+                "UPDATE task_result_blobs SET payload=zeroblob(byte_len)",
+                "UPDATE task_dependencies SET consumed_result_version=NULL",
+                "UPDATE task_result_receipts SET result_sha256=lower(hex(randomblob(32)))",
+                "UPDATE messages SET content_json='[]' WHERE origin='task_result'",
+                "UPDATE messages SET source_task_id=NULL WHERE origin='task_result'",
+                "INSERT INTO messages(id,session_id,role,content_json,run_id,origin,created_at,seq_num)
+                 SELECT 'orphan',session_id,'user','[]',run_id,'task_result',created_at,999
+                 FROM messages WHERE origin='task_result' LIMIT 1",
+                "UPDATE messages SET content_json='[]' WHERE role='assistant'",
+                "UPDATE messages SET origin='runtime' WHERE role='assistant'",
+                "UPDATE messages SET source_task_id=task_id WHERE role='assistant'",
+                "UPDATE run_envelopes SET parent_run_id=NULL WHERE parent_run_id IS NOT NULL",
+                "UPDATE tasks SET lifecycle_policy='detached' WHERE parent_task_id IS NOT NULL",
+                "DELETE FROM task_dependencies WHERE consumed_result_version IS NULL",
+            ] {
+                let tx = conn.transaction()?;
+                assert!(tx.execute(sql, [])? > 0);
+                assert!(plan(&tx, &parent, &creator)?.is_none(), "{sql}");
+            }
+            for fail in [true, false] {
+                let tx = conn.transaction()?;
+                let receipts = plan(&tx, &parent, &creator)?.expect("complete family");
+                assert_eq!(
+                    receipts.iter().map(|r| &r.task_id).collect::<Vec<_>>(),
+                    [&children[3], &children[1], &children[0], &children[2]]
+                );
+                assert!(receipts[2].text.contains("&lt;pending &amp; safe&gt;"));
+                tx.execute(
+                    "INSERT INTO run_envelopes (id,task_id,session_id,attempt,startup_epoch,status,model,started_at,created_at,updated_at)
+                     SELECT 'takeover',task_id,session_id,attempt+1,startup_epoch+1,'queued',model,started_at,created_at,updated_at
+                     FROM run_envelopes WHERE id=?1",
+                    [&creator],
+                )?;
+                let proof = serde_json::json!({
+                    "familyTakeover": true,
+                    "recoveryProof": {
+                        "taskId": parent,
+                        "runId": "takeover",
+                        "sessionId": root.transcript_session_id,
+                        "recoveredFromRunId": creator,
+                        "startupEpoch": 2,
+                    }
+                });
+                tx.execute(
+                    "INSERT INTO agent_checkpoints(id,run_id,session_id,agent_id,seq,messages_json,created_at)
+                     SELECT 'copy',id,session_id,task_id,0,?1,created_at FROM run_envelopes WHERE id='takeover'",
+                    [proof.to_string()],
+                )?;
+                if fail {
+                    tx.execute_batch(
+                        "CREATE TRIGGER reject_last_receipt BEFORE INSERT ON task_result_receipts
+                         WHEN (SELECT COUNT(*) FROM task_result_receipts)=3 BEGIN
+                          SELECT RAISE(ABORT,'simulated partial delivery failure'); END;",
+                    )?;
+                    assert!(consume(&tx, &parent, "takeover", &receipts).is_err());
+                    continue;
+                }
+                consume(&tx, &parent, "takeover", &receipts)?;
+                let version: i64 = tx.query_row(
+                    "UPDATE tasks SET current_run_id='takeover',status='queued',version=version+1
+                     WHERE id=?1 RETURNING version",
+                    [&parent],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(
+                    claim_queued_run(&tx, &parent, "takeover", version)?,
+                    CasOutcome::Applied
+                );
+                let actual = tx.prepare(
+                    "SELECT run_id,content_json FROM messages WHERE origin='task_result' ORDER BY seq_num"
+                )?
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(actual.len(), 4);
+                for (index, (owner, body)) in actual.iter().enumerate() {
+                    assert_eq!(owner, if index < 2 { &creator } else { "takeover" });
+                    assert_eq!(
+                        serde_json::from_str::<Vec<StoredBlock>>(body)?,
+                        [StoredBlock::Text { text: receipts[index].text.clone() }]
+                    );
+                }
+                tx.commit()?;
+            }
+            Ok(())
+        }).await?;
+        assert_eq!(db.runtime_health_snapshot().await?.recovery_anomalies, 0);
+        db.with_writer(|conn| {
+            conn.execute("DELETE FROM task_dependencies", [])?;
+            Ok(())
+        })
+        .await?;
+        drop(db);
+
+        let db = Db::open(&path)?;
+        assert_eq!(
+            db.reconcile_runtime_after_restart()
+                .await?
+                .dependencies_rebuilt,
+            4
+        );
+        assert_eq!(
+            db.reconcile_runtime_after_restart()
+                .await?
+                .dependencies_rebuilt,
+            0
+        );
+        let restored = db.get_session_runtime_restore(&session).await?.unwrap();
+        let edges = restored.task_dependencies;
+        assert_eq!(edges.len(), 4);
+        // Both pre-crash and newly delivered receipts must survive a session restore.
+        for edge in &edges {
+            assert_eq!(edge.parent_run_id, root.run_id);
+            assert_eq!(edge.consumed_result_version, Some(1));
+            assert_eq!(
+                serde_json::to_value(edge)?["parentTakeoverRunId"],
+                "takeover"
+            );
+        }
+        let health = db.runtime_health_snapshot().await?;
+        assert_eq!(
+            (health.recovery_anomalies, health.unconsumed_child_results),
+            (0, 0)
+        );
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE agent_checkpoints SET messages_json=json_remove(messages_json,'$.familyTakeover')",
+                [],
+            )?;
+            Ok(())
+        }).await?;
+        assert_eq!(
+            db.reconcile_runtime_after_restart()
+                .await?
+                .dependencies_rebuilt,
+            2
+        );
+        assert_eq!(
+            db.runtime_health_snapshot().await?.unconsumed_child_results,
+            2
+        );
+        let edges = db.task_dependencies_for_session(&session).await?;
+        assert_eq!(edges.len(), 4);
+        for edge in edges {
+            assert!(
+                serde_json::to_value(edge)?
+                    .get("parentTakeoverRunId")
+                    .is_none()
+            );
+        }
+        drop(db);
+        std::fs::remove_dir_all(directory).unwrap();
+        Ok(())
     }
 
     #[tokio::test]
@@ -3808,15 +4359,37 @@ pub struct TaskResultReceiptRecord {
     pub created: bool,
 }
 
+/// Project task output without splitting a UTF-8 character. The byte limit
+/// applies to the original content, excluding the truncation notice.
+#[must_use]
+pub fn bounded_result_summary(content: &str, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
+        return content.to_owned();
+    }
+    format!(
+        "{}\n[result summary truncated; use TaskOutput]",
+        &content[..content.floor_char_boundary(max_bytes)]
+    )
+}
+
+impl TaskResultReceiptRecord {
+    /// Live delivery and recovery must produce byte-identical receipt text.
+    #[must_use]
+    pub fn summary(content: &str) -> String {
+        bounded_result_summary(content, 4096)
+    }
+}
+
 // The wrapper identifies trusted receipt metadata; child text must never be able
 // to close it or manufacture a sibling receipt. The original result remains
 // byte-for-byte in task_results and is available through TaskOutput paging.
-fn render_task_result_receipt(
+pub(crate) fn render_task_result_receipt(
     task_id: &str,
     result_version: i64,
     status: &str,
     sha256: &str,
     summary: &str,
+    changes: Option<&serde_json::Value>,
 ) -> String {
     fn escape(value: &str) -> String {
         value
@@ -3826,8 +4399,14 @@ fn render_task_result_receipt(
             .replace('"', "&quot;")
             .replace('\'', "&apos;")
     }
+    let changes = changes.map_or_else(String::new, |value| {
+        format!(
+            "\n<workspace-changes>{}</workspace-changes>",
+            escape(&value.to_string())
+        )
+    });
     format!(
-        "<task-result taskId=\"{}\" resultVersion=\"{result_version}\" status=\"{}\" sha256=\"{}\">\n{}\n</task-result>",
+        "<task-result taskId=\"{}\" resultVersion=\"{result_version}\" status=\"{}\" sha256=\"{}\">\n{}{changes}\n</task-result>",
         escape(task_id),
         escape(status),
         escape(sha256),
@@ -3835,150 +4414,142 @@ fn render_task_result_receipt(
     )
 }
 
+/// Persist the same transcript message and consumption proof for live and
+/// takeover execution. Only the live caller may wake a waiting parent.
+pub(crate) fn append_result_receipt(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    consumer_task_id: &str,
+    parent_run_id: &str,
+    producer_task_id: &str,
+    result_version: i64,
+    result_sha256: &str,
+    text: &str,
+) -> Result<TaskResultReceiptRecord, DbError> {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let receipt_id = uuid::Uuid::new_v4().to_string();
+    let message = crate::message::insert_message_in_current_write(
+        tx,
+        &message_id,
+        session_id,
+        &crate::NewMessage {
+            role: crate::MessageRole::User,
+            content: vec![StoredBlock::Text {
+                text: text.to_owned(),
+            }],
+            meta: None,
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+        &crate::MessageAttribution {
+            task_id: Some(consumer_task_id.to_owned()),
+            run_id: Some(parent_run_id.to_owned()),
+            origin: "task_result".into(),
+            source_task_id: Some(producer_task_id.to_owned()),
+        },
+    )?
+    .ok_or_else(|| DbError::Conflict("TASK_RECEIPT_MESSAGE_COLLISION".into()))?;
+    let now = format_rfc3339_micros(message.created_at);
+    let stored_digest = (crate::content::session_retention(tx, session_id)?
+        == crate::content::ContentRetention::Persistent)
+        .then_some(result_sha256);
+    tx.execute(
+        "INSERT INTO task_result_receipts
+            (receipt_id,consumer_task_id,producer_task_id,result_version,message_id,
+             result_sha256,created_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            receipt_id,
+            consumer_task_id,
+            producer_task_id,
+            result_version,
+            message_id,
+            stored_digest,
+            now
+        ],
+    )?;
+    if tx.execute(
+        "UPDATE task_dependencies SET consumed_result_version=?1,updated_at=?2
+         WHERE parent_task_id=?3 AND child_task_id=?4 AND lifecycle_policy='attached'
+           AND COALESCE(consumed_result_version,0)<?1",
+        params![result_version, now, consumer_task_id, producer_task_id],
+    )? != 1
+    {
+        return Err(DbError::Invalid("TASK_RECEIPT_DEPENDENCY_CONFLICT".into()));
+    }
+    Ok(TaskResultReceiptRecord {
+        receipt_id,
+        consumer_task_id: consumer_task_id.to_owned(),
+        producer_task_id: producer_task_id.to_owned(),
+        result_version,
+        message_id,
+        result_sha256: result_sha256.to_owned(),
+        created_at: now,
+        created: true,
+    })
+}
+
 impl Db {
-    /// Test-only primitive for the result/blob repository test. Production callers must
-    /// use `ingest_task_result_at_safe_boundary`, which also enforces parent execution
-    /// ordering and the single-wakeup invariant.
-    #[cfg(test)]
-    async fn insert_task_result_receipt(
+    /// Consume only terminal, required children of this attempt. Running parents
+    /// invoke this at a provider boundary, never from the child completion future.
+    pub async fn collect_child_results(
         &self,
-        consumer_task_id: &str,
-        producer_task_id: &str,
-        result_version: i64,
-        summary: &str,
-    ) -> Result<TaskResultReceiptRecord, DbError> {
-        let consumer_task_id = consumer_task_id.to_owned();
-        let producer_task_id = producer_task_id.to_owned();
-        let summary = summary.to_owned();
-        self.with_writer(move |conn| {
-            let tx = conn.transaction()?;
-            if let Some(existing) = tx
-                .query_row(
-                    "SELECT receipt_id,consumer_task_id,producer_task_id,result_version,
-                            message_id,result_sha256,created_at
-                     FROM task_result_receipts
-                     WHERE consumer_task_id=?1 AND producer_task_id=?2 AND result_version=?3",
-                    params![consumer_task_id, producer_task_id, result_version],
-                    |row| {
-                        Ok(TaskResultReceiptRecord {
-                            receipt_id: row.get(0)?,
-                            consumer_task_id: row.get(1)?,
-                            producer_task_id: row.get(2)?,
-                            result_version: row.get(3)?,
-                            message_id: row.get(4)?,
-                            result_sha256: result_digest(
-                                &tx,
-                                &row.get::<_, String>(2)?,
-                                row.get(3)?,
-                            )?,
-                            created_at: row.get(6)?,
-                            created: false,
-                        })
-                    },
-                )
-                .optional()?
-            {
-                tx.commit()?;
-                return Ok(existing);
+        run_id: &str,
+        after_seq: i64,
+    ) -> Result<Vec<crate::MessageRecord>, DbError> {
+        let run = run_id.to_owned();
+        let ready = self.with_reader(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT edge.parent_task_id,child.id,r.result_version,child.status
+                 FROM tasks child JOIN task_dependencies edge ON edge.child_task_id=child.id
+                 LEFT JOIN task_results r ON r.task_id=child.id AND r.run_id=child.current_run_id
+                 WHERE child.creator_run_id=?1 AND edge.required=1 AND edge.lifecycle_policy='attached'
+                   AND edge.consumed_result_version IS NULL
+                   AND child.status IN ('succeeded','partial','failed','cancelled','needsAttention')
+                 ORDER BY child.created_at,child.rowid")?;
+            Ok(stmt.query_map([run], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
+                row.get::<_,Option<i64>>(2)?,row.get::<_,String>(3)?)))?
+                .collect::<Result<Vec<_>,_>>()?)
+        }).await?;
+        for (parent, child, version, status) in ready {
+            if status == "needsAttention" {
+                return Err(DbError::Invalid("CHILD_TASK_NEEDS_ATTENTION".into()));
             }
-            let dependency: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM task_dependencies
-                 WHERE parent_task_id=?1 AND child_task_id=?2",
-                params![consumer_task_id, producer_task_id],
-                |row| row.get(0),
-            )?;
-            if dependency != 1 {
-                return Err(DbError::Invalid("TASK_RESULT_NOT_OWNED".to_owned()));
+            let version = version.ok_or_else(|| DbError::Invalid("CHILD_RESULT_MISSING".into()))?;
+            let chunk = self
+                .read_task_result(&child, Some(version), 0, 4096 + 4)
+                .await?
+                .ok_or_else(|| DbError::Invalid("CHILD_RESULT_MISSING".into()))?;
+            let summary = TaskResultReceiptRecord::summary(&chunk.content);
+            self.ingest_result(
+                &parent,
+                &child,
+                version,
+                &summary,
+                Some(run_id.to_owned()),
+                chunk.workspace_changes,
+            )
+            .await?;
+        }
+        let run = run_id.to_owned();
+        self.with_reader(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.id,m.session_id,m.role,m.content_json,m.stop_reason,m.input_tokens,
+                        m.output_tokens,m.created_at,m.seq_num,m.metadata_json,m.origin
+                 FROM messages m JOIN task_result_receipts r ON r.message_id=m.id
+                 JOIN run_envelopes owner ON owner.id=m.run_id AND owner.session_id=m.session_id
+                    AND owner.task_id=r.consumer_task_id AND owner.task_id=m.task_id
+                 WHERE m.run_id=?1 AND m.origin='task_result' AND m.source_task_id=r.producer_task_id
+                    AND m.seq_num>?2 ORDER BY m.seq_num")?;
+            let mut rows = stmt.query(params![run,after_seq])?;
+            let mut messages = Vec::new();
+            while let Some(row) = rows.next()? {
+                messages.push(crate::message::message_from_row(conn,row)?
+                    .ok_or_else(||DbError::Invalid("CHILD_RECEIPT_INVALID".into()))?);
             }
-            let (_, producer_status): (Option<String>, String) = tx
-                .query_row(
-                    "SELECT content_sha256,status FROM task_results
-                     WHERE task_id=?1 AND result_version=?2",
-                    params![producer_task_id, result_version],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| DbError::Invalid("TASK_RESULT_NOT_FOUND".to_owned()))?;
-            let result_sha256 = result_digest(&tx, &producer_task_id, result_version)?;
-            let (session_id, run_id): (String, Option<String>) = tx.query_row(
-                "SELECT session_id,current_run_id FROM tasks WHERE id=?1",
-                params![consumer_task_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let message_id = uuid::Uuid::new_v4().to_string();
-            let receipt_id = uuid::Uuid::new_v4().to_string();
-            let now = format_rfc3339_micros(now_millis());
-            let seq: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(seq_num),0)+1 FROM messages WHERE session_id=?1",
-                params![session_id],
-                |row| row.get(0),
-            )?;
-            let content_json = serde_json::to_string(&vec![StoredBlock::Text {
-                text: render_task_result_receipt(
-                    &producer_task_id,
-                    result_version,
-                    &producer_status,
-                    &result_sha256,
-                    &summary,
-                ),
-            }])?;
-            let content_json = crate::content::store_text(&tx, &session_id, &content_json)?;
-            let stored_digest = (crate::content::session_retention(&tx, &session_id)?
-                == crate::content::ContentRetention::Persistent)
-                .then_some(result_sha256.as_str());
-            tx.execute(
-                "INSERT INTO messages
-                    (id,session_id,role,content_json,input_tokens,output_tokens,task_id,run_id,
-                     origin,source_task_id,created_at,seq_num)
-                 VALUES(?1,?2,'user',?3,0,0,?4,?5,'task_result',?6,?7,?8)",
-                params![
-                    message_id,
-                    session_id,
-                    content_json,
-                    consumer_task_id,
-                    run_id,
-                    producer_task_id,
-                    now,
-                    seq,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO task_result_receipts
-                    (receipt_id,consumer_task_id,producer_task_id,result_version,message_id,
-                     result_sha256,created_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    receipt_id,
-                    consumer_task_id,
-                    producer_task_id,
-                    result_version,
-                    message_id,
-                    stored_digest,
-                    now,
-                ],
-            )?;
-            tx.execute(
-                "UPDATE task_dependencies SET consumed_result_version=?1,updated_at=?2
-                 WHERE parent_task_id=?3 AND child_task_id=?4",
-                params![result_version, now, consumer_task_id, producer_task_id],
-            )?;
-            tx.execute(
-                "UPDATE sessions SET updated_at=?1 WHERE id=?2",
-                params![now, session_id],
-            )?;
-            tx.commit()?;
-            Ok(TaskResultReceiptRecord {
-                receipt_id,
-                consumer_task_id,
-                producer_task_id,
-                result_version,
-                message_id,
-                result_sha256,
-                created_at: now,
-                created: true,
-            })
-        })
-        .await
+            Ok(messages)
+        }).await
     }
 
     /// At the parent execution safe boundary, atomically appends the child result
@@ -3995,6 +4566,28 @@ impl Db {
         producer_task_id: &str,
         result_version: i64,
         summary: &str,
+    ) -> Result<Option<TaskResultReceiptRecord>, DbError> {
+        self.ingest_result(
+            consumer_task_id,
+            producer_task_id,
+            result_version,
+            summary,
+            None,
+            None,
+        )
+        .await
+    }
+
+    // A child resolver can only deliver to a waiting parent. During a live run
+    // the owner explicitly polls between complete model/tool batches.
+    async fn ingest_result(
+        &self,
+        consumer_task_id: &str,
+        producer_task_id: &str,
+        result_version: i64,
+        summary: &str,
+        boundary_run: Option<String>,
+        changes: Option<serde_json::Value>,
     ) -> Result<Option<TaskResultReceiptRecord>, DbError> {
         let consumer_task_id = consumer_task_id.to_owned();
         let producer_task_id = producer_task_id.to_owned();
@@ -4027,17 +4620,19 @@ impl Db {
                 return Ok(Some(existing));
             }
 
-            let parent: Option<(String, Option<String>, String, i64)> = tx
+            let parent: Option<(Option<String>, String, i64)> = tx
                 .query_row(
-                    "SELECT session_id,current_run_id,status,version FROM tasks WHERE id=?1",
+                    "SELECT current_run_id,status,version FROM tasks WHERE id=?1",
                     params![consumer_task_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            let Some((session_id, parent_run_id, parent_status, parent_version)) = parent else {
+            let Some((parent_run_id, parent_status, parent_version)) = parent else {
                 return Err(DbError::Invalid("PARENT_TASK_NOT_FOUND".to_owned()));
             };
-            if parent_status != TaskStatus::WaitingDependencies.as_db() {
+            let waiting = parent_status == TaskStatus::WaitingDependencies.as_db();
+            if boundary_run.as_ref().is_some_and(|run| Some(run) != parent_run_id.as_ref())
+                || !(waiting || (boundary_run.is_some() && parent_status == "running")) {
                 tx.commit()?;
                 return Ok(None);
             }
@@ -4045,12 +4640,28 @@ impl Db {
                 return Err(DbError::Invalid("PARENT_RUN_NOT_FOUND".to_owned()));
             };
 
+            // A parent Task may own a separate internal transcript. Pair tool
+            // results and write the receipt only in its original Run's session.
+            let session_id = crate::task_dependencies::waiting_parent_transcript(
+                &tx, &consumer_task_id, &parent_run_id, &producer_task_id,
+            )?;
+
             // Tool invocations become terminal only after their durable tool_result in the
             // normal execution path. The message check additionally fails closed around
             // denial/error paths that may transition their invocation first.
             let open_invocations: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM tool_invocations
-                 WHERE run_id=?1 AND invocation_kind='tool' AND status IN ('preparing','queued','running')",
+                 WHERE run_id=?1 AND invocation_kind='tool' AND (
+                     status IN ('preparing','queued','running')
+                     OR (invocation_origin='engineering' AND (
+                       cleanup_status NOT IN ('confirmed','notRequired')
+                       OR (status='succeeded' AND output_ref IS NULL)))
+                     OR (invocation_origin='external' AND NOT EXISTS (
+                       SELECT 1 FROM external_tool_requests q
+                       WHERE q.run_id=?1 AND q.tool_use_id=tool_invocations.tool_use_id
+                         AND q.result_message_id IS NOT NULL
+                     ))
+                 )",
                 params![parent_run_id],
                 |row| row.get(0),
             )?;
@@ -4060,17 +4671,23 @@ impl Db {
             }
             let unpaired_invocations: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM tool_invocations invocation
-                 WHERE invocation.run_id=?1 AND invocation.invocation_kind='tool' AND NOT EXISTS(
+                 WHERE invocation.run_id=?1 AND invocation.invocation_kind='tool'
+                   AND invocation.invocation_origin='conversation' AND NOT EXISTS(
                      SELECT 1
                      FROM messages result_message,json_each(CASE WHEN (SELECT content_retention FROM sessions WHERE id=result_message.session_id)='ephemeral' THEN zk_ephemeral_get(result_message.session_id,result_message.content_json) ELSE result_message.content_json END) result_block
                      WHERE result_message.session_id=?2 AND result_message.role='user'
+                       AND result_message.run_id=invocation.run_id AND result_message.task_id=invocation.task_id
+                       AND result_message.origin='tool_result' AND result_message.source_task_id IS NULL
                        AND json_extract(result_block.value,'$.type')='tool_result'
                        AND json_extract(result_block.value,'$.tool_use_id')=invocation.tool_use_id
                        AND result_message.seq_num>(
                            SELECT MAX(use_message.seq_num)
                            FROM messages use_message,json_each(CASE WHEN (SELECT content_retention FROM sessions WHERE id=use_message.session_id)='ephemeral' THEN zk_ephemeral_get(use_message.session_id,use_message.content_json) ELSE use_message.content_json END) use_block
                            WHERE use_message.session_id=?2 AND use_message.role='assistant'
+                             AND use_message.run_id=invocation.run_id AND use_message.task_id=invocation.task_id
+                             AND use_message.origin='conversation' AND use_message.source_task_id IS NULL
                              AND json_extract(use_block.value,'$.type')='tool_use'
+                             AND json_extract(use_block.value,'$.name')=invocation.tool_name
                              AND json_extract(use_block.value,'$.id')=invocation.tool_use_id
                        )
                  )",
@@ -4092,20 +4709,11 @@ impl Db {
                 return Ok(None);
             }
 
-            let dependency: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM task_dependencies
-                 WHERE parent_task_id=?1 AND child_task_id=?2
-                   AND lifecycle_policy='attached'",
-                params![consumer_task_id, producer_task_id],
-                |row| row.get(0),
-            )?;
-            if dependency != 1 {
-                return Err(DbError::Invalid("TASK_RESULT_NOT_OWNED".to_owned()));
-            }
             let (_, producer_status): (Option<String>, String) = tx
                 .query_row(
                     "SELECT content_sha256,status FROM task_results
-                     WHERE task_id=?1 AND result_version=?2",
+                     WHERE task_id=?1 AND result_version=?2
+                       AND run_id=(SELECT current_run_id FROM tasks WHERE id=?1)",
                     params![producer_task_id, result_version],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -4122,73 +4730,40 @@ impl Db {
                 return Err(DbError::Invalid("TASK_RESULT_PRODUCER_NOT_TERMINAL".to_owned()));
             }
 
-            let message_id = uuid::Uuid::new_v4().to_string();
-            let receipt_id = uuid::Uuid::new_v4().to_string();
-            let now = format_rfc3339_micros(now_millis());
-            let seq: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(seq_num),0)+1 FROM messages WHERE session_id=?1",
-                params![session_id],
-                |row| row.get(0),
+            // A synchronous Agent already returned the content in the paired tool
+            // result. Its immutable receipt still identifies version and digest.
+            let already_returned: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks t JOIN tool_invocations i
+                    ON i.run_id=t.creator_run_id AND i.tool_use_id=t.creator_tool_use_id
+                 WHERE t.id=?1 AND i.tool_name IN ('Agent','Skill') AND i.status='succeeded'
+                   AND json_extract(CASE WHEN (SELECT content_retention FROM sessions WHERE id=t.session_id)='ephemeral'
+                       THEN zk_ephemeral_get(t.session_id,t.execution_config_json)
+                       ELSE t.execution_config_json END,'$.waitMode')='terminal')",
+                [&producer_task_id], |r|r.get(0))?;
+            let text = render_task_result_receipt(
+                &producer_task_id, result_version, &producer_status, &result_sha256,
+                if already_returned {"Delivered in the tool result."} else {&summary},
+                if already_returned {None} else {changes.as_ref()},
+            );
+            let receipt=append_result_receipt(
+                &tx,&session_id,&consumer_task_id,&parent_run_id,&producer_task_id,
+                result_version,&result_sha256,&text,
             )?;
-            let content_json = serde_json::to_string(&vec![StoredBlock::Text {
-                text: render_task_result_receipt(
-                    &producer_task_id, result_version, &producer_status, &result_sha256, &summary,
-                ),
-            }])?;
-            let content_json=crate::content::store_text(&tx,&session_id,&content_json)?;
-            let stored_digest=(crate::content::session_retention(&tx,&session_id)?==crate::content::ContentRetention::Persistent).then_some(result_sha256.as_str());
-            tx.execute(
-                "INSERT INTO messages
-                    (id,session_id,role,content_json,input_tokens,output_tokens,task_id,run_id,
-                     origin,source_task_id,created_at,seq_num)
-                 VALUES(?1,?2,'user',?3,0,0,?4,?5,'task_result',?6,?7,?8)",
-                params![
-                    message_id,
-                    session_id,
-                    content_json,
-                    consumer_task_id,
-                    parent_run_id,
-                    producer_task_id,
-                    now,
-                    seq,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO task_result_receipts
-                    (receipt_id,consumer_task_id,producer_task_id,result_version,message_id,
-                     result_sha256,created_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    receipt_id,
-                    consumer_task_id,
-                    producer_task_id,
-                    result_version,
-                    message_id,
-                    stored_digest,
-                    now,
-                ],
-            )?;
-            tx.execute(
-                "UPDATE task_dependencies SET consumed_result_version=?1,updated_at=?2
-                 WHERE parent_task_id=?3 AND child_task_id=?4",
-                params![result_version, now, consumer_task_id, producer_task_id],
-            )?;
-            tx.execute(
-                "UPDATE sessions SET updated_at=?1 WHERE id=?2",
-                params![now, session_id],
-            )?;
-
+            let now=&receipt.created_at;
             let unresolved: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM task_dependencies dependency
                  JOIN tasks child ON child.id=dependency.child_task_id
-                 WHERE dependency.parent_task_id=?1
-                   AND dependency.lifecycle_policy='attached'
+                 WHERE dependency.parent_task_id=?1 AND child.creator_run_id=?2
+                   AND dependency.lifecycle_policy='attached' AND dependency.required=1
+                   AND json_extract(CASE WHEN (SELECT content_retention FROM sessions WHERE id=child.session_id)='ephemeral'
+                       THEN zk_ephemeral_get(child.session_id,child.execution_config_json)
+                       ELSE child.execution_config_json END,'$.waitMode') IS NOT 'background'
                    AND (child.status NOT IN ('succeeded','partial','failed','cancelled')
                         OR dependency.consumed_result_version IS NULL)",
-                params![consumer_task_id],
+                params![consumer_task_id,parent_run_id],
                 |row| row.get(0),
             )?;
-            if unresolved == 0 {
+            if waiting && unresolved == 0 {
                 let task_updated = tx.execute(
                     "UPDATE tasks SET status='running',reason='attachedChildrenResolved',
                         updated_at=?1,version=version+1
@@ -4222,16 +4797,7 @@ impl Db {
                 )?;
             }
             tx.commit()?;
-            Ok(Some(TaskResultReceiptRecord {
-                receipt_id,
-                consumer_task_id,
-                producer_task_id,
-                result_version,
-                message_id,
-                result_sha256,
-                created_at: now,
-                created: true,
-            }))
+            Ok(Some(receipt))
         })
         .await
     }
@@ -4429,8 +4995,8 @@ impl Db {
     }
 
     /// CAS transition scoped to the owning Task.  This is the executor-facing
-    /// form: ownership is checked by the same indexed statement that reads and
-    /// updates the row, so delivery never depends on a bounded inbox listing.
+    /// form: a single transaction checks the target Run and updates the message
+    /// by ID, so delivery never depends on a bounded inbox listing.
     pub async fn mark_task_inbox_message_for_task(
         &self,
         task_id: &str,
@@ -4474,59 +5040,41 @@ impl Db {
         let message_id = message_id.to_owned();
         let rejection_reason = rejection_reason.map(str::to_owned);
         self.with_writer(move |conn| {
-            let exists: Option<String> = if let Some(task_id) = task_id.as_deref() {
-                conn.query_row(
-                    "SELECT status FROM task_inbox_messages
-                     WHERE message_id=?1 AND task_id=?2",
-                    params![message_id, task_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-            } else {
-                conn.query_row(
-                    "SELECT status FROM task_inbox_messages WHERE message_id=?1",
-                    params![message_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-            };
-            let Some(current) = exists else {
+            let tx = conn.transaction()?;
+            let message: Option<(String, String, bool)> = tx.query_row(
+                "SELECT inbox.status,task.session_id,EXISTS(
+                     SELECT 1 FROM run_envelopes run
+                     WHERE run.id=inbox.target_run_id AND run.task_id=task.id
+                       AND task.current_run_id=run.id AND run.requested_exit_reason IS NULL
+                       AND run.status IN ('queued','running','waitingDependencies','waitingInteraction')
+                       AND task.status IN ('queued','running','waitingDependencies','waitingInteraction')
+                 )
+                 FROM task_inbox_messages inbox JOIN tasks task ON task.id=inbox.task_id
+                 WHERE inbox.message_id=?1 AND (?2 IS NULL OR inbox.task_id=?2)",
+                params![message_id, task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?;
+            let Some((current,session,active)) = message else {
                 return Ok(CasOutcome::NotFound);
             };
             if current != expected.as_db() {
                 return Ok(CasOutcome::VersionConflict);
             }
-            let session:String=conn.query_row("SELECT t.session_id FROM task_inbox_messages i JOIN tasks t ON t.id=i.task_id WHERE i.message_id=?1",[&message_id],|row|row.get(0))?;
-            let rejection_reason=crate::content::store_diagnostic(conn,&session,rejection_reason.as_deref())?;
+            if !active {
+                return Ok(CasOutcome::InvalidTransition);
+            }
+            let rejection_reason=crate::content::store_diagnostic(&tx,&session,rejection_reason.as_deref())?;
             let now = format_rfc3339_micros(now_millis());
-            let changed = if let Some(task_id) = task_id.as_deref() {
-                conn.execute(
-                    "UPDATE task_inbox_messages SET status=?1,
-                        delivered_at=CASE WHEN ?1='delivered' THEN ?2 ELSE delivered_at END,
-                        consumed_at=CASE WHEN ?1='consumed' THEN ?2 ELSE consumed_at END,
-                        rejection_reason=?3,
-                        delivery_generation=delivery_generation+CASE WHEN ?1='delivered' THEN 1 ELSE 0 END
-                     WHERE message_id=?4 AND task_id=?5 AND status=?6",
-                    params![
-                        target.as_db(),
-                        now,
-                        rejection_reason,
-                        message_id,
-                        task_id,
-                        expected.as_db()
-                    ],
-                )?
-            } else {
-                conn.execute(
-                    "UPDATE task_inbox_messages SET status=?1,
-                        delivered_at=CASE WHEN ?1='delivered' THEN ?2 ELSE delivered_at END,
-                        consumed_at=CASE WHEN ?1='consumed' THEN ?2 ELSE consumed_at END,
-                        rejection_reason=?3,
-                        delivery_generation=delivery_generation+CASE WHEN ?1='delivered' THEN 1 ELSE 0 END
-                     WHERE message_id=?4 AND status=?5",
-                    params![target.as_db(), now, rejection_reason, message_id, expected.as_db()],
-                )?
-            };
+            let changed = tx.execute(
+                "UPDATE task_inbox_messages SET status=?1,
+                    delivered_at=CASE WHEN ?1='delivered' THEN ?2 ELSE delivered_at END,
+                    consumed_at=CASE WHEN ?1='consumed' THEN ?2 ELSE consumed_at END,
+                    rejection_reason=?3,
+                    delivery_generation=delivery_generation+CASE WHEN ?1='delivered' THEN 1 ELSE 0 END
+                 WHERE message_id=?4 AND status=?5 AND (?6 IS NULL OR task_id=?6)",
+                params![target.as_db(), now, rejection_reason, message_id, expected.as_db(),task_id],
+            )?;
+            tx.commit()?;
             Ok(if changed == 1 {
                 CasOutcome::Applied
             } else {
@@ -4622,6 +5170,9 @@ pub struct TaskResultRecord {
 #[serde(rename_all = "camelCase")]
 pub struct TaskResultChunk {
     pub result: TaskResultRecord,
+    /// First page only. Outside the immutable result content and its digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_changes: Option<serde_json::Value>,
     pub content: String,
     pub cursor: usize,
     pub next_cursor: Option<usize>,
@@ -4666,19 +5217,73 @@ fn map_result_row(
     })
 }
 
-fn map_result_content(
+// Results are immutable. Persistent large results use positional SQLite I/O;
+// page boundaries must never split a scalar or lose progress for maxBytes=1.
+fn task_result_page(
     conn: &Connection,
     row: &Row<'_>,
-) -> rusqlite::Result<(TaskResultRecord, String)> {
+    cursor: usize,
+    limit: usize,
+) -> Result<TaskResultChunk, DbError> {
     let reference: Option<String> = row.get(12)?;
-    let (content, digest) = if let Some(reference) = reference {
-        let content = crate::content::load_run_text(conn, &row.get::<_, String>(2)?, reference)?;
-        let digest = sha256_hex(content.as_bytes());
-        (content, digest)
+    let (mut bytes, digest) = if let Some(rowid) = row.get::<_, Option<i64>>(13)? {
+        let blob = conn.blob_open("main", "task_result_blobs", "payload", rowid, true)?;
+        let remaining = blob
+            .len()
+            .checked_sub(cursor)
+            .ok_or_else(|| DbError::Invalid("RESULT_CURSOR_INVALID".into()))?;
+        let mut page = vec![0; remaining.min(limit.max(4))];
+        blob.read_at_exact(&mut page, cursor)?;
+        (page, row.get(6)?)
     } else {
-        (row.get::<_, String>(11)?, row.get::<_, String>(6)?)
+        let (text, digest): (String, String) = if let Some(reference) = reference {
+            let text = crate::content::load_run_text(conn, &row.get::<_, String>(2)?, reference)?;
+            let digest = sha256_hex(text.as_bytes());
+            (text, digest)
+        } else {
+            (row.get(11)?, row.get(6)?)
+        };
+        let tail = text
+            .get(cursor..)
+            .ok_or_else(|| DbError::Invalid("RESULT_CURSOR_INVALID".into()))?;
+        (
+            tail.as_bytes()[..tail.len().min(limit.max(4))].to_vec(),
+            digest,
+        )
     };
-    Ok((map_result_row(conn, row, digest)?, content))
+    let result = map_result_row(conn, row, digest)?;
+    let total = usize::try_from(result.byte_len)
+        .map_err(|_| DbError::Invalid("RESULT_LENGTH_INVALID".into()))?;
+    if let Err(err) = std::str::from_utf8(&bytes) {
+        if err.error_len().is_some() || cursor + bytes.len() >= total {
+            return Err(DbError::Invalid("RESULT_CURSOR_INVALID".into()));
+        }
+        bytes.truncate(err.valid_up_to());
+    }
+    let mut content =
+        String::from_utf8(bytes).map_err(|_| DbError::Invalid("RESULT_CURSOR_INVALID".into()))?;
+    let first = content.chars().next().map_or(0, char::len_utf8);
+    content.truncate(content.floor_char_boundary(limit).max(first));
+    let end = cursor + content.len();
+    if end > total || (end == cursor && end < total) {
+        return Err(DbError::Invalid("RESULT_LENGTH_INVALID".into()));
+    }
+    let workspace_changes = if cursor == 0
+        && let Some(raw) = row.get::<_, Option<String>>(14)?
+    {
+        let config = crate::content::load_row_text(conn, &row.get::<_, String>(15)?, raw)?;
+        crate::artifact::shared_workspace_changes(conn, &result.run_id, &config)?
+    } else {
+        None
+    };
+    Ok(TaskResultChunk {
+        partial: result.status == ResultStatus::Partial,
+        workspace_changes,
+        result,
+        content,
+        cursor,
+        next_cursor: (end < total).then_some(end),
+    })
 }
 
 fn result_digest(conn: &Connection, task: &str, version: i64) -> rusqlite::Result<String> {
@@ -4713,7 +5318,13 @@ fn result_exit_reason(status: ResultStatus, error_code: Option<&str>) -> &'stati
         Some("BUDGET_EXHAUSTED" | "TOKEN_BUDGET_EXHAUSTED" | "COST_BUDGET_EXHAUSTED") => {
             crate::run::EXIT_BUDGET_EXHAUSTED
         }
-        Some("PROVIDER_ERROR") => crate::run::EXIT_PROVIDER_ERROR,
+        Some(
+            "PROVIDER_ERROR"
+            | "MODEL_RESPONSE_INTERRUPTED"
+            | "MODEL_CONTENT_FILTERED"
+            | "TRUNCATED_TOOL_CALLS"
+            | "DUPLICATE_TOOL_CALL_ID",
+        ) => crate::run::EXIT_PROVIDER_ERROR,
         Some("TOOL_ERROR" | "TOOL_RETURNED_ERROR") => crate::run::EXIT_TOOL_ERROR,
         Some("USER_CANCELLED") => crate::run::EXIT_USER_CANCELLED,
         Some("PARENT_CANCELLED") => crate::run::EXIT_PARENT_CANCELLED,
@@ -4916,9 +5527,8 @@ impl Db {
                     return Ok(CommitTaskResultOutcome::InvalidRun);
                 };
                 if started_llm_calls != 0
-                    || !run_complete
-                    || ((!task_complete || !root_complete)
-                        && !crate::runtime_ledger::timeout_usage_exception(&tx, &request.run_id)?)
+                    || ((!run_complete || !task_complete || !root_complete)
+                        && !crate::runtime_ledger::permits_incomplete_usage(&tx, &request.run_id)?)
                 {
                     return Err(DbError::Invalid("BUDGET_USAGE_INCOMPLETE".to_owned()));
                 }
@@ -4926,9 +5536,9 @@ impl Db {
             let final_message: Option<(String, String)> = tx
                 .query_row(
                     "SELECT id,content_json FROM messages
-                     WHERE task_id=?1 AND run_id=?2 AND role='assistant'
+                     WHERE task_id=?1 AND run_id=?2 AND role='assistant' AND session_id=?3
                      ORDER BY seq_num DESC LIMIT 1",
-                    params![request.task_id, request.run_id],
+                    params![request.task_id, request.run_id, run_session_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
@@ -4939,17 +5549,11 @@ impl Db {
                 ));
             }
             if effective_status == ResultStatus::Complete
-                && let Some((_, content_json)) = final_message.as_ref()
+                && let Some((id, content_json)) = final_message.as_ref()
             {
-                let content_json=crate::content::load_text(&tx,&run_session_id,content_json)?;
-                let assistant_text = parse_blocks(&content_json)
-                    .iter()
-                    .filter_map(|block| match block {
-                        StoredBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let assistant_text = crate::message::task_assistant_text(
+                    &tx, &run_session_id, &request.task_id, &request.run_id, id, content_json,
+                )?;
                 if assistant_text != persisted_content {
                     return Err(DbError::Invalid(
                         "TASK_RESULT_FINAL_MESSAGE_CONTENT_MISMATCH".to_owned(),
@@ -5020,6 +5624,15 @@ impl Db {
                 ],
             )?;
 
+            // A recovered final answer has no streaming UI writer. Link it in
+            // the same transaction that makes the result visible.
+            if effective_status == ResultStatus::Complete {
+                tx.execute(
+                    "UPDATE run_workbench_bindings SET result_message_id=?1,updated_at=?2
+                     WHERE root_run_id=?3 AND result_message_id IS NULL",
+                    params![final_message_id, now, request.run_id],
+                )?;
+            }
             let (run_target, task_target) = match effective_status {
                 ResultStatus::Complete => ("completed", TaskStatus::Succeeded),
                 ResultStatus::Partial => ("completed", TaskStatus::Partial),
@@ -5174,6 +5787,40 @@ impl Db {
         .await
     }
 
+    /// Committed charges and the active root run are separate until settlement.
+    /// Read them in one snapshot so a racing terminal commit cannot double-count
+    /// the run. A reservation is not spent usage.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the query fails.
+    pub async fn running_root_token_progress(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> Result<Option<(i64, i64)>, DbError> {
+        let task_id = task_id.to_owned();
+        let run_id = run_id.to_owned();
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT task.budget_consumed_tokens,run.total_tokens,task.token_budget_limit
+                 FROM tasks task JOIN run_envelopes run
+                    ON run.task_id=task.id AND run.id=task.current_run_id
+                 WHERE task.id=?1 AND run.id=?2 AND task.parent_task_id IS NULL
+                    AND task.root_task_id=task.id AND task.token_budget_limit>0
+                    AND task.status='running' AND run.status='running'
+                    AND task.usage_complete=1 AND run.usage_complete=1",
+                params![task_id, run_id],
+                |row| {
+                    let settled: i64 = row.get(0)?;
+                    Ok((settled.saturating_add(row.get(1)?), row.get(2)?))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Reads one immutable result version in bounded UTF-8 chunks. `result_version=None`
     /// selects the latest version; reads never create consumption receipts.
     pub async fn read_task_result(
@@ -5188,53 +5835,18 @@ impl Db {
         }
         let task_id = task_id.to_owned();
         self.with_reader(move |conn| {
-            let sql = if result_version.is_some() {
+            let mut stmt = conn.prepare(
                 "SELECT tr.result_id,tr.task_id,tr.run_id,tr.result_version,tr.status,tr.byte_len,
                         tr.content_sha256,tr.media_type,tr.error_code,tr.final_message_id,tr.created_at,
-                        COALESCE(tr.inline_text,CAST(tb.payload AS TEXT)),tr.ephemeral_content_ref
+                        tr.inline_text,tr.ephemeral_content_ref,tb.rowid,
+                        CASE WHEN t.parent_task_id IS NOT NULL AND t.task_type='agent'
+                            THEN t.execution_config_json END,t.session_id
                  FROM task_results tr LEFT JOIN task_result_blobs tb ON tb.sha256=tr.blob_sha256
-                 WHERE tr.task_id=?1 AND tr.result_version=?2"
-            } else {
-                "SELECT tr.result_id,tr.task_id,tr.run_id,tr.result_version,tr.status,tr.byte_len,
-                        tr.content_sha256,tr.media_type,tr.error_code,tr.final_message_id,tr.created_at,
-                        COALESCE(tr.inline_text,CAST(tb.payload AS TEXT)),tr.ephemeral_content_ref
-                 FROM task_results tr LEFT JOIN task_result_blobs tb ON tb.sha256=tr.blob_sha256
-                 WHERE tr.task_id=?1 ORDER BY tr.result_version DESC LIMIT 1"
-            };
-            let row: Option<(TaskResultRecord, String)> = if let Some(version) = result_version {
-                conn.query_row(sql, params![task_id, version], |row| {
-                    map_result_content(conn,row)
-                })
-                .optional()?
-            } else {
-                conn.query_row(sql, params![task_id], |row| {
-                    map_result_content(conn,row)
-                })
-                .optional()?
-            };
-            let Some((result, content)) = row else {
-                return Ok(None);
-            };
-            if cursor > content.len() || !content.is_char_boundary(cursor) {
-                return Err(DbError::Invalid("RESULT_CURSOR_INVALID".to_owned()));
-            }
-            let mut end = cursor.saturating_add(max_bytes).min(content.len());
-            while end > cursor && !content.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == cursor && cursor < content.len() {
-                end = content[cursor..]
-                    .char_indices()
-                    .nth(1)
-                    .map_or(content.len(), |(offset, _)| cursor + offset);
-            }
-            Ok(Some(TaskResultChunk {
-                partial: result.status == ResultStatus::Partial,
-                result,
-                content: content[cursor..end].to_owned(),
-                cursor,
-                next_cursor: (end < content.len()).then_some(end),
-            }))
+                 JOIN tasks t ON t.id=tr.task_id
+                 WHERE tr.task_id=?1 AND (?2 IS NULL OR tr.result_version=?2)
+                 ORDER BY tr.result_version DESC LIMIT 1")?;
+            let mut rows=stmt.query(params![task_id,result_version])?;
+            rows.next()?.map(|row|task_result_page(conn,row,cursor,max_bytes)).transpose()
         })
         .await
     }

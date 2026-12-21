@@ -3,6 +3,7 @@ import type { ServerMessage } from '@/types';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { dispatch as dispatchNative, resetBoundSession } from '@/api/dispatch';
 import { useMessageStore } from '../messageStore';
+import { projectToolHistory } from '../selectors/toolHistory';
 import { flushStreamingBuffer } from '@/hooks/useStreamingText';
 import { buildTurnTaskSections, countToolUses } from '../selectors/turnSections';
 import type { Message } from '@/types';
@@ -76,6 +77,23 @@ describe('assistant segment event sequences', () => {
         const event = { type: 'task_boundary' as const, message_id: 'b1', task_id: 'A', title: 'A', seq: 1 };
         dispatch(event); dispatch(event); dispatch({ ...event, message_id: 'b2' });
         expect(useMessageStore.getState().messages.map(m => m.uuid)).toEqual(['b1', 'b2']);
+    });
+    it('keeps live tool receipts in the Run from the envelope across todo changes', () => {
+        const boundary = (runId: string, taskId: string) => dispatchNative({
+            ...runtimeEnvelope({ runId, sourceRunId: runId }), type: 'task_boundary', taskId,
+        });
+        const store = useMessageStore.getState();
+        boundary('first', 'task-A');
+        store.addMessage(segment('one', 'shared'));
+        boundary('first', 'todo');
+        store.addMessage({ type: 'user', uuid: 'receipt', timestamp: 1,
+            content: [{ type: 'tool_result', toolUseId: 'shared', content: 'first result', isError: false }] });
+        boundary('second', 'task-B');
+        store.addMessage(segment('two', 'shared'));
+        const { calls } = projectToolHistory(useMessageStore.getState().messages);
+        expect(calls.map(call => [call.runId, call.block.result?.content])).toEqual([
+            ['first', 'first result'], ['second', undefined],
+        ]);
     });
     it('does not resurrect a completed tool when its start is replayed after reconciliation', () => {
         toolStart('read'); toolResult('read'); complete(segment('first', 'read'));

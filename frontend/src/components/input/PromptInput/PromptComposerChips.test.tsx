@@ -57,6 +57,15 @@ describe('PromptComposerChips', () => {
     });
     afterEach(() => vi.unstubAllGlobals());
 
+    it('uses the active session catalog and binding for settings instead of a private selection', () => {
+        render(<SettingsPanel />);
+        const picker = screen.getByRole('combobox', { name: 'Model Selection' });
+        expect(picker).toHaveValue('model-a');
+        expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['Model A', 'Model B']);
+        fireEvent.change(picker, { target: { value: 'model-b' } });
+        expect(sendSetModel).toHaveBeenCalledWith('model-b');
+    });
+
     it('uses the server MCP purpose to lock model and permission controls without trusting old AUTO_APPROVE state', () => {
         useSessionStore.setState({ purpose: 'mcp' });
         usePermissionStore.setState({ permissionMode: 'auto_approve' });

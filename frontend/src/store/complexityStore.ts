@@ -97,7 +97,15 @@ export const useComplexityStore = create<ComplexityState>()(
 
     fetchComplexity: async (projectRoot, targetPath, languages) => {
       cancelPendingComplexityAnalysis();
-      set(d => { d.isLoading = true; d.error = null; d.complexityTree = null; d.currentNode = null; d.stats = null; d.currentDrillPath = []; d.lastRequest = { projectRoot, targetPath, languages }; });
+      set(d => {
+        d.isLoading = true; d.error = null;
+        d.complexityTree = null; d.currentNode = null; d.stats = null; d.currentDrillPath = [];
+        // These filters belong to the previous result. A single-language result
+        // has no language picker from which to clear a stale selection.
+        d.languageFilter = null; d.riskLevelFilter = null;
+        d.cached = false; d.truncated = false;
+        d.lastRequest = { projectRoot, targetPath, languages };
+      });
       let request: AnalysisRequest | null = null;
       try {
         request = new AnalysisRequest(projectRoot);

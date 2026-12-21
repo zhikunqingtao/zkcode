@@ -330,6 +330,7 @@ impl CronScheduler {
                     allowed_tools: Some(cron_allowed_tools()),
                     allow_write_tools: false,
                     write_tool_allowlist: None,
+                    write_paths: None,
                     include_project_prompt: true,
                 };
                 let result = executor

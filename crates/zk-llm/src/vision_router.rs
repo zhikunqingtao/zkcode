@@ -17,10 +17,10 @@ use crate::models::capabilities_for;
 use crate::registry::ProviderRegistry;
 
 /// 全局兜底视觉模型。
-pub const FALLBACK_VISION_MODEL: &str = "qwen3.7-plus";
+pub const FALLBACK_VISION_MODEL: &str = crate::DEFAULT_MODEL;
 
 /// `DeepSeek` 系列专属图片理解兜底模型。
-pub const DEEPSEEK_VISION_MODEL: &str = "deepseek-v4-flash-vision-exp";
+pub const DEEPSEEK_VISION_MODEL: &str = "deepseek-flash";
 
 /// 视觉路由所需的最小 provider 视图（窄 trait）。
 ///
@@ -176,11 +176,8 @@ mod tests {
 
     #[test]
     fn deepseek_routes_to_family_vision_model() {
-        // DeepSeek provider 已配置且注册了 vision-exp → 家族内路由。
-        let view = FakeView::new(&[(
-            "deepseek",
-            &["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"],
-        )]);
+        // DeepSeek provider 已配置且注册了 deepseek-flash → 家族内路由。
+        let view = FakeView::new(&[("deepseek", &["deepseek-v4-flash", "deepseek-flash"])]);
         assert_eq!(
             resolve_vision_model(&view, "deepseek-v4-flash").as_deref(),
             Some(DEEPSEEK_VISION_MODEL)
@@ -196,7 +193,7 @@ mod tests {
     fn image_capable_model_needs_no_route() {
         // 当前模型已支持图片 → None（即使替身内一个 provider 都没有）。
         let view = FakeView::new(&[]);
-        assert!(resolve_vision_model(&view, "deepseek-v4-flash-vision-exp").is_none());
+        assert!(resolve_vision_model(&view, "deepseek-flash").is_none());
         assert!(resolve_vision_model(&view, "qwen3.8-max-0902").is_none());
         assert!(resolve_vision_model(&view, "qwen3.7-plus").is_none());
         assert!(resolve_vision_model(&view, "kimi-k3").is_none());
@@ -214,10 +211,13 @@ mod tests {
 
     #[test]
     fn deepseek_vision_unconfigured_falls_back_to_global() {
-        // DeepSeek provider 没注册 vision-exp（如未配 Key），同 provider 也无
-        // 视觉模型 → 落到全局兜底 qwen3.7-plus（dashscope 已配置）。
+        // DeepSeek provider 没注册 deepseek-flash（如未配 Key），同 provider 也无
+        // 视觉模型 → 落到已配置的百炼全局兜底。
         let view = FakeView::new(&[
-            ("dashscope", &["qwen3.8-max-0902", "qwen3.7-plus"]),
+            (
+                "dashscope-token-plan",
+                &[FALLBACK_VISION_MODEL, "qwen4-max"],
+            ),
             ("deepseek", &["deepseek-v4-flash"]),
         ]);
         assert_eq!(
@@ -261,10 +261,7 @@ mod tests {
         registry.register(
             "deepseek",
             Arc::new(StubProvider),
-            vec![
-                "deepseek-v4-flash".into(),
-                "deepseek-v4-flash-vision-exp".into(),
-            ],
+            vec!["deepseek-v4-flash".into(), "deepseek-flash".into()],
         );
         let view: &dyn VisionProviderView = &registry;
         assert_eq!(
@@ -274,7 +271,7 @@ mod tests {
         assert!(view.model_owner("qwen3.7-plus").is_none());
         assert_eq!(
             view.provider_models("deepseek"),
-            vec!["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"]
+            vec!["deepseek-v4-flash", "deepseek-flash"]
         );
         // 端到端：注册表直接作为路由视图 → DeepSeek 家族命中。
         assert_eq!(

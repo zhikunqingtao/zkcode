@@ -37,7 +37,9 @@ pub(crate) async fn response_bytes(
 ) -> Result<bytes::Bytes, ProviderError> {
     const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
     let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
+    let mut stream = response
+        .bytes_stream()
+        .inspect(crate::registry::observe_body_read);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| invalid("SUMMARY_TRANSPORT_FAILED"))?;
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {

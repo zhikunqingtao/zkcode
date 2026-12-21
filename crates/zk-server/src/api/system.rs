@@ -85,17 +85,17 @@ pub(crate) async fn health(State(state): State<AppState>) -> Json<serde_json::Va
             "agentWrite": capability_readiness(
                 state.config.agent_enabled && state.config.agent_write_enabled,
                 agent_executable && state.config.agent_write_enabled,
-                "child Write/Edit/Bash admission and short Kimi safety gates pass"
+                "Child writes require Agent, write tools, an enabled isolation mode and individual operation permissions"
             ),
             "sharedWorkspace": capability_readiness(
                 state.config.shared_workspace_enabled,
                 execution_runtime_ready && state.shared_workspace_executable(),
-                "Agent, child writes, the independent shared-workspace gate, and the production workspace lease are all ready"
+                "Requires Agent, child writes, shared workspace and the production lease. Only Edit/Write on explicit writePaths."
             ),
             "autoResumeSafeTasks": capability_readiness(
                 state.config.auto_resume_safe_tasks,
                 state.safe_recovery_executable(),
-                "typed checkpoint proof plus atomic root-and-attached-child continuation must be assembled; child-only recovery is fail-closed"
+                "one tool-free report for a budgeted Read root or a verified batch of completed read-only Agents"
             ),
             "worktree": capability_readiness(
                 state.config.worktree_enabled,

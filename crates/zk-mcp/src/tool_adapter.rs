@@ -38,12 +38,8 @@
 //! 3. **超时文案取生效值**：Java 用字段原值 `timeoutMs`，未配置（0）时会打印
 //!    `"timed out after 0ms"`；此处构造时即经 [`timeout_or_default`] 归一，文案
 //!    与实际生效的超时一致。
-//! 4. **无 `SchemaCompressor` 体积压缩**：Java 的 `compressedInputSchema` /
-//!    `getFullSchema()` 双份 schema 在此收敛为单份 schema，但对齐 zhikuncode
-//!    `SchemaCompressor.normalizeTypeAliases` 在构造时做一次性 schema 清洗
-//!    （`bool` → `boolean` 类型别名、非字符串 `description` 强制字符串化、
-//!    `required` 剔除非字符串元素，见 [`normalize_schema_node`]）并缓存结果；
-//!    examples 移除 / description 截断 / enum 裁剪等体积压缩仍不做（P2）。
+//! 4. 模型使用一次性规范化并移除冗余注解的 schema。连接保留发现时的原始
+//!    schema。完整保留描述和枚举，避免引入非法候选值。
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -831,9 +827,7 @@ fn canonical_type_name(alias: &str) -> Option<&'static str> {
 ///   字符串（保留信息优于丢弃）；
 /// - `required` 剔除非字符串元素（Moonshot 要求字符串数组）。
 ///
-/// 递归面为 `properties` 各属性、`items`（对象或元组数组）、`anyOf` /
-/// `oneOf` / `allOf` 各分支。返回是否发生了实际修改（合法节点不改动，
-/// 幂等）。
+/// 与压缩器共用子 schema 遍历，跳过默认值、常量和枚举中的普通 JSON 数据。
 fn normalize_schema_node(node: &mut Value) -> bool {
     let Some(obj) = node.as_object_mut() else {
         return false;
@@ -879,27 +873,7 @@ fn normalize_schema_node(node: &mut Value) -> bool {
         required.retain(Value::is_string);
         modified |= required.len() != before;
     }
-    if let Some(properties) = obj.get_mut("properties").and_then(Value::as_object_mut) {
-        for property in properties.values_mut() {
-            modified |= normalize_schema_node(property);
-        }
-    }
-    if let Some(items) = obj.get_mut("items") {
-        if let Value::Array(tuple_items) = items {
-            for item in tuple_items {
-                modified |= normalize_schema_node(item);
-            }
-        } else {
-            modified |= normalize_schema_node(items);
-        }
-    }
-    for union_key in ["anyOf", "oneOf", "allOf"] {
-        if let Some(branches) = obj.get_mut(union_key).and_then(Value::as_array_mut) {
-            for branch in branches {
-                modified |= normalize_schema_node(branch);
-            }
-        }
-    }
+    crate::schema::visit_children(obj, |child| modified |= normalize_schema_node(child));
     modified
 }
 
@@ -1918,6 +1892,48 @@ mod tests {
         // 合法字符串数组不算修改。
         let mut clean = json!({ "type": "object", "required": ["city"] });
         assert!(!normalize_schema_node(&mut clean));
+    }
+
+    #[test]
+    fn nested_mcp_types_are_normalized_only_at_schema_positions() {
+        let data = json!({"type":"bool","description":null,"example":"user data"});
+        let raw = json!({
+            "properties":{"example":{"type":"dict","example":{"type":"bool"}}},
+            "additionalProperties":{"type":["bool","null"]},
+            "$defs":{"type":{"prefixItems":[{"type":"long"}]}},
+            "if":{"dependentSchemas":{"mode":{"type":"list"}}},
+            "then":{"patternProperties":{"^mode":{"type":"double"}}},
+            "dependencies":{"x":["bool"],"y":{"type":"map"}},
+            "const":data,"enum":[data],"default":data,"x-extra":data
+        });
+        let cleaned = normalize_schema(Some(raw), "demo");
+        assert_eq!(cleaned["properties"]["example"], json!({"type":"object"}));
+        assert_eq!(
+            cleaned["additionalProperties"]["type"],
+            json!(["boolean", "null"])
+        );
+        assert_eq!(
+            cleaned["$defs"]["type"]["prefixItems"][0]["type"],
+            "integer"
+        );
+        assert_eq!(cleaned["if"]["dependentSchemas"]["mode"]["type"], "array");
+        assert_eq!(
+            cleaned["then"]["patternProperties"]["^mode"]["type"],
+            "number"
+        );
+        assert_eq!(
+            cleaned["dependencies"],
+            json!({"x":["bool"],"y":{"type":"object"}})
+        );
+        for value in [
+            &cleaned["const"],
+            &cleaned["enum"][0],
+            &cleaned["default"],
+            &cleaned["x-extra"],
+        ] {
+            assert_eq!(value, &data);
+        }
+        assert_eq!(normalize_schema(Some(cleaned.clone()), "demo"), cleaned);
     }
 
     #[test]

@@ -143,12 +143,13 @@ pub(crate) async fn get_evidence(
     AxumPath(bundle_id): AxumPath<String>,
 ) -> Result<Json<EvidenceBundleRecord>, ApiError> {
     let asserted = require_session_header(&headers)?;
-    let bundle = state
+    let mut bundle = state
         .db
         .find_evidence_bundle(&bundle_id)
         .await?
         .ok_or_else(|| ApiError::not_found("EVIDENCE_NOT_FOUND", "Evidence bundle not found"))?;
     require_session(&state, &bundle.session_id, &asserted).await?;
+    super::verify_baseline::recheck(&state.db, [&mut bundle]).await?;
     Ok(Json(bundle))
 }
 
@@ -160,7 +161,9 @@ pub(crate) async fn list_session_evidence(
 ) -> Result<Json<Vec<EvidenceBundleRecord>>, ApiError> {
     let asserted = require_session_header(&headers)?;
     require_session(&state, &session_id, &asserted).await?;
-    Ok(Json(state.db.find_evidence_by_session(&session_id).await?))
+    let mut bundles = state.db.find_evidence_by_session(&session_id).await?;
+    super::verify_baseline::recheck(&state.db, &mut bundles).await?;
+    Ok(Json(bundles))
 }
 
 /// Bind an explicit verification verdict.
@@ -171,12 +174,19 @@ pub(crate) async fn verify_evidence(
     Json(request): Json<VerifyEvidenceRequest>,
 ) -> Result<Json<EvidenceBundleRecord>, ApiError> {
     let asserted = require_session_header(&headers)?;
-    let bundle = state
+    let mut bundle = state
         .db
         .find_evidence_bundle(&bundle_id)
         .await?
         .ok_or_else(|| ApiError::not_found("EVIDENCE_NOT_FOUND", "Evidence bundle not found"))?;
     require_session(&state, &bundle.session_id, &asserted).await?;
+    super::verify_baseline::recheck(&state.db, [&mut bundle]).await?;
+    if bundle.verdict == "stale" {
+        return Err(ApiError::validation_with_code(
+            "EVIDENCE_STALE",
+            "Evidence must be collected again",
+        ));
+    }
     if !matches!(
         request.verdict.as_str(),
         "verified" | "failed" | "inconclusive"

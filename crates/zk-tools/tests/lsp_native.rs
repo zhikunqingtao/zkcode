@@ -96,7 +96,7 @@ async fn five_real_language_servers_find_symbols_and_release_process_groups() {
         (
             "typescript",
             "sample.ts",
-            "export function nativeAnswer(value: number): number { return value + 1; }\nconst result = nativeAnswer(2);\n",
+            "export function nativeAnswer(value: number): number { return value + 1; }\nexport function caller() { return nativeAnswer(2) + nativeAnswer(3); }\n",
             None,
         ),
         (
@@ -164,6 +164,19 @@ async fn five_real_language_servers_find_symbols_and_release_process_groups() {
             panic!("real {language} language server did not return the fixture symbol");
         }
         if language == "typescript" {
+            let impact = tool
+                .execute(
+                    json!({"action":"changeImpact","file_path":path,"line":1}),
+                    context.clone().with_working_dir(&workspace),
+                )
+                .await;
+            assert!(!impact.is_error, "{}", impact.content);
+            let payload: serde_json::Value = serde_json::from_str(&impact.content).unwrap();
+            let report = &payload["result"];
+            assert_eq!(report["complete"], true, "{report}");
+            assert_eq!(report["totalCallerCount"], 1, "{report}");
+            assert_eq!(report["symbols"][0]["examples"][0]["name"], "caller");
+            assert_eq!(report["riskLevel"], "LOW");
             for operation in [
                 "hover",
                 "goToDefinition",

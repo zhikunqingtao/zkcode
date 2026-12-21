@@ -368,6 +368,70 @@ async fn pick_directory_guards() {
 }
 
 #[tokio::test]
+async fn file_reference_capability_requires_direct_desktop_and_never_opens_picker() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let endpoint = "/api/files/reference-capability";
+    let state = AppState::new(
+        zk_db::Db::open_in_memory().unwrap(),
+        picker_enabled_config(),
+    );
+    let token = state.access_tokens.token().to_owned();
+    let mut enabled = build_router(state);
+    let (status, headers, body) = call(&mut enabled, local_get(endpoint)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let native = std::fs::metadata("/usr/bin/osascript")
+        .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0);
+    if native {
+        assert_eq!(json_body(&body), serde_json::json!({"mode": "native_path"}));
+    } else {
+        assert_eq!(json_body(&body)["mode"], "unavailable");
+    }
+    for key in [
+        "Forwarded",
+        "X-Forwarded-For",
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Real-IP",
+    ] {
+        let (status, _, body) = call(
+            &mut enabled,
+            local_with_headers(endpoint, Method::GET, None, &[(key, "127.0.0.1")]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["mode"], "unavailable", "{key}");
+        assert!(json_body(&body)["error"].as_str().unwrap().contains("代理"));
+    }
+    let (status, _, body) = call(
+        &mut enabled,
+        request_from(
+            LAN_PEER,
+            endpoint,
+            Method::GET,
+            &[(header::AUTHORIZATION, format!("Bearer {token}"))],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["mode"], "unavailable");
+    let mut rooted = picker_enabled_config();
+    rooted.workspace_allowed_roots = vec![std::env::temp_dir()];
+    for config in [rooted, Config::test_config()] {
+        let (mut denied, _) = app_with_config(config);
+        let (status, _, body) = call(&mut denied, local_get(endpoint)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["mode"], "unavailable");
+        assert!(
+            json_body(&body)["error"]
+                .as_str()
+                .unwrap()
+                .contains("工作区")
+        );
+    }
+}
+
+#[tokio::test]
 async fn pick_local_file_reuses_native_picker_guards() {
     let endpoint = "/api/files/pick";
     let (mut enabled, _db) = app_with_config(picker_enabled_config());
@@ -579,6 +643,7 @@ async fn openapi_includes_project_paths() {
         "/api/runs/{runId}",
         "/api/runs/{runId}/events",
         "/api/files/pick",
+        "/api/files/reference-capability",
         "/api/files/search",
         "/api/sessions/{sessionId}/files/preview",
         "/api/sessions/{sessionId}/files/reveal",
@@ -643,8 +708,9 @@ async fn openapi_includes_project_paths() {
         "/api/mcp/contexts/{runId}",
         "/api/mcp/contexts/{runId}/capabilities",
         "/api/mcp/contexts/{runId}/capabilities/requests",
+        "/api/admin/usage/summary",
     ] {
         assert!(paths.contains_key(path), "missing {path}");
     }
-    assert_eq!(paths.len(), 87);
+    assert_eq!(paths.len(), 91);
 }

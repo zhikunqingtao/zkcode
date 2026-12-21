@@ -139,9 +139,10 @@ async fn main() {
         std::process::exit(1);
     }
     match state.db.reconcile_runtime_after_restart().await {
-        Ok(report) if report.runs_interrupted > 0 => {
+        Ok(report) if report.runs_interrupted > 0 || report.dependencies_rebuilt > 0 => {
             tracing::warn!(
                 tasks = report.tasks_needing_attention,
+                dependencies_rebuilt = report.dependencies_rebuilt,
                 runs = report.runs_interrupted,
                 invocations = report.invocations_interrupted,
                 resources_unconfirmed = report.resources_unconfirmed,
@@ -157,20 +158,6 @@ async fn main() {
             eprintln!("zk-server: failed to reconcile durable tasks after restart");
             std::process::exit(1);
         }
-    }
-    // Automatic restart recovery remains fail-closed until a recovered parent
-    // execution can be atomically paired with every attached child. Resuming a
-    // child alone would leave its result unconsumed because reconciliation also
-    // interrupted the parent's in-process waiter.
-    if state.config.auto_resume_safe_tasks {
-        tracing::error!(
-            startup_epoch,
-            "automatic safe recovery is configured but parent-chain recovery is not executable"
-        );
-        eprintln!(
-            "zk-server: ZK_AUTO_RESUME_SAFE_TASKS is configured, but coherent parent-chain recovery is not executable"
-        );
-        std::process::exit(1);
     }
     match state.db.interrupt_active_swarms().await {
         Ok(count) if count > 0 => {
@@ -201,6 +188,13 @@ async fn main() {
     });
     if let Some(sidecar) = sidecar.clone() {
         state = state.with_python_sidecar(sidecar);
+    }
+    let catalog = Arc::clone(&state.plugin_manager);
+    if tokio::task::spawn_blocking(move || catalog.initialize())
+        .await
+        .is_err()
+    {
+        tracing::warn!("plugin catalog worker interrupted");
     }
     let skill_watcher = wire_skills(&state);
     let project_skill_watcher = state
@@ -247,8 +241,22 @@ async fn main() {
             .await;
     let task_runtime = state.task_runtime();
     let execution_supervisor = Arc::clone(&state.execution_supervisor);
-    let app = build_router(state);
     let (listener, bind_addr) = bind_listener(&config).await;
+    if state.config.auto_resume_safe_tasks {
+        match engine
+            .resume_safe_reports(|workspace| {
+                zk_server::workspace::require_current_binding(&config, workspace).is_ok()
+            })
+            .await
+        {
+            Ok(count) => tracing::info!(count, "claimed eligible read-only reports after restart"),
+            Err(error) => tracing::error!(
+                error_type = std::any::type_name_of_val(&error),
+                "report recovery unavailable"
+            ),
+        }
+    }
+    let app = build_router(state);
     tracing::info!(addr = %bind_addr, "zk-server listening");
     let http_shutdown = CancellationToken::new();
     let http_shutdown_waiter = http_shutdown.clone();
@@ -370,12 +378,10 @@ fn acquire_data_dir_lock(db_path: &std::path::Path) -> rusqlite::Result<Option<D
     let lock_path = parent.join(".zkcode-runtime-lock.sqlite3");
     let connection = rusqlite::Connection::open(lock_path)?;
     connection.busy_timeout(std::time::Duration::ZERO)?;
-    connection.execute_batch(
-        "PRAGMA locking_mode=EXCLUSIVE;\
-         BEGIN EXCLUSIVE;\
-         CREATE TABLE IF NOT EXISTS runtime_lock (singleton INTEGER PRIMARY KEY CHECK(singleton=1));\
-         INSERT OR IGNORE INTO runtime_lock(singleton) VALUES(1);",
-    )?;
+    // Only one process can reserve the writer. Unlike BEGIN EXCLUSIVE, this
+    // does not need a competing opener to drop its transient read lock.
+    // Never write to the lock database or leave a journal to recover.
+    connection.execute_batch("BEGIN IMMEDIATE")?;
     Ok(Some(DataDirLock {
         _connection: connection,
     }))
@@ -541,7 +547,12 @@ async fn bind_listener(config: &Config) -> (tokio::net::TcpListener, SocketAddr)
         });
     let bind_addr = SocketAddr::new(host, config.port);
     match tokio::net::TcpListener::bind(bind_addr).await {
-        Ok(listener) => (listener, bind_addr),
+        Ok(listener) => {
+            // Port zero delegates selection to the OS. Publish the address
+            // owned by this process, including after a recovery restart.
+            let bound = listener.local_addr().unwrap_or(bind_addr);
+            (listener, bound)
+        }
         Err(err) => {
             eprintln!("zk-server: cannot bind {bind_addr}: {err}");
             std::process::exit(1);

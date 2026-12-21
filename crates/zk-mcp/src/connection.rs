@@ -135,6 +135,7 @@ pub struct McpServerConnection {
     config: McpServerConfig,
     status: RwLock<McpConnectionStatus>,
     tools: RwLock<Vec<ToolDefinition>>,
+    tool_refresh: tokio::sync::Mutex<()>,
     resources: RwLock<Vec<ResourceDefinition>>,
     reconnect_attempts: AtomicU32,
     /// Monotonic identity of the installed transport.  A reconnect reuses this
@@ -161,6 +162,7 @@ impl McpServerConnection {
             config,
             status: RwLock::new(McpConnectionStatus::Pending),
             tools: RwLock::new(Vec::new()),
+            tool_refresh: tokio::sync::Mutex::new(()),
             resources: RwLock::new(Vec::new()),
             reconnect_attempts: AtomicU32::new(0),
             transport_generation: AtomicU64::new(0),
@@ -228,6 +230,10 @@ impl McpServerConnection {
     /// 覆写工具列表。
     pub fn set_tools(&self, tools: Vec<ToolDefinition>) {
         *write_lock(&self.tools) = tools;
+    }
+
+    pub(crate) fn advertises_tool(&self, name: &str) -> bool {
+        read_lock(&self.tools).iter().any(|tool| tool.name == name)
     }
 
     /// 已发现的资源快照。
@@ -376,9 +382,10 @@ impl McpServerConnection {
             {
                 let handled = connection.with_current_transport(generation, &transport, || {
                     connection.set_status(McpConnectionStatus::Failed);
-                    connection.clear_transport_capabilities(true);
+                    connection.clear_transport_capabilities(false);
                 });
                 if handled.is_some() {
+                    connection.notify_tools_changed();
                     tracing::debug!(
                         server = %connection.name(),
                         generation,
@@ -1184,20 +1191,20 @@ impl McpServerConnection {
                 });
             }
             METHOD_TOOLS_LIST_CHANGED => {
-                // A changed directory is untrusted until the replacement list
-                // succeeds.  Clear first so a failed refresh cannot leave a
-                // removed remote tool executable.
+                // Serialize refreshes within the session. Revoke execution
+                // immediately, then publish one replacement snapshot, including
+                // an empty one on failure. Never notify under a transport lock.
+                let _refresh = self.tool_refresh.lock().await;
                 if self
                     .with_current_transport(generation, transport, || self.set_tools(Vec::new()))
                     .is_none()
                 {
                     return;
                 }
-                self.notify_tools_changed();
                 self.discover_tools_with(transport, Some(generation)).await;
-                self.with_current_transport(generation, transport, || {
+                if self.is_current_transport(generation, transport) {
                     self.notify_tools_changed();
-                });
+                }
             }
             METHOD_RESOURCES_LIST_CHANGED => {
                 self.with_current_transport(generation, transport, || {
@@ -1945,14 +1952,12 @@ done"#
 
     #[tokio::test]
     async fn tools_list_changed_replaces_directory_fail_closed() {
-        let transport = StubTransport::scripted(script(vec![(
-            METHOD_TOOLS_LIST,
-            Ok(json!({"tools": [{
-                "name": "replacement",
-                "description": "new",
-                "inputSchema": {"type": "object"}
-            }]})),
-        )]));
+        let result = Mutex::new(Some(json!({"tools": [{
+            "name": "replacement",
+            "description": "new",
+            "inputSchema": {"type": "object"}
+        }]})));
+        let transport = StubTransport::new(Arc::new(move |_, _| Ok(lock(&result).take())));
         let connection = connected_with(Arc::clone(&transport) as Arc<dyn McpTransport>);
         connection.set_tools(vec![ToolDefinition {
             name: "removed".to_owned(),
@@ -1977,8 +1982,16 @@ done"#
                 .collect::<Vec<_>>(),
             vec!["replacement"]
         );
-        assert_eq!(changes.load(Ordering::Acquire), 2);
+        assert_eq!(changes.load(Ordering::Acquire), 1);
         assert_eq!(transport.requests()[0].0, METHOD_TOOLS_LIST);
+
+        // No second scripted tools/list result. The previous tool must be
+        // revoked even when the server fails to return a valid directory.
+        connection
+            .dispatch_notification(json!({"method": METHOD_TOOLS_LIST_CHANGED}))
+            .await;
+        assert!(connection.tools().is_empty());
+        assert_eq!(changes.load(Ordering::Acquire), 2);
     }
 
     #[tokio::test]

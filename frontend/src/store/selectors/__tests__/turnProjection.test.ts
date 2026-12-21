@@ -97,6 +97,16 @@ describe('isInstructionalUserMessage', () => {
 });
 
 describe('buildTurns', () => {
+    it.each([true, false])('leaves a trailing TodoWrite boundary with the previous task (live=%s)', live => {
+        const todo = { ...systemMsg('todo', 3, 'task_boundary'), metadata: live
+            ? { runId: 'r1', task_id: 'a', turn_index: 1 }
+            : { boundary_kind: 'todo', task_id: 'a', turn_index: 1 } };
+        const prior = [userText('u1', 1), assistantMsg('a1', 2), todo];
+        const next = { ...systemMsg('root', 4, 'task_boundary'), metadata: { boundary_kind: 'run', task_id: 'r2' } };
+        // Optimistic user input precedes the new live root boundary. Replay reverses that pair.
+        const later = live ? [userText('u2', 5), next] : [next, userText('u2', 5)];
+        expect(buildTurns([...prior, ...later]).map(turn => turn.messages)).toEqual([prior, later]);
+    });
     it('keeps native pre-user task boundaries in their own turn during history replay', () => {
         const boundary = systemMsg('boundary', 1, 'task_boundary');
         const next = systemMsg('next-boundary', 4, 'task_boundary');

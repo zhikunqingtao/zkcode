@@ -32,6 +32,7 @@
 //!   依赖的本 crate；`zk_server::interaction::runs` 现为本模块的再导出。
 
 mod activity;
+pub use activity::ActivityPage;
 mod browser_recordings;
 pub use browser_recordings::{BrowserRecordingFinalization, RecordedJourneyPostprocessing};
 mod anomaly;
@@ -55,11 +56,14 @@ pub use session_merge::{
     HandoffQuery, MergePrimaryContext, MergeSummaryInput, SessionMergeOperation,
     SessionMergeRequest,
 };
-pub use session_merge_summary::{MergeInputRef, MergeSummaryUnit, MergeUnitInput};
+pub use session_merge_summary::{MergeInputRef, MergeSummaryUnit, MergeUnitInput, MergeUsage};
+mod family_receipts;
+mod family_recovery;
 mod message;
 mod project;
 mod project_context;
 mod query_request;
+mod report_recovery;
 mod research;
 mod restart_reconciliation;
 mod runtime_health;
@@ -82,9 +86,10 @@ pub use external_tool_request::{ExternalToolAdmission, ExternalToolFacts};
 mod cleanup_reconciliation;
 mod hook_projection;
 pub use hook_projection::HookPresentation;
-pub use team::{TeamDefinition, TeamWorkItem};
+pub use team::{TeamDefinition, TeamWorkItem, TeamWorkerActivity, TeamWorkerSnapshot};
 mod task_boundary;
 mod task_budget;
+mod task_dependencies;
 mod task_diagnostic;
 mod task_display;
 mod task_runtime;
@@ -96,13 +101,16 @@ pub mod error;
 pub mod model;
 pub mod run;
 pub mod time;
+pub mod usage;
 
 pub use anomaly::AnomalyEventRecord;
 pub use artifact::{
     ArtifactEntryRecord, ArtifactManifestRecord, ProducedFileArtifactRecord,
     ProducedShellArtifactRecord,
 };
-pub use checkpoint::{AgentCheckpointRecord, new_agent_checkpoint};
+pub use checkpoint::{
+    AgentCheckpointRecord, checkpoint_messages_are_replayable, new_agent_checkpoint,
+};
 pub use cleanup_reconciliation::ExecutionResourceReleaseProof;
 pub use cron::{
     ClaimCronOccurrence, CronClaimOutcome, CronJobRecord, CronOccurrenceRecord, MAX_CRON_JOBS,
@@ -111,6 +119,7 @@ pub use cron::{
 pub use error::DbError;
 pub use evidence::{
     EvidenceBundleRecord, EvidenceItemRecord, EvidenceOrigin, EvidenceVerdictEventRecord,
+    VerificationKind,
 };
 pub use memory::{MemoryRecord, MemoryScope, MemorySnapshot, MemoryTarget, MemoryUpsert};
 pub use message::MessageAttribution;
@@ -143,12 +152,13 @@ pub use safe_recovery::{
 pub use session::{
     RestoreCostSummary, RestoredToolCall, SessionRuntimeRestore, SnapshotRestoreOutcome,
 };
-pub use snapshot::FileSnapshotRecord;
+pub use snapshot::{FileSnapshotHeader, FileSnapshotRecord};
 pub use swarm::SwarmRecord;
 pub use task_budget::{
     BudgetReservationStatus, DIRECT_CHILD_BUDGET_PERCENT, ROOT_BUDGET_RESERVE_PERCENT,
     TaskBudgetLimits, TaskBudgetReservationRecord, TaskBudgetSnapshot,
 };
+pub use task_dependencies::{InterruptedChildResult, TaskDependencySnapshot};
 pub use task_diagnostic::{
     TaskDiagnostic, TaskDiagnosticCheckpoint, TaskDiagnosticExecutionResource,
     TaskDiagnosticLlmCall, TaskDiagnosticReceipt, TaskDiagnosticResult, TaskDiagnosticRun,
@@ -160,11 +170,12 @@ pub use task_runtime::{
     CreateTaskWithRunOutcome, ExitReason, INLINE_RESULT_LIMIT, InboxStatus,
     MarkTaskNeedsAttentionOutcome, RESULT_HARD_LIMIT, ResultStatus, RunStatus, RunUsageFallback,
     RuntimeTaskRecord, TaskInboxMessage, TaskResultChunk, TaskResultReceiptRecord,
-    TaskResultRecord, TaskStatus, VerificationStatus,
+    TaskResultRecord, TaskStatus, VerificationStatus, bounded_result_summary,
 };
 pub use workbench::{
-    AcceptanceCriterionRecord, CurrentWorkbenchProjection, PreviousWorkbenchDelivery,
-    WorkbenchActiveTool, WorkbenchBindingRecord, WorkbenchRecord, WorkbenchSubtreeUsage,
+    AcceptanceCriterionRecord, CriterionDecision, CurrentWorkbenchProjection,
+    PreviousWorkbenchDelivery, WorkbenchActiveTool, WorkbenchBindingRecord, WorkbenchEvidence,
+    WorkbenchRecord, WorkbenchSubtreeUsage, WorkbenchTaskOverview,
 };
 
 use std::collections::BTreeSet;
@@ -367,7 +378,7 @@ impl Db {
     }
 
     /// writer 连接初始化：`busy_timeout` 后先执行 greenfield 身份门禁，再施加
-    /// 其余 PRAGMA 并运行单份 refinery 基线。已有业务表但缺少最终 schema
+    /// 其余 PRAGMA 并运行 refinery 基线和账本扩展。已有业务表但缺少最终 schema
     /// identity 的数据库会失败关闭；不会尝试回填或叠加建表。
     ///
     /// # Errors

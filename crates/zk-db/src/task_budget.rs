@@ -138,11 +138,12 @@ fn grant_dimension(
     let per_child_cap = floor_percent(root_limit, DIRECT_CHILD_BUDGET_PERCENT);
     let parent_reserve = ceil_percent(root_limit, ROOT_BUDGET_RESERVE_PERCENT);
     let child_pool_cap = root_limit.saturating_sub(parent_reserve);
-    let spend_available = root_limit
+    // Settling a previous wave releases its reservation, not its spend.
+    // Keep the last fifth available to the root across successive waves.
+    let pool_available = child_pool_cap
         .saturating_sub(consumed)
         .saturating_sub(already_reserved);
-    let pool_available = child_pool_cap.saturating_sub(already_reserved);
-    let available = spend_available.min(pool_available).max(0);
+    let available = pool_available.max(0);
     let desired = requested.unwrap_or_else(|| per_child_cap.min(available));
     if desired <= 0 {
         return Err(DbError::Invalid(format!("{name}_BUDGET_UNAVAILABLE")));
@@ -253,7 +254,7 @@ pub(crate) fn reserve_child_budget_in_current_write(
         |row| row.get(0),
     )?;
     if (!root_usage_complete || !current_run_usage_complete)
-        && !crate::runtime_ledger::timeout_usage_exception(conn, &root_run_id)?
+        && !crate::runtime_ledger::permits_incomplete_usage(conn, &root_run_id)?
     {
         return Err(DbError::Invalid("BUDGET_USAGE_INCOMPLETE".to_owned()));
     }
@@ -805,6 +806,19 @@ mod tests {
 
     fn id() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    #[test]
+    fn later_waves_cannot_spend_the_roots_last_fifth() {
+        for name in ["TOKEN", "COST"] {
+            assert_eq!(
+                grant_dimension(name, Some(100), 65, 9, None).unwrap(),
+                Some(6)
+            );
+            assert!(grant_dimension(name, Some(100), 80, 0, None).is_err());
+            assert!(grant_dimension(name, Some(100), 61, 0, Some(20)).is_err());
+            assert_eq!(grant_dimension(name, None, 80, 0, None).unwrap(), None);
+        }
     }
 
     fn root_request(session_id: &str) -> CreateTaskWithRun {

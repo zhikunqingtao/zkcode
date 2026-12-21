@@ -188,6 +188,58 @@ impl crate::Db {
         .await
     }
 
+    /// Read project memory and an explicitly requested layer of user-wide preferences.
+    /// The live owner, its tool ceiling and both scopes are checked in one read transaction.
+    /// Ineligible owners only get the original project snapshot.
+    ///
+    /// # Errors
+    /// Rejects a non-project target. Returns database and tool policy decode errors.
+    pub async fn project_prompt_with_user_preferences(
+        &self,
+        project: MemoryTarget,
+        task_id: &str,
+        run_id: &str,
+    ) -> Result<(MemorySnapshot, Vec<MemoryRecord>), DbError> {
+        if project.scope() != MemoryScope::Project {
+            return Err(DbError::Invalid("expected a project memory target".into()));
+        }
+        let (task_id, run_id) = (task_id.to_owned(), run_id.to_owned());
+        self.with_reader(move |conn| {
+            let tx = conn.transaction()?;
+            let snapshot = read_snapshot(&tx, &project)?;
+            let eligible: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM run_envelopes r
+                    JOIN tasks t ON t.id=r.task_id AND t.current_run_id=r.id
+                    JOIN sessions s ON s.id=t.session_id AND r.session_id=s.id
+                    WHERE r.id=?1 AND t.id=?2 AND s.working_dir=?3
+                      AND s.kind='root' AND s.content_retention='persistent'
+                      AND t.parent_task_id IS NULL AND t.root_task_id=t.id
+                      AND t.task_type='agent' AND t.status='running'
+                      AND r.parent_run_id IS NULL AND r.agent_type='query' AND r.status='running'
+                      AND NOT EXISTS (SELECT 1 FROM tasks m WHERE m.session_id=s.id
+                                      AND m.task_type='mcp' AND m.parent_task_id IS NULL)
+                )",
+                params![run_id, task_id, project.project_path()],
+                |row| row.get(0),
+            )?;
+            let preferences =
+                if eligible && crate::tool_ceiling::run_ceiling(&tx, &run_id)?.allows("Memory") {
+                    let mut stmt = tx.prepare(&format!(
+                        "{MEMORY_SELECT} WHERE scope='global' AND project_path IS NULL
+                     AND source='USER' ORDER BY document_order, id"
+                    ))?;
+                    stmt.query_map([], map_memory_row)?
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    Vec::new()
+                };
+            tx.commit()?;
+            Ok((snapshot, preferences))
+        })
+        .await
+    }
+
     /// Replace one scope atomically if its revision still matches.
     /// # Errors
     /// Rejects stale revisions, duplicate ids and ids owned by other scopes.
@@ -450,6 +502,85 @@ mod tests {
             keywords: None,
             source: None,
         }
+    }
+
+    #[tokio::test]
+    async fn prompt_preferences_require_a_bound_live_persistent_root_and_memory_access() {
+        use crate::tool_ceiling::ToolCeiling;
+
+        let db = crate::Db::open_in_memory().unwrap();
+        let project = MemoryTarget::project("/work").unwrap();
+        db.create_memory(project.clone(), entry("p", "local"))
+            .await
+            .unwrap();
+        db.create_memory(MemoryTarget::global(), entry("g", "user"))
+            .await
+            .unwrap();
+        db.create_memory(
+            MemoryTarget::global(),
+            MemoryUpsert {
+                source: Some("TOOL".into()),
+                ..entry("t", "tool")
+            },
+        )
+        .await
+        .unwrap();
+        let root = db.create_session("m", "/work").await.unwrap();
+        let denied = db.create_session("m", "/work").await.unwrap();
+        let (transient, _lease) = db
+            .create_ephemeral_session("m", "/work", "DEFAULT")
+            .await
+            .unwrap();
+        for (id, session, ceiling) in [
+            ("ok", &root.id, ToolCeiling::default()),
+            (
+                "denied",
+                &denied.id,
+                ToolCeiling {
+                    denied: ["Memory".to_owned()].into(),
+                    ..ToolCeiling::default()
+                },
+            ),
+            ("transient", &transient, ToolCeiling::default()),
+        ] {
+            db.start_conversation_run_with_policy(id, session, "m", None, 0, &ceiling)
+                .await
+                .unwrap();
+        }
+        let (local, personal) = db
+            .project_prompt_with_user_preferences(project.clone(), "ok", "ok")
+            .await
+            .unwrap();
+        assert_eq!(local.entries.len(), 1);
+        assert_eq!(personal.len(), 1);
+        assert_eq!(personal[0].id, "g");
+        for (task, run) in [
+            ("other", "ok"),
+            ("denied", "denied"),
+            ("transient", "transient"),
+            ("missing", "missing"),
+        ] {
+            let (snapshot, preferences) = db
+                .project_prompt_with_user_preferences(project.clone(), task, run)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.entries.len(), 1);
+            assert!(preferences.is_empty());
+        }
+        let (_, preferences) = db
+            .project_prompt_with_user_preferences(
+                MemoryTarget::project("/different").unwrap(),
+                "ok",
+                "ok",
+            )
+            .await
+            .unwrap();
+        assert!(preferences.is_empty());
+        assert!(
+            db.project_prompt_with_user_preferences(MemoryTarget::global(), "ok", "ok")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

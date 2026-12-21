@@ -32,6 +32,8 @@ ignore = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 base64 = { workspace = true }
 encoding_rs = { workspace = true }
+# Streaming HTML tokenizer for WebFetch. No DOM or network features.
+html5gum = { version = "=0.9.2", default-features = false }
 image = { workspace = true, features = ["bmp"] }
 # Batch 2 P0-1（Edit 工具）：SHA-256 读后写冲突检测（对照旧
 # `FileVersionTracker.computeHash` = MessageDigest SHA-256 + 小写 hex）+

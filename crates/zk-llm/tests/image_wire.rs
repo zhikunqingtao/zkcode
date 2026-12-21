@@ -116,7 +116,13 @@ async fn real_chat_anthropic_and_responses_preserve_image_bytes_without_internal
         ),
         ("kimi-code", "k3.1-pro-highspeed", "/v1/chat/completions"),
         ("anthropic", "claude-sonnet-4-6", "/v1/messages"),
-        ("zenmux", "openai/gpt-6-astra", "/v1/responses"),
+        ("zenmux", "openai/gpt-6.3-astra", "/v1/responses"),
+        ("openai", "gpt-6.3-astra", "/v1/responses"),
+        (
+            "zenmux",
+            "anthropic/claude-fable-5.2",
+            "/v1/chat/completions",
+        ),
     ] {
         let config = ProviderConfig::new(
             name,
@@ -136,7 +142,7 @@ async fn real_chat_anthropic_and_responses_preserve_image_bytes_without_internal
         };
         let mut request = ChatRequest::new(model);
         request.current_user_message_id = Some(format!("immutable-current-identity-{name}"));
-        let remote = matches!(name, "kimi-code" | "moonshot");
+        let remote = matches!(name, "kimi-code" | "moonshot") || model.starts_with("anthropic/");
         request.messages.push(ChatMessage::user_with_images("inspect", vec![ImageSource {
             media_type: "image/png".into(),
             data: if remote { None } else { Some(base64::engine::general_purpose::STANDARD.encode(&png)) },
@@ -175,7 +181,7 @@ async fn real_chat_anthropic_and_responses_preserve_image_bytes_without_internal
             .iter()
             .filter(|(path, _)| path == "/image")
             .count(),
-        2
+        3
     );
     server.abort();
 }
@@ -318,7 +324,7 @@ fn assert_image_body(name: &str, body: &Value, png: &[u8], base: &str) {
         "anthropic" => body["messages"][0]["content"][1]["source"]["data"]
             .as_str()
             .unwrap(),
-        "zenmux" => {
+        "zenmux" | "openai" if body.get("input").is_some() => {
             body["input"][0]["content"][1]["image_url"]
                 .as_str()
                 .unwrap()

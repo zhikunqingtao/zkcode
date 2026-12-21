@@ -1,0 +1,264 @@
+来源	源路径	类型	主题或保留原因	zkcode 核对入口	本地后端文件 SHA256
+main	.env.example	适配	环境变量与注册表	.env.example,crates/zk-llm/src/config.rs,scripts/dev/exec-env.py	—
+main	.gitignore	保留在源仓	JVM 构建与原项目产物规则	—	—
+main	CHANGELOG.md	适配	按 zkcode 实际功能重新说明	README.md,docs/configuration.md	—
+main	CONTRIBUTING.md	适配	按 zkcode 实际功能重新说明	README.md,docs/configuration.md	—
+main	Dockerfile	保留在源仓	容器部署与验证	—	—
+main	README.md	适配	按 zkcode 实际功能重新说明	README.md,docs/configuration.md	—
+main	backend/pom.xml	保留在源仓	JVM 构建与原项目产物规则	—	—
+main	backend/src/main/java/com/aicodeassistant/artifact/meoo/MeooCliClient.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/main/java/com/aicodeassistant/artifact/meoo/MeooException.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/main/java/com/aicodeassistant/artifact/meoo/MeooPublicationService.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/main/java/com/aicodeassistant/command/impl/MemoryCommand.java	适配	记忆编辑入口	crates/zk-server/src/command/builtin/memory.rs	—
+main	backend/src/main/java/com/aicodeassistant/command/impl/PublishMeooCommand.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/main/java/com/aicodeassistant/command/impl/PublishOssCommand.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/main/java/com/aicodeassistant/command/impl/SkillCommand.java	适配	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	backend/src/main/java/com/aicodeassistant/config/meoo/MeooPublishProperties.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/main/java/com/aicodeassistant/config/oss/OssPublishProperties.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/main/java/com/aicodeassistant/controller/McpCapabilityController.java	适配	MCP 能力与连接归属	crates/zk-mcp/src/manager.rs,crates/zk-server/src/api/mcp.rs,crates/zk-mcp/src/run_scope.rs	—
+main	backend/src/main/java/com/aicodeassistant/controller/MemoryController.java	适配	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/main/java/com/aicodeassistant/controller/ModelController.java	适配	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/main/java/com/aicodeassistant/controller/QueryController.java	适配	工具结果与权威快照	crates/zk-engine/src/conversation_service.rs,crates/zk-server/src/api/mapping.rs,crates/zk-db/src/convert.rs,frontend/src/api/dispatch.ts	—
+main	backend/src/main/java/com/aicodeassistant/coordinator/CoordinatorPromptBuilder.java	适配	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/main/java/com/aicodeassistant/coordinator/CoordinatorService.java	适配	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/main/java/com/aicodeassistant/engine/ApiRetryService.java	适配	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/main/java/com/aicodeassistant/engine/CompactionHistory.java	适配	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/main/java/com/aicodeassistant/engine/ContextCompactor.java	适配	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/main/java/com/aicodeassistant/engine/ModelTierService.java	适配	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/main/java/com/aicodeassistant/engine/QueryEngine.java	适配	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/main/java/com/aicodeassistant/engine/QueryLoopState.java	适配	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/main/java/com/aicodeassistant/engine/QueryMessageHandler.java	适配	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/main/java/com/aicodeassistant/engine/TokenBudgetGuard.java	适配	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/main/java/com/aicodeassistant/engine/TokenCounter.java	适配	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/main/java/com/aicodeassistant/engine/tracking/ToolCallTracker.java	适配	按调用统计工具失败	crates/zk-engine/src/tool_tracker.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/BailianTokenPlanModels.java	适配	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/DashScopeModels.java	适配	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/LlmApiException.java	适配	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/LlmProviderRegistry.java	适配	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/LlmProvidersProperties.java	适配	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/MinimaxTokenPlanModels.java	适配	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/ModelAwareRetryPolicy.java	适配	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/ModelCapabilities.java	适配	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/ModelDegradationChain.java	适配	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/ModelRegistry.java	适配	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/MultiProviderConfiguration.java	适配	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/OpenRouterModels.java	适配	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/ProviderErrorClassifier.java	适配	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/StreamChatCallback.java	适配	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/impl/ApiTokenPrice.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/impl/OpenAiCompatibleProvider.java	适配	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/main/java/com/aicodeassistant/llm/impl/StreamTransportAttempt.java	适配	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/main/java/com/aicodeassistant/mcp/McpClientManager.java	适配	MCP 能力与连接归属	crates/zk-mcp/src/manager.rs,crates/zk-server/src/api/mcp.rs,crates/zk-mcp/src/run_scope.rs	—
+main	backend/src/main/java/com/aicodeassistant/memdir/MemdirService.java	适配	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/main/java/com/aicodeassistant/memdir/MemoryTool.java	适配	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/main/java/com/aicodeassistant/model/Usage.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	—
+main	backend/src/main/java/com/aicodeassistant/prompt/EffectiveSystemPromptBuilder.java	适配	提示、执行与摘要指纹	crates/zk-engine/src/system_prompt.rs,crates/zk-db/src/run.rs,crates/zk-engine/src/engine.rs	—
+main	backend/src/main/java/com/aicodeassistant/prompt/MemoryPromptService.java	适配	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/main/java/com/aicodeassistant/prompt/SystemPromptBuilder.java	适配	提示、执行与摘要指纹	crates/zk-engine/src/system_prompt.rs,crates/zk-db/src/run.rs,crates/zk-engine/src/engine.rs	—
+main	backend/src/main/java/com/aicodeassistant/run/RunControlService.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	—
+main	backend/src/main/java/com/aicodeassistant/run/RunEnvelope.java	适配	提示、执行与摘要指纹	crates/zk-engine/src/system_prompt.rs,crates/zk-db/src/run.rs,crates/zk-engine/src/engine.rs	—
+main	backend/src/main/java/com/aicodeassistant/run/RunTracker.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	—
+main	backend/src/main/java/com/aicodeassistant/service/ProjectMemoryService.java	适配	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/main/java/com/aicodeassistant/session/SessionManager.java	适配	消息与会话存储	crates/zk-db/src/message.rs,crates/zk-db/src/session.rs,crates/zk-server/src/api/mapping.rs	—
+main	backend/src/main/java/com/aicodeassistant/session/SessionMessagePersistence.java	适配	消息与会话存储	crates/zk-db/src/message.rs,crates/zk-db/src/session.rs,crates/zk-server/src/api/mapping.rs	—
+main	backend/src/main/java/com/aicodeassistant/session/merge/MergeSummaryService.java	适配	会话合并	crates/zk-server/src/session_merge_summary.rs	—
+main	backend/src/main/java/com/aicodeassistant/skill/SkillDefinition.java	适配	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	backend/src/main/java/com/aicodeassistant/skill/SkillExecutor.java	适配	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	backend/src/main/java/com/aicodeassistant/skill/SkillToolValidator.java	适配	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/agent/AgentTool.java	适配	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/agent/SubAgentExecutor.java	适配	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/impl/GrepTool.java	适配	代码搜索	crates/zk-tools/src/grep.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/impl/WebSearchTool.java	适配	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/interaction/SleepTool.java	适配	等待与取消	crates/zk-tools/src/sleep.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/process/ManagedProcessRunner.java	适配	进程输出与生命周期	crates/zk-tools/src/process.rs,crates/zk-tools/src/bash.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/search/DeepSeekSearchBackend.java	适配	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/search/McpWebSearchBackend.java	适配	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/search/SearchOptions.java	适配	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/search/WebSearchBackend.java	适配	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/search/WebSearchBackendFactory.java	适配	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/main/java/com/aicodeassistant/tool/verify/VerifyJourneyTool.java	适配	验证与资源回收	crates/zk-tools/src/verify_journey,crates/zk-server/tests/verify_journey_native.rs	—
+main	backend/src/main/java/com/aicodeassistant/websocket/ServerMessage.java	适配	工具结果与权威快照	crates/zk-engine/src/conversation_service.rs,crates/zk-server/src/api/mapping.rs,crates/zk-db/src/convert.rs,frontend/src/api/dispatch.ts	—
+main	backend/src/main/java/com/aicodeassistant/websocket/WebSocketController.java	适配	工具结果与权威快照	crates/zk-engine/src/conversation_service.rs,crates/zk-server/src/api/mapping.rs,crates/zk-db/src/convert.rs,frontend/src/api/dispatch.ts	—
+main	backend/src/main/resources/application.yml	适配	环境变量与注册表	.env.example,crates/zk-llm/src/config.rs,scripts/dev/exec-env.py	—
+main	backend/src/main/resources/model-prices.md	适配	人民币参考价	crates/zk-engine/src/llm_ledger/model-prices.md,crates/zk-engine/src/llm_ledger/cny.rs	—
+main	backend/src/main/resources/skills/bundled/commit.md	适配	内置技能	crates/zk-server/resources/skills/bundled/commit.md	—
+main	backend/src/main/resources/skills/bundled/csv-data-summarizer.md	适配	内置技能	crates/zk-server/resources/skills/bundled/csv-data-summarizer.md	—
+main	backend/src/main/resources/skills/bundled/pr.md	适配	内置技能	crates/zk-server/resources/skills/bundled/pr.md	—
+main	backend/src/main/resources/skills/bundled/prompt-engineering.md	适配	内置技能	crates/zk-server/resources/skills/bundled/prompt-engineering.md	—
+main	backend/src/main/resources/skills/bundled/software-architecture.md	适配	内置技能	crates/zk-server/resources/skills/bundled/software-architecture.md	—
+main	backend/src/test/java/com/aicodeassistant/artifact/meoo/MeooCliClientTest.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/test/java/com/aicodeassistant/artifact/meoo/MeooPublicationPolicyTest.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/test/java/com/aicodeassistant/artifact/meoo/MeooPublicationServiceTest.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/test/java/com/aicodeassistant/command/impl/GitCommitCommandTest.java	对照	显式提交权限	crates/zk-server/src/command/builtin/git_commit.rs	—
+main	backend/src/test/java/com/aicodeassistant/command/impl/PublishMeooCommandTest.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/test/java/com/aicodeassistant/command/impl/PublishOssCommandTest.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/test/java/com/aicodeassistant/config/oss/OssPublishPropertiesTest.java	保留在源仓	原项目专属发布渠道	—	—
+main	backend/src/test/java/com/aicodeassistant/controller/FileControllerWorkspaceTest.java	对照	工作区授权	crates/zk-server/src/file_access.rs	—
+main	backend/src/test/java/com/aicodeassistant/controller/McpCapabilityControllerToggleTest.java	对照	MCP 能力与连接归属	crates/zk-mcp/src/manager.rs,crates/zk-server/src/api/mcp.rs,crates/zk-mcp/src/run_scope.rs	—
+main	backend/src/test/java/com/aicodeassistant/controller/MemoryControllerTest.java	对照	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/test/java/com/aicodeassistant/controller/QueryControllerToolCallsTest.java	对照	工具结果与权威快照	crates/zk-engine/src/conversation_service.rs,crates/zk-server/src/api/mapping.rs,crates/zk-db/src/convert.rs,frontend/src/api/dispatch.ts	—
+main	backend/src/test/java/com/aicodeassistant/coordinator/CoordinatorPromptBuilderTest.java	对照	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/coordinator/CoordinatorServiceTest.java	对照	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/coordinator/SwarmWorkerRunnerModelTest.java	对照	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/engine/ApiRetryDiagnosticsTest.java	对照	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/test/java/com/aicodeassistant/engine/ContextCompactorTest.java	对照	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/test/java/com/aicodeassistant/engine/OpenAiChatContinuationIntegrationTest.java	对照	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/test/java/com/aicodeassistant/engine/ProviderStateBudgetTest.java	对照	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/test/java/com/aicodeassistant/engine/QueryEngineErrorRecoveryTest.java	对照	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/test/java/com/aicodeassistant/engine/QueryEngineMediaRecoveryTest.java	对照	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/test/java/com/aicodeassistant/engine/QueryEnginePromptHashIntegrationTest.java	对照	提示、执行与摘要指纹	crates/zk-engine/src/system_prompt.rs,crates/zk-db/src/run.rs,crates/zk-engine/src/engine.rs	—
+main	backend/src/test/java/com/aicodeassistant/engine/QueryEngineUnitTest.java	对照	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/test/java/com/aicodeassistant/engine/UserImageRequestIntegrationTest.java	对照	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	—
+main	backend/src/test/java/com/aicodeassistant/engine/tracking/ToolCallTrackerTest.java	对照	按调用统计工具失败	crates/zk-engine/src/tool_tracker.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/AliyunConfigVerificationTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/AliyunIntegrationTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/BailianDeepSeekConfigurationTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/BailianGlmIntegrationTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/KimiCodeIntegrationTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/LlmFallbackChainTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/LlmHttpPropertiesBindingTest.java	对照	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/McpModelCompatibilityLiveTest.java	对照	MCP 能力与连接归属	crates/zk-mcp/src/manager.rs,crates/zk-server/src/api/mcp.rs,crates/zk-mcp/src/run_scope.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/MinimaxTokenPlanIntegrationTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/ModelDegradationChainTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/ModelRegistryConfigurationTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/ModelRegistryThinkingModeTest.java	对照	模型配置及路由	crates/zk-llm/src/config.rs,crates/zk-llm/src/registry.rs,crates/zk-llm/src/models.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenAiAstraProviderTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenAiCompatibleProviderBudgetTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenAiCompatibleProviderCacheTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenAiCompatibleProviderGlmRequestTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenAiCompatibleProviderStreamRetryTest.java	对照	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenAiCompatibleProviderStreamTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenAiCompatibleProviderThinkingTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenAiCompatibleProviderToolCallStreamingTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenRouterIntegrationTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenRouterReasoningLiveTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OpenRouterReasoningTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/OutboundImageWireIdentityTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/ProviderErrorClassifierTest.java	对照	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/VisionModelRouterTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/ZenMuxModelCatalogTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/ZenMuxResponsesProviderTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/impl/ApiTokenPriceTest.java	对照	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/impl/ChatReasoningContinuationTest.java	对照	供应商协议与转发	crates/zk-llm/src/openai_compat.rs,crates/zk-llm/src/responses.rs,crates/zk-llm/src/zenmux_claude.rs,crates/zk-llm/tests/provider_routing_wire.rs	—
+main	backend/src/test/java/com/aicodeassistant/llm/impl/GenerationTransportReplayTest.java	对照	传输与错误分类	crates/zk-llm/src/generation_transport.rs,crates/zk-llm/src/error.rs,crates/zk-llm/src/registry.rs	—
+main	backend/src/test/java/com/aicodeassistant/mcp/McpClientManagerLifecycleTest.java	对照	MCP 能力与连接归属	crates/zk-mcp/src/manager.rs,crates/zk-server/src/api/mcp.rs,crates/zk-mcp/src/run_scope.rs	—
+main	backend/src/test/java/com/aicodeassistant/mcp/OneKeyRegistryIntegrationTest.java	对照	MCP 能力与连接归属	crates/zk-mcp/src/manager.rs,crates/zk-server/src/api/mcp.rs,crates/zk-mcp/src/run_scope.rs	—
+main	backend/src/test/java/com/aicodeassistant/mcp/ZhipuMcpConfigTest.java	对照	MCP 能力与连接归属	crates/zk-mcp/src/manager.rs,crates/zk-server/src/api/mcp.rs,crates/zk-mcp/src/run_scope.rs	—
+main	backend/src/test/java/com/aicodeassistant/memdir/MemdirGoldenTest.java	对照	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/test/java/com/aicodeassistant/memdir/MemdirUserEditTest.java	对照	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/test/java/com/aicodeassistant/memdir/MemoryFileSnapshotTest.java	对照	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/test/java/com/aicodeassistant/memdir/MemorySystemTest.java	对照	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/test/java/com/aicodeassistant/persistence/DatabasePersistenceTest.java	对照	消息与会话存储	crates/zk-db/src/message.rs,crates/zk-db/src/session.rs,crates/zk-server/src/api/mapping.rs	—
+main	backend/src/test/java/com/aicodeassistant/prompt/EffectiveSystemPromptBuilderTest.java	对照	提示、执行与摘要指纹	crates/zk-engine/src/system_prompt.rs,crates/zk-db/src/run.rs,crates/zk-engine/src/engine.rs	—
+main	backend/src/test/java/com/aicodeassistant/prompt/MemoryPromptServiceTest.java	对照	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/test/java/com/aicodeassistant/prompt/SystemPromptBuilderTest.java	对照	提示、执行与摘要指纹	crates/zk-engine/src/system_prompt.rs,crates/zk-db/src/run.rs,crates/zk-engine/src/engine.rs	—
+main	backend/src/test/java/com/aicodeassistant/run/RunControlServicePromptHashTest.java	对照	提示、执行与摘要指纹	crates/zk-engine/src/system_prompt.rs,crates/zk-db/src/run.rs,crates/zk-engine/src/engine.rs	—
+main	backend/src/test/java/com/aicodeassistant/service/ProjectMemoryServiceBoundaryTest.java	对照	记忆编辑与读取	crates/zk-server/src/api/memory.rs,frontend/src/store/memoryStore.ts,crates/zk-engine/src/memory_retrieval.rs	—
+main	backend/src/test/java/com/aicodeassistant/service/PublicMessageProjectionTest.java	对照	工具结果与权威快照	crates/zk-engine/src/conversation_service.rs,crates/zk-server/src/api/mapping.rs,crates/zk-db/src/convert.rs,frontend/src/api/dispatch.ts	—
+main	backend/src/test/java/com/aicodeassistant/session/ProviderResponseStatePersistenceTest.java	对照	消息与会话存储	crates/zk-db/src/message.rs,crates/zk-db/src/session.rs,crates/zk-server/src/api/mapping.rs	—
+main	backend/src/test/java/com/aicodeassistant/session/SessionManagerMessageIdempotencyTest.java	对照	消息与会话存储	crates/zk-db/src/message.rs,crates/zk-db/src/session.rs,crates/zk-server/src/api/mapping.rs	—
+main	backend/src/test/java/com/aicodeassistant/session/merge/MergePackageServiceTest.java	对照	会话合并	crates/zk-server/src/session_merge_summary.rs	—
+main	backend/src/test/java/com/aicodeassistant/session/merge/MergeSummaryServiceTest.java	对照	会话合并	crates/zk-server/src/session_merge_summary.rs	—
+main	backend/src/test/java/com/aicodeassistant/skill/BundledSkillPromptTest.java	对照	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/skill/SkillAvailabilityTest.java	对照	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/skill/SkillReviewScopeTest.java	对照	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/skill/SkillSupplementaryInstructionsTest.java	对照	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/agent/AgentToolGoldenTest.java	对照	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/agent/QualityGuidanceRequestIntegrationTest.java	对照	提示、执行与摘要指纹	crates/zk-engine/src/system_prompt.rs,crates/zk-db/src/run.rs,crates/zk-engine/src/engine.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/agent/SubAgentToolPoolTest.java	对照	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/agent/SubAgentWorktreeLifecycleTest.java	对照	委派与授权	crates/zk-engine/src/engine.rs,crates/zk-engine/src/system_prompt.rs,crates/zk-tools/src/agent_tool.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/impl/GrepToolFallbackContextTest.java	对照	代码搜索	crates/zk-tools/src/grep.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/process/ManagedProcessRunnerTest.java	对照	进程输出与生命周期	crates/zk-tools/src/process.rs,crates/zk-tools/src/bash.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/search/DeepSeekSearchBackendTest.java	对照	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/search/DeepSeekSearchRetryRegressionTest.java	对照	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/search/McpWebSearchBackendTest.java	对照	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/search/WebSearchBackendFactoryTest.java	对照	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/search/WebSearchConfigurationRegressionTest.java	对照	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/test/java/com/aicodeassistant/tool/search/WebSearchProtocolRegressionTest.java	对照	搜索协议和渠道选择	crates/zk-tools/src/web_search.rs,crates/zk-server/src/deepseek_search.rs,crates/zk-server/src/mcp_search.rs	—
+main	backend/src/test/java/com/aicodeassistant/verify/VerifyJourneyEdgeCaseTest.java	对照	验证与资源回收	crates/zk-tools/src/verify_journey,crates/zk-server/tests/verify_journey_native.rs	—
+main	backend/src/test/java/com/aicodeassistant/websocket/AssistantSegmentContractTest.java	对照	工具结果与权威快照	crates/zk-engine/src/conversation_service.rs,crates/zk-server/src/api/mapping.rs,crates/zk-db/src/convert.rs,frontend/src/api/dispatch.ts	—
+main	backend/src/test/java/com/aicodeassistant/websocket/WebSocketQueryErrorTest.java	对照	工具结果与权威快照	crates/zk-engine/src/conversation_service.rs,crates/zk-server/src/api/mapping.rs,crates/zk-db/src/convert.rs,frontend/src/api/dispatch.ts	—
+main	backend/src/test/java/com/aicodeassistant/websocket/WebSocketSkillConfigurationTest.java	对照	技能参数与可用性	crates/zk-server/src/skill/registry.rs,crates/zk-server/src/skill/tool.rs	—
+main	docker-compose.yml	保留在源仓	容器部署与验证	—	—
+main	docker-entrypoint.sh	保留在源仓	容器部署与验证	—	—
+main	docs/README_EN.md	适配	按 zkcode 实际功能重新说明	README.md,docs/configuration.md	—
+main	docs/ZhikunCode-Architecture.html	适配	按 zkcode 实际功能重新说明	README.md,docs/configuration.md	—
+main	docs/ZhikunCode-Capability-Overview.html	适配	按 zkcode 实际功能重新说明	README.md,docs/configuration.md	—
+main	docs/assets/mobile-access/phone-4g.png	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/mobile-to-android-20261028/cover.jpg	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/mobile-to-android-20261028/demo.mp4	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/SHA256SUMS	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/video-ctrip-poster.jpg	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/video-dws-calendar-files-poster.jpg	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/video-shopping-poster.jpg	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/video-sms-call-poster.jpg	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/处理与校验说明.txt	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/开始阅读.html	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/校验结果.json	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/脱敏展示版.zip	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/视频/01-手机日历与DWS-脱敏.mp4	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/视频/02-短信与拨号-脱敏.mp4	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/视频/03-携程网页操作-脱敏.mp4	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/case-studies/assets/zkcode-mobile-20261031/视频/04-淘宝京东操作-脱敏.mp4	保留在源仓	上游演示资产，未作为本次验收依据	—	—
+main	docs/deployment/meoo.md	保留在源仓	原项目专属发布渠道	—	—
+main	docs/index.html	适配	按 zkcode 实际功能重新说明	README.md,docs/configuration.md	—
+main	docs/mobile-access.md	适配	个人回环网关	docs/mobile-access.md,scripts/mobile-access	—
+main	docs/sitemap.xml	适配	按 zkcode 实际功能重新说明	README.md,docs/configuration.md	—
+main	frontend/e2e/axe.spec.ts	更新	React 同路径核对	frontend/e2e/axe.spec.ts	—
+main	frontend/e2e/home-welcome.spec.ts	更新	React 同路径核对	frontend/e2e/home-welcome.spec.ts	—
+main	frontend/e2e/memory-points.spec.ts	更新	React 同路径核对	frontend/e2e/memory-points.spec.ts	—
+main	frontend/e2e/simple-workbench.spec.ts	保留在源仓	简洁工作台已按既定范围移除	—	—
+main	frontend/e2e/visual-regression.spec.ts	更新	React 同路径核对	frontend/e2e/visual-regression.spec.ts	—
+main	frontend/src/App.tsx	更新	React 同路径核对	frontend/src/App.tsx	—
+main	frontend/src/__tests__/api/dispatchErrorEvent.test.ts	更新	React 同路径核对	frontend/src/__tests__/api/dispatchErrorEvent.test.ts	—
+main	frontend/src/__tests__/stores/routeBoundary.test.ts	更新	React 同路径核对	frontend/src/__tests__/stores/routeBoundary.test.ts	—
+main	frontend/src/__tests__/stores/storeLifecycle.test.ts	更新	React 同路径核对	frontend/src/__tests__/stores/storeLifecycle.test.ts	—
+main	frontend/src/api/dispatch.ts	更新	React 同路径核对	frontend/src/api/dispatch.ts	—
+main	frontend/src/api/stompClient.connection.test.ts	对照	原生 WebSocket 连接与恢复	frontend/src/api/stompClient.connection.test.ts,crates/zk-server/src/ws/restore.rs	—
+main	frontend/src/api/stompClient.ts	对照	原生 WebSocket 连接与恢复	frontend/src/api/stompClient.ts,crates/zk-server/src/ws/restore.rs	—
+main	frontend/src/components/input/PromptInput/PromptComposerChips.tsx	更新	React 同路径核对	frontend/src/components/input/PromptInput/PromptComposerChips.tsx	—
+main	frontend/src/components/input/PromptInput/usePromptAttachments.ts	对照	模型支持能力由服务端路由	frontend/src/components/input/PromptInput/usePromptAttachments.ts,crates/zk-llm/src/vision_router.rs	—
+main	frontend/src/components/layout/Header.test.tsx	对照	响应式用量入口	frontend/src/components/layout/Header.test.tsx,frontend/src/components/status/UsageSummary.tsx	—
+main	frontend/src/components/layout/Header.tsx	更新	响应式用量入口	frontend/src/components/layout/Header.tsx,frontend/src/components/status/UsageSummary.tsx	—
+main	frontend/src/components/layout/SessionTitle.tsx	更新	React 同路径核对	frontend/src/components/layout/SessionTitle.tsx	—
+main	frontend/src/components/memory/MemoryPage.test.tsx	对照	React 同路径核对	frontend/src/components/memory/MemoryPage.test.tsx	—
+main	frontend/src/components/memory/MemoryPage.tsx	更新	React 同路径核对	frontend/src/components/memory/MemoryPage.tsx	—
+main	frontend/src/components/message/EmptyHero.tsx	更新	React 同路径核对	frontend/src/components/message/EmptyHero.tsx	—
+main	frontend/src/components/settings/SettingsPanel.tsx	更新	React 同路径核对	frontend/src/components/settings/SettingsPanel.tsx	—
+main	frontend/src/components/status/UsageSummary.test.tsx	更新	用量改由服务端实际请求统计	frontend/src/components/status/UsageSummary.test.tsx,frontend/src/components/status/UsageSummary.tsx,crates/zk-db/src/usage.rs	—
+main	frontend/src/components/status/UsageSummary.tsx	更新	用量改由服务端实际请求统计	frontend/src/components/status/UsageSummary.tsx,crates/zk-db/src/usage.rs	—
+main	frontend/src/components/theme/InkCalligraphyTitle.tsx	更新	React 同路径核对	frontend/src/components/theme/InkCalligraphyTitle.tsx	—
+main	frontend/src/components/theme/__tests__/InkCalligraphyTitle.test.tsx	更新	React 同路径核对	frontend/src/components/theme/__tests__/InkCalligraphyTitle.test.tsx	—
+main	frontend/src/components/theme/hero-calligraphy.ts	更新	React 同路径核对	frontend/src/components/theme/hero-calligraphy.ts	—
+main	frontend/src/components/ui/__tests__/primitives.spec.tsx	更新	React 同路径核对	frontend/src/components/ui/__tests__/primitives.spec.tsx	—
+main	frontend/src/hooks/useAPOSInitialization.test.tsx	对照	React 同路径核对	frontend/src/hooks/useAPOSInitialization.test.tsx	—
+main	frontend/src/hooks/useAPOSInitialization.ts	更新	React 同路径核对	frontend/src/hooks/useAPOSInitialization.ts	—
+main	frontend/src/store/configStore.ts	更新	React 同路径核对	frontend/src/store/configStore.ts	—
+main	frontend/src/store/memoryStore.test.ts	更新	React 同路径核对	frontend/src/store/memoryStore.test.ts	—
+main	frontend/src/store/memoryStore.ts	更新	React 同路径核对	frontend/src/store/memoryStore.ts	—
+main	frontend/src/store/messageStore.ts	更新	React 同路径核对	frontend/src/store/messageStore.ts	—
+main	frontend/src/store/selectors/__tests__/turnProjection.test.ts	对照	用量改由服务端实际请求统计	frontend/src/store/selectors/__tests__/turnProjection.test.ts,frontend/src/components/status/UsageSummary.tsx,crates/zk-db/src/usage.rs	—
+main	frontend/src/store/selectors/turnProjection.ts	对照	用量改由服务端实际请求统计	frontend/src/store/selectors/turnProjection.ts,frontend/src/components/status/UsageSummary.tsx,crates/zk-db/src/usage.rs	—
+main	frontend/src/styles/ink-havoc.css	更新	React 同路径核对	frontend/src/styles/ink-havoc.css	—
+main	frontend/src/types/index.ts	更新	React 同路径核对	frontend/src/types/index.ts	—
+main	scripts/mobile-access/mobile-access.Caddyfile	适配	个人回环网关	docs/mobile-access.md,scripts/mobile-access	—
+main	scripts/mobile-access/start-mobile.sh	适配	个人回环网关	docs/mobile-access.md,scripts/mobile-access	—
+main	scripts/mobile-access/verify.py	适配	个人回环网关	docs/mobile-access.md,scripts/mobile-access	—
+main	scripts/test-openai-docker-config.py	保留在源仓	容器部署与验证	—	—
+local	backend/src/main/java/com/aicodeassistant/config/database/V028_AddRunCostAttribution.java	适配	运行请求的存储字段	crates/zk-db/migrations/V3__llm_usage_metrics.sql,crates/zk-db/src/usage.rs	82a98ed14e99469e7932e0e402474f20c51834d8b22284c030b796395f0831c7
+local	backend/src/main/java/com/aicodeassistant/controller/UsageController.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	f3bc2be916b610f3ecf75c788af9faa9066b5993a262a3d88e96798d5c4caea0
+local	backend/src/main/java/com/aicodeassistant/engine/QueryEngine.java	适配	上下文与运行恢复	crates/zk-engine/src/engine.rs,crates/zk-engine/src/recovery.rs,crates/zk-engine/src/context	7c88f336b973842f41b0cdf29d9ad1ca1ceb092f83272230731644b77c920ae0
+local	backend/src/main/java/com/aicodeassistant/model/Usage.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	f92c23b5037d668fca16514e84039c668f12b740d2d06e36fabca209e7949420
+local	backend/src/main/java/com/aicodeassistant/run/RunControlService.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	9d2ae887f1c0e3c18b564d6af85c548bbc987cb79d7523c20a2417ffc36be4ae
+local	backend/src/main/java/com/aicodeassistant/run/RunTracker.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	1d016ab3c62c64fa6ecb3594ef7931093033601ce834ab4f74f4d7267fc7de57
+local	backend/src/main/java/com/aicodeassistant/run/UsageSummaryRepository.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	80780bf644e0d4c62dd97589e4d52e98019333c22b3bb86a7a9ef65109dc9e4d
+local	backend/src/main/java/com/aicodeassistant/service/SessionRepository.java	适配	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	101d7370aa24d483a1b6e125d731c17984fb62450a5da1c981944d6137fdc608
+local	backend/src/main/resources/model-prices.md	适配	人民币参考价	crates/zk-engine/src/llm_ledger/model-prices.md,crates/zk-engine/src/llm_ledger/cny.rs	3ae3fbe792e018baeb41a9eb5fb54165cea41edb0e4b1f6075e2da43d4244e0f
+local	backend/src/test/java/com/aicodeassistant/config/database/V028AddRunCostAttributionTest.java	对照	运行请求的存储字段	crates/zk-db/migrations/V3__llm_usage_metrics.sql,crates/zk-db/src/usage.rs	6b727ead2697e0d8725517830dc1309678d4e4293556b197d12eb962a1cde88a
+local	backend/src/test/java/com/aicodeassistant/controller/UsageSummaryControllerTest.java	对照	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	588b0a84d871f7e045fe74cf113a4f950c4f0b9f70256a3883a69fe6e3eb40a5
+local	backend/src/test/java/com/aicodeassistant/model/UsageTest.java	对照	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	7ecd8b338261958019a043f76cba798e1c208cb361df10b6ff79a148ec16cf7a
+local	backend/src/test/java/com/aicodeassistant/run/RunControlServiceSessionUsageTest.java	对照	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	16ef2eff8e459cc16c94c6755e6ed90b59d98b1d5be34aee8d0e6ae855fd68d5
+local	backend/src/test/java/com/aicodeassistant/run/RunControlServiceUsageSnapshotTest.java	对照	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	295f43c77696049faca079bfed6c533a380ac07aa569f93d5e9a841f026874bc
+local	backend/src/test/java/com/aicodeassistant/run/UsageSummaryRepositoryTest.java	对照	用量、费用与请求归属	crates/zk-engine/src/llm_ledger.rs,crates/zk-db/src/usage.rs,crates/zk-server/src/api/run.rs,crates/zk-server/tests/usage_api.rs	aa403dceb24981aed7fa141526e4038541127c24d24534e9e3597d51ac04f665
+local	frontend/decision-model.png	保留在源仓	本地辅助材料，未发现运行依赖	—	—
+local	frontend/decision-model.txt	保留在源仓	本地辅助材料，未发现运行依赖	—	—

@@ -62,6 +62,37 @@ fn insert_unit(
     }
     Ok(())
 }
+/// Physical usage for the entire operation, including attempts before a resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeUsage {
+    pub tokens: i64,
+    pub cost_nanos_usd: i64,
+    pub usage_complete: bool,
+    pub pricing_status: &'static str,
+}
+
+/// Each run may contain many summary units. A semi-join counts each call once.
+/// Input is already inclusive of cache reads and writes. Preserve partial reports.
+pub(super) fn read_merge_usage(conn: &Connection, id: &str) -> Result<MergeUsage, DbError> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(SUM(input_tokens),0) + COALESCE(SUM(output_tokens),0),
+                COALESCE(SUM(cost_nanos_usd),0), COALESCE(MIN(usage_complete),1),
+                COALESCE(MAX(status!='started' AND cost_nanos_usd IS NULL),0)
+         FROM llm_calls WHERE run_id IN
+           (SELECT run_id FROM session_merge_attempts WHERE operation_id=?1)",
+        [id],
+        |row| {
+            Ok(MergeUsage {
+                tokens: row.get(0)?,
+                cost_nanos_usd: row.get(1)?,
+                usage_complete: row.get(2)?,
+                pricing_status: if row.get(3)? { "unknown" } else { "known" },
+            })
+        },
+    )?)
+}
+
 impl Db {
     /// A hidden, unprivileged accounting session survives source deletion.
     pub async fn create_merge_billing_session(
@@ -211,15 +242,10 @@ impl Db {
         self.with_writer(move|conn|{conn.execute("UPDATE session_merge_attempts SET state=?1,error=?2 WHERE attempt_id=?3 AND state='running'",params![if error.is_some(){"failed"}else{"completed"},error,attempt])?;Ok(())}).await
     }
     /// Count all prior physical calls exactly once, regardless of retry/epoch boundaries.
-    pub async fn merge_summary_usage(
-        &self,
-        id: &str,
-        except_run: Option<String>,
-    ) -> Result<(i64, i64, bool), DbError> {
+    pub async fn merge_summary_usage(&self, id: &str) -> Result<MergeUsage, DbError> {
         let id = id.to_owned();
-        self.with_reader(move|conn|{
-            Ok(conn.query_row("SELECT COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_create_tokens),0),COALESCE(SUM(cost_nanos_usd),0),COALESCE(MIN(usage_complete),1) FROM llm_calls WHERE run_id IN (SELECT DISTINCT run_id FROM session_merge_attempts WHERE operation_id=?1) AND (?2 IS NULL OR run_id<>?2)",params![id,except_run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
-        }).await
+        self.with_reader(move |conn| read_merge_usage(conn, &id))
+            .await
     }
 }
 

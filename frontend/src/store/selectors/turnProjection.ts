@@ -6,6 +6,7 @@
  *   且未被判定为 steering → 开启新轮，该消息为 Turn.instruction。
  * - steering user 消息（uuid ∈ steeringMessageIds，或 meta.steering === true）
  *   → 归入当前轮，不新开轮。
+ * - 运行时注入的子任务结果、恢复提示不展示。明确标记的续写保留各助手段的身份。
  * - 首条指令消息之前的首部消息（如有，例如恢复会话时的系统消息）
  *   → preamble 轮（instruction: null）。
  * - 其余所有消息（assistant/system/attachment/grouped_tool_use/
@@ -44,6 +45,38 @@ export interface BuildTurnsOptions {
     steeringMessageIds?: ReadonlySet<string>;
 }
 
+function isRuntimeInput(message: Message): boolean {
+    if (message.type !== 'user') return false;
+    const meta = message.meta;
+    return meta?.taskResult === true || (meta?.steering !== true
+        && (meta?.runtimeRecovery === true || meta?.runtimeRecoveryHint === true));
+}
+
+// Keep the link on the display copy only. Neither a text match nor two
+// adjacent assistant messages establish that an answer was continued.
+export const CONTINUATION_OF = Symbol('continuationOf');
+
+export function* visibleHistory(messages: Message[]): Generator<Message & { [CONTINUATION_OF]?: string }> {
+    for (let index = 0; index < messages.length; index++) {
+        const message = messages[index];
+        if (!isRuntimeInput(message)) {
+            yield message;
+            continue;
+        }
+        if (message.type !== 'user' || message.meta?.runtimeRecovery !== true
+            || message.meta.outputContinuation !== true || message.meta.steering !== undefined) continue;
+        const previous = messages[index - 1];
+        const next = messages[index + 1];
+        if (previous?.type === 'assistant' && previous.stopReason === 'max_tokens'
+            && next?.type === 'assistant' && (next.stopReason === 'end_turn' || next.stopReason === 'max_tokens')
+            && !previous.content.some(block => block.type === 'tool_use')
+            && !next.content.some(block => block.type === 'tool_use')) {
+            yield { ...next, [CONTINUATION_OF]: previous.uuid };
+            index++;
+        }
+    }
+}
+
 /**
  * 判定一条消息是否为「开启新一轮的用户指令」。
  *
@@ -63,7 +96,7 @@ export function isInstructionalUserMessage(
 ): boolean {
     if (msg.type !== 'user') return false;
     if (steeringIds?.has(msg.uuid)) return false;
-    if (msg.meta?.steering === true) return false;
+    if (msg.meta?.steering === true || isRuntimeInput(msg)) return false;
     return msg.content.some(block => block.type === 'text' || block.type === 'image');
 }
 
@@ -77,20 +110,17 @@ export function buildTurns(messages: Message[], opts?: BuildTurnsOptions): Turn[
     if (messages.length === 0) return [];
     const steeringIds = opts?.steeringMessageIds;
     const groups: Array<{ instruction: Message | null; messages: Message[] }> = [];
-    for (const message of messages) {
+    for (const message of visibleHistory(messages)) {
         if (isInstructionalUserMessage(message, steeringIds)) {
-            // Native runtime persists the new task boundary before its user
-            // message. Keep that adjacent boundary in the same turn on replay.
-            const previous = groups[groups.length - 1];
-            let boundaryStart = previous?.messages.length ?? 0;
-            while (boundaryStart > 0) {
-                const candidate = previous.messages[boundaryStart - 1];
-                if (candidate.type !== 'system' || candidate.subtype !== 'task_boundary') break;
-                boundaryStart--;
-            }
-            const boundaries = previous?.messages.splice(boundaryStart) ?? [];
-            if (previous?.messages.length === 0) groups.pop();
-            groups.push({ instruction: message, messages: [...boundaries, message] });
+            // Only the adjacent root boundary precedes its instruction on replay.
+            // Live TodoWrite boundaries carry a turn index, persisted ones also a kind.
+            const previous = groups.at(-1)?.messages;
+            const last = previous?.at(-1);
+            const moveRoot = last?.type === 'system' && last.subtype === 'task_boundary'
+                && last.metadata?.boundary_kind !== 'todo' && last.metadata?.turn_index == null;
+            if (moveRoot) previous?.pop();
+            if (previous?.length === 0) groups.pop();
+            groups.push({ instruction: message, messages: moveRoot ? [last, message] : [message] });
             continue;
         }
         const current = groups[groups.length - 1];

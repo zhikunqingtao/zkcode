@@ -72,7 +72,7 @@ export function ActivityCardL1({
           {activity.summary}
         </p>
         <p className="text-[13px] text-[var(--v2-text-2)] truncate leading-tight">
-          {activity.fileCount ?? activity.changedFiles.length} 文件
+          {activity.invocationId ? `${activity.fileCount ?? 0} 个已封存文件` : `${activity.fileCount ?? activity.changedFiles.length} 个关联文件`}
           {activity.duration ? ` · ${(activity.duration / 1000).toFixed(1)}s` : ''}
         </p>
       </div>

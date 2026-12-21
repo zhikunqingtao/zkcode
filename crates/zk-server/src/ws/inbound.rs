@@ -196,15 +196,9 @@ const MCP_NOTIFICATION_TIMEOUT_MS: i64 = 3000;
 /// 分支（L1360-1402：先推 `command_result{resultType:"prompt"}` 简洁通知，
 /// 再把渲染结果当用户文本注入 LLM）。
 ///
-/// 与旧实现的刻意差异（3B.7 范围外，留痕）：
-/// - `allowedTools` / `model` 覆盖不生效——旧 `executePromptCommand` 用它们
-///   过滤工具池与覆盖模型，属引擎侧能力；本任务不改 zk-engine，故 frontmatter
-///   的 `allowed-tools` / `model` 仅解析入模型，暂不参与派发；
-/// - 并发保护不在此处做：注入走 `UserMessage`，由 zk-engine 既有 CAS 门控
-///   （`query_busy`，retryable=false）承担，与旧 `sessionQueryRunning` 同语义;
-/// - `context: fork` 不分叉子会话（任务明确「先 inline」）。
+/// 仅接受已绑定会话目录中已启用的技能。运行策略由服务端解析。
 fn parse_skill_command(input: &str) -> Result<(String, &str), &'static str> {
-    let input = input.trim();
+    let input = input.trim_start();
     if input.starts_with('"') {
         let mut parser = serde_json::Deserializer::from_str(input).into_iter::<String>();
         let name = parser
@@ -230,7 +224,7 @@ async fn handle_skill_command(state: &AppState, conn_id: &str, args: &str) {
         return;
     };
     // 旧 `SkillCommand.execute` L38-41：空参数即用法提示。
-    let args = args.trim();
+    let args = args.trim_start();
     if args.is_empty() {
         push_command_error(state, &session_id, "用法: /skill <技能名称> [参数]").await;
         return;
@@ -268,12 +262,22 @@ async fn handle_skill_command(state: &AppState, conn_id: &str, args: &str) {
         .await;
         return;
     };
-    let params = skill.parse_args(skill_args);
     if !skill.is_user_invocable() {
         push_command_error(state, &session_id, "此技能不允许用户直接调用").await;
         return;
     }
-    let rendered = skill.render_template(&params);
+    let options = match skill_options(state, &skill.frontmatter) {
+        Ok(options) => options,
+        Err(error) => {
+            push_command_error(state, &session_id, error).await;
+            return;
+        }
+    };
+    let rendered = skill.render_prompt(skill_args);
+    if rendered.chars().count() > 128 * 1024 {
+        push_command_error(state, &session_id, "SKILL_TOKEN_BUDGET_EXCEEDED").await;
+        return;
+    }
     tracing::info!(
         session_id = %session_id,
         skill = skill.effective_name(),
@@ -294,17 +298,39 @@ async fn handle_skill_command(state: &AppState, conn_id: &str, args: &str) {
             },
         )
         .await;
-    // 旧 L1388-1392 → `executePromptCommand` → `executeQueryInternal`：渲染
-    // 结果即 `userText`，与普通用户消息同一执行路径（含持久化与并发门控）。
-    state.hub.dispatch_to_engine(
-        conn_id,
-        &session_id,
-        ClientMessage::UserMessage {
-            text: rendered,
-            attachments: None,
-            references: None,
-        },
-    );
+    state
+        .hub
+        .dispatch_skill(conn_id, &session_id, rendered, options);
+}
+
+fn skill_options(
+    state: &AppState,
+    frontmatter: &crate::skill::FrontmatterData,
+) -> Result<zk_engine::ConversationRunOptions, &'static str> {
+    if frontmatter.is_fork() {
+        return Err(
+            "SKILL_FORK_REQUIRES_AGENT: 独立上下文技能须由有归属的 Agent 通过 Skill 工具执行",
+        );
+    }
+    let model_override =
+        crate::skill::tool::resolve_model(&state.providers, frontmatter.resolved_model())?;
+    let allowed_tools = if frontmatter.allowed_tools.is_empty() {
+        None
+    } else {
+        let tools = state.tools();
+        if frontmatter.allowed_tools.iter().any(|name| {
+            !tools.contains_registered(name)
+                && !matches!(name.as_str(), "WebBrowser" | "CodeIntel" | "Git")
+        }) {
+            return Err("SKILL_ALLOWED_TOOL_UNKNOWN: 技能引用了未注册工具");
+        }
+        Some(frontmatter.allowed_tools.iter().cloned().collect())
+    };
+    Ok(zk_engine::ConversationRunOptions {
+        model_override,
+        allowed_tools,
+        ..Default::default()
+    })
 }
 
 /// slash 命令本地执行与下行映射（旧 `handleSlashCommand` L1340-1443）。
@@ -338,15 +364,7 @@ async fn handle_skill_command(state: &AppState, conn_id: &str, args: &str) {
 ///    `compact_complete` 是**冻结协议**（S4 契约冻结点），载荷为
 ///    `{summary, tokensSaved}`。故 `displayText` → `summary`，`tokensSaved`
 ///    取压缩元数据的 `savedTokens` 键（同一数值，键名随协议）。
-/// 3. **PROMPT 分支的并发门控与工具/模型覆盖**：Batch 8A 起本域有 `PROMPT`
-///    命令，`TEXT` 分支按命令类型二分（旧 L1359-1409 同构）。差异只在注入方式：
-///    旧侧先用 `sessionQueryRunning` CAS 抢锁再起虚拟线程跑
-///    `executePromptCommand(value, allowedTools, modelOverride)`；zkcode 把提示词
-///    按 `UserMessage` 交 zk-engine，并发门控由引擎既有 CAS（`query_busy`，
-///    retryable=false）承担，与 `/skill`（3B.7）同一范式。`allowedTools` /
-///    `model` 覆盖属引擎侧能力且本域三个 PROMPT 命令均未声明覆盖（旧
-///    `GitReviewCommand` 实现 `Command` 而非 `PromptCommand`；`InitCommand` /
-///    `RetryCommand` 取默认 `null`），故无行为差。
+/// 3. 普通提示命令按用户消息派发。技能另行绑定单轮工具范围与模型，两条路径共享会话并发门控。
 /// 4. **上下文解析失败**：旧 `requireSessionWorkingDirectory` 抛
 ///    `IllegalStateException`，该异常不在旧 catch 覆盖内 → 逃逸到 STOMP 框架
 ///    （前端无任何下行）。此处改推 `COMMAND_ERROR` 携同源文案——静默失败是旧
@@ -650,8 +668,8 @@ async fn push_mcp_snapshot(
     manager: &Arc<zk_mcp::McpClientManager>,
 ) {
     for connection in manager.list_connections() {
-        let tools = connection
-            .tools()
+        let tools = manager
+            .published_tools(&connection)
             .into_iter()
             .map(|tool| McpToolInfo {
                 name: tool.name,
@@ -1263,8 +1281,9 @@ async fn handle_set_model(state: &AppState, conn_id: &str, model: &str) {
         tracing::debug!(conn_id, "set_model dropped (session not bound)");
         return;
     };
-    let model = model.trim();
-    if !state.providers.load().supports_model(model) {
+    let providers = state.providers.load();
+    let model = providers.resolve_model_alias(model);
+    if !providers.supports_model(model) {
         state
             .hub
             .push(
@@ -1361,6 +1380,35 @@ mod tests {
         let mut providers = ProviderRegistry::new();
         providers.register("stub", Arc::new(StubProvider), vec!["current-model".into()]);
         AppState::for_tests().with_providers(providers.with_default_model("retired-default"))
+    }
+
+    #[tokio::test]
+    async fn manual_skill_directives_resolve_before_dispatch_or_fail_closed() {
+        use crate::skill::FrontmatterData;
+        let state = strict_state();
+        let mut front = FrontmatterData {
+            model: Some("current-model".into()),
+            allowed_tools: vec!["Read".into()],
+            ..Default::default()
+        };
+        let opts = skill_options(&state, &front).unwrap();
+        assert_eq!(opts.model_override.as_deref(), Some("current-model"));
+        assert_eq!(opts.allowed_tools.unwrap().len(), 1);
+        front.allowed_tools = vec!["unregistered-name".into()];
+        assert!(
+            matches!(skill_options(&state,&front),Err(e) if e.starts_with("SKILL_ALLOWED_TOOL_UNKNOWN"))
+        );
+        front.model = Some("not-available".into());
+        assert!(matches!(
+            skill_options(&state, &front),
+            Err("SKILL_MODEL_INVALID")
+        ));
+        front.context = "fork".into();
+        assert!(
+            matches!(skill_options(&state,&front),Err(e) if e.starts_with("SKILL_FORK_REQUIRES_AGENT"))
+        );
+        let normal = skill_options(&state, &FrontmatterData::default()).unwrap();
+        assert!(normal.allowed_tools.is_none() && normal.model_override.is_none());
     }
 
     fn register_test_connection(

@@ -25,7 +25,9 @@ export function FileRewindDialog({ sessionId, onClose }: { sessionId: string; on
                 if (!response.ok) throw new Error(`检查点读取失败（${response.status}）`);
                 const data = await response.json() as Record<string, Checkpoint[]>;
                 const entries = Object.values(data).flat();
-                if (!entries.every(item => typeof item.messageId === 'string' && Array.isArray(item.trackedFiles) && item.trackedFiles.every(path => typeof path === 'string'))) throw new Error('检查点响应无效');
+                if (!entries.every(item => typeof item.messageId === 'string' && typeof item.timestamp === 'string' && Array.isArray(item.trackedFiles) && item.trackedFiles.every(path => typeof path === 'string'))) throw new Error('检查点响应无效');
+                // 服务端按消息 UUID 分组，只有固定格式的 UTC 时间戳可用于排列检查点。
+                entries.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
                 if (!controller.signal.aborted) { setCheckpoints(entries); setCheckpoint(entries.at(-1)?.messageId ?? ''); }
             } catch (failure) { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : '读取失败'); }
             finally { if (!controller.signal.aborted) setBusy(false); }

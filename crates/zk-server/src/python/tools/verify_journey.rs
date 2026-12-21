@@ -70,6 +70,12 @@ impl Tool for BrowserVerifyJourneyTool {
         true
     }
 
+    fn needs_workspace_write_lease(&self, input: &Value) -> bool {
+        // A supplied server only produces evidence in the private blob store.
+        // A managed preview may execute a build and must retain exclusivity.
+        JourneyResources::existing_service(input).is_none()
+    }
+
     fn name(&self) -> &'static str {
         "VerifyJourney"
     }
@@ -476,6 +482,11 @@ async fn build_journey_evidence_receipt(
     let workspace = std::path::PathBuf::from(session.working_dir);
     let mut items = Vec::new();
     let mut screenshot_bytes = 0usize;
+    let kind = if response["verification_mode"] == "http_api" {
+        zk_db::VerificationKind::Http
+    } else {
+        zk_db::VerificationKind::Browser
+    };
     for (sort_order, step) in response
         .get("step_results")
         .and_then(Value::as_array)
@@ -498,12 +509,7 @@ async fn build_journey_evidence_receipt(
         };
         let error = step.get("error").and_then(Value::as_str).unwrap_or("");
         items.push(EvidenceReceiptItem {
-            item_type: if response["verification_mode"] == "http_api" {
-                "http_journey_step"
-            } else {
-                "browser_journey_step"
-            }
-            .into(),
+            item_type: kind.step().into(),
             summary: Some(bounded_text(
                 &SensitiveDataFilter::filter(&format!("{action}: {status} {error}")),
                 8192,
@@ -546,12 +552,7 @@ async fn build_journey_evidence_receipt(
     }
     let receipt = EvidenceReceipt {
         schema_version: EVIDENCE_RECEIPT_SCHEMA_VERSION,
-        kind: if response["verification_mode"] == "http_api" {
-            "http_journey"
-        } else {
-            "browser_journey"
-        }
-        .into(),
+        kind: kind.kind().into(),
         claim: Some(bounded_text(
             &SensitiveDataFilter::filter(claim.unwrap_or("Journey verification")),
             4096,
@@ -735,6 +736,13 @@ mod tests {
             Db::open_in_memory().expect("db"),
         );
         assert_eq!(tool.name(), "VerifyJourney");
+        let existing = json!({"base_url":"http://localhost"});
+        assert!(!tool.needs_workspace_write_lease(&existing));
+        assert!(!tool.is_read_only(&existing));
+        assert!(tool.needs_workspace_write_lease(&json!({})));
+        assert!(tool.needs_workspace_write_lease(
+            &json!({"base_url":"http://localhost","start_command":"npm start"})
+        ));
         let output = tool
             .execute(
                 json!({"steps": [{"action":"http_get","url":"/"}]}),

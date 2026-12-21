@@ -57,6 +57,18 @@ const PromptInput: React.FC<PromptInputProps> = (props) => {
     const activityEnabled = useFeatureFlagStore(state => state.flags.APOS_ACTIVITY_STREAM);
     const s = usePromptState({ ...props, disabled: props.disabled || purpose === 'mcp', sessionId: props.sessionId === undefined ? activeSessionId : props.sessionId });
     const { promptAttachments: a, localFileReference: f } = s;
+    const chooseCommand = (cmd: string, fromSlash: boolean, skillId?: string) => {
+        if (skillId === undefined && commands.some(item => item.name === cmd && item.previewPrompt)) {
+            // Selecting a model-backed command must not spend a request or discard a draft.
+            s.setInput('/' + cmd + ' ' + (fromSlash ? '' : s.input));
+            s.setShowCommands(false);
+            s.setShowGlobalPalette(false);
+            s.textareaRef.current?.focus();
+            return;
+        }
+        void s.submitSlashCommand('/' + cmd, fromSlash, skillId);
+    };
+
 
     if (purpose === 'mcp') return <div className="chat-composer-surface space-y-2 rounded-panel border border-hairline bg-surfacev2 p-4 text-sm text-t2">
         <p role="status">MCP 专用会话 · 固定 DEFAULT 权限。此处查看外部工具活动和确认请求，不接收普通聊天或模型命令。</p>
@@ -89,7 +101,7 @@ const PromptInput: React.FC<PromptInputProps> = (props) => {
                 <CommandPalette
                     commands={commands}
                     filter={s.input.slice(1)}
-                    onSelect={(cmd, skillId) => { void s.submitSlashCommand('/' + cmd, true, skillId); }}
+                    onSelect={(cmd, skillId) => { chooseCommand(cmd, true, skillId); }}
                     onClose={() => s.setShowCommands(false)} />
             )}
 
@@ -98,7 +110,7 @@ const PromptInput: React.FC<PromptInputProps> = (props) => {
                 <CommandPalette
                     commands={commands}
                     filter=""
-                    onSelect={(cmd, skillId) => { void s.submitSlashCommand('/' + cmd, false, skillId); }}
+                    onSelect={(cmd, skillId) => { chooseCommand(cmd, false, skillId); }}
                     onClose={() => s.setShowGlobalPalette(false)}
                     isGlobal />
             )}
@@ -160,7 +172,7 @@ const PromptInput: React.FC<PromptInputProps> = (props) => {
                         <PromptSendButton
                             runActive={runActive}
                             sendDisabled={props.disabled || compacting || s.isSubmitting
-                                || a.isUploadingPaste || f.fileReferenceBusy
+                                || a.isUploadingPaste || f.isPickingLocalFile
                                 || (!s.input.trim() && a.attachments.length === 0
                                     && f.localFiles.length === 0
 )}

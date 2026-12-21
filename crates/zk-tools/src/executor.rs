@@ -239,7 +239,9 @@ pub struct CallEnv {
     working_dir: Option<PathBuf>,
     session_id: Option<String>,
     run_id: Option<String>,
+    assistant_message_id: Option<String>,
     authorized_write_path: Option<PathBuf>,
+    shared_write_scope: Option<crate::agent_tool::SharedWriteScope>,
     authorized_shell_cwd: Option<PathBuf>,
     capability_revocation: Option<CancellationToken>,
     resource_owner: Option<ExecutionResourceOwner>,
@@ -302,10 +304,30 @@ impl CallEnv {
         self
     }
 
+    /// Persisted owner of a tool batch. Only the host can supply this identity.
+    #[must_use]
+    pub fn with_assistant_message(mut self, id: impl Into<String>) -> Self {
+        self.assistant_message_id = Some(id.into());
+        self
+    }
+
+    /// Durable message owning this batch, if dispatched by the conversation engine.
+    #[must_use]
+    pub fn assistant_message_id(&self) -> Option<&str> {
+        self.assistant_message_id.as_deref()
+    }
+
     /// Bind the canonical file target returned by authorization.
     #[must_use]
     pub fn with_authorized_write_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.authorized_write_path = Some(path.into());
+        self
+    }
+
+    /// Limit a child's already-authorized Edit/Write to the parent's exact files.
+    #[must_use]
+    pub fn with_shared_write_scope(mut self, scope: crate::agent_tool::SharedWriteScope) -> Self {
+        self.shared_write_scope = Some(scope);
         self
     }
 
@@ -375,6 +397,7 @@ impl CallEnv {
         if let Some(run_id) = self.run_id {
             ctx = ctx.with_run_id(run_id);
         }
+        ctx.assistant_message_id = self.assistant_message_id;
         if let Some(path) = self.authorized_write_path {
             ctx = ctx.with_authorized_write_path(path);
         }
@@ -764,6 +787,21 @@ async fn admit_call(call: &SpawnedCall) -> Result<ExecutionGuards, AdmissionFail
             }
         }
     };
+    // Recheck the admission-bound target after waiting for the lease. Reject
+    // unbound input as well as identities which changed while we were queued.
+    if let Some(scope) = &call.env.shared_write_scope
+        && matches!(call.tool.name(), "Edit" | "Write")
+    {
+        let allowed = match call.env.authorized_write_path.as_deref() {
+            Some(target) => scope.permits(target).await,
+            None => false,
+        };
+        if !allowed {
+            return Err(AdmissionFailure::Rejected(ToolOutput::error(
+                "AGENT_WRITE_PATH_DENIED: target no longer matches delegated writePaths",
+            )));
+        }
+    }
     Ok(ExecutionGuards {
         permit,
         workspace_lease,
@@ -772,7 +810,7 @@ async fn admit_call(call: &SpawnedCall) -> Result<ExecutionGuards, AdmissionFail
 
 #[allow(clippy::too_many_arguments)] // one supervised call's immutable execution envelope
 async fn drive_tool(
-    mut work: BoxFuture<'_, ToolOutput>,
+    work: BoxFuture<'_, ToolOutput>,
     timeout: Option<Duration>,
     cancel: &CancellationToken,
     cleanup_ctx: &ToolContext,
@@ -781,6 +819,16 @@ async fn drive_tool(
     tool_use_id: &str,
     progress_rx: &mut mpsc::Receiver<String>,
 ) -> Option<ToolOutput> {
+    // Cleanup below polls the same future even if cancellation or revocation
+    // won the first select. Gate only the first poll: after execute starts,
+    // the tool must still be able to finish its cooperative cleanup.
+    let work = async {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        Some(work.await)
+    };
+    tokio::pin!(work);
     let deadline = async move {
         match timeout {
             Some(duration) => tokio::time::sleep(duration).await,
@@ -832,10 +880,15 @@ async fn drive_tool(
                 {
                     cleanup_ctx.force_unconfirmed_execution_resources().await;
                 }
-                return Some(ToolOutput::error(format!(
+                let mut output = ToolOutput::error(format!(
                     "Tool execution timed out after {}ms",
                     timeout.unwrap_or_default().as_millis()
-                )));
+                ));
+                output.metadata = Some(serde_json::json!({"structuredResult":{
+                    "code":"TOOL_EXECUTION_TIMEOUT", "executionStatus":"timed_out",
+                    "effectState":"UNKNOWN", "retryability":"NEVER"
+                }}));
+                return Some(output);
             }
             progress = progress_rx.recv(), if progress_open => match progress {
                 Some(text) => {
@@ -846,16 +899,16 @@ async fn drive_tool(
                 }
                 None => progress_open = false,
             },
-            output = &mut work => return Some(output),
+            output = &mut work => return output,
         }
     }
 }
 
 /// Classify the workspace effect without trusting arbitrary tool names to opt
 /// into shared writes. The allowlist is intentionally limited to the three
-/// built-in CAS writers; an unknown non-read-only leaf is always exclusive.
+/// built-in CAS writers. Other workspace mutations are exclusive.
 fn workspace_lease_mode(tool: &dyn Tool, input: &serde_json::Value) -> Option<WorkspaceLeaseMode> {
-    if !tool.uses_execution_slot() || tool.is_read_only(input) {
+    if !tool.uses_execution_slot() || !tool.needs_workspace_write_lease(input) {
         return None;
     }
     match tool.name() {
@@ -1061,11 +1114,11 @@ mod tests {
             _input: serde_json::Value,
             _ctx: ToolContext,
         ) -> BoxFuture<'_, ToolOutput> {
-            let calls = Arc::clone(&self.calls);
+            // A tool adapter may have effects while constructing its future.
+            self.calls.fetch_add(1, Ordering::SeqCst);
             let entered = Arc::clone(&self.entered);
             let release = self.release.clone();
             Box::pin(async move {
-                calls.fetch_add(1, Ordering::SeqCst);
                 entered.notify_one();
                 if let Some(release) = release {
                     release.notified().await;
@@ -1500,6 +1553,58 @@ mod tests {
             orchestration_events.as_slice(),
             [ToolEvent::Finished { output, .. }] if !output.is_error
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_orchestration_is_never_started_by_cleanup() {
+        let executor = ToolExecutor::with_concurrency(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tool = lease_probe("Orchestration", false, false, &calls, &Arc::default(), None);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let events = collect(executor.spawn_call(tool, "cancel".into(), json!({}), &cancel)).await;
+        assert!(events.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn revoked_capability_is_never_started_by_cleanup() {
+        let executor = ToolExecutor::with_concurrency(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tool = lease_probe("Read", true, true, &calls, &Arc::default(), None);
+        let revoked = CancellationToken::new();
+        revoked.cancel();
+        let events = collect(executor.spawn_call_in(
+            tool,
+            "revoked".into(),
+            json!({}),
+            &CancellationToken::new(),
+            CallEnv::new().with_capability_revocation(revoked),
+        ))
+        .await;
+        assert!(matches!(
+            events.as_slice(),
+            [ToolEvent::Finished { output, .. }]
+                if output.is_error && output.content.contains("TOOL_CAPABILITY_REVOKED")
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_waits_for_cleanup_after_execution_started() {
+        let executor = ToolExecutor::with_concurrency(1);
+        let entered = Arc::new(Notify::new());
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let tool = Arc::new(CancelCleanupTool {
+            entered: entered.clone(),
+            cleaned: cleaned.clone(),
+        });
+        let cancel = CancellationToken::new();
+        let rx = executor.spawn_call(tool, "active".into(), json!({}), &cancel);
+        entered.notified().await;
+        cancel.cancel();
+        assert!(collect(rx).await.is_empty());
+        assert_eq!(cleaned.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

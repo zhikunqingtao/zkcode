@@ -119,12 +119,7 @@ pub(crate) fn api_message(record: &MessageRecord) -> ApiMessage {
                 .stop_reason
                 .clone()
                 .unwrap_or_else(|| "end_turn".to_owned()),
-            usage: Usage {
-                input_tokens: record.input_tokens,
-                output_tokens: record.output_tokens,
-                cache_read_input_tokens: 0,
-                cache_creation_input_tokens: 0,
-            },
+            usage: record.assistant_usage().unwrap_or_default(),
         },
         MessageRole::System => ApiMessage::System {
             subtype: record
@@ -351,12 +346,7 @@ fn export_message(record: &MessageRecord) -> Value {
             "timestamp": timestamp,
             "content": api_blocks(&record.content),
             "stopReason": record.stop_reason.clone().unwrap_or_else(|| "end_turn".to_owned()),
-            "usage": Usage {
-                input_tokens: record.input_tokens,
-                output_tokens: record.output_tokens,
-                cache_read_input_tokens: 0,
-                cache_creation_input_tokens: 0,
-            },
+            "usage": record.assistant_usage().unwrap_or_default(),
         }),
         MessageRole::System => serde_json::json!({
             "type": "system",
@@ -700,6 +690,33 @@ mod tests {
     }
 
     /// 详情出口剥离 null（title/summary），export 出口保留并以浮点秒表示时间。
+    #[test]
+    fn cache_usage_survives_history_export_and_websocket_without_inventing_zero_hits() {
+        for (reported, read) in [(false, 0), (true, 0), (true, 1)] {
+            let usage = Usage {
+                input_tokens: 3,
+                output_tokens: 5,
+                cache_read_input_tokens: read,
+                cache_creation_input_tokens: 2,
+                cache_long_write_tokens: 1,
+                cache_read_reported: reported,
+            };
+            let new = zk_db::model::NewMessage::assistant(vec![], None, Some(usage));
+            let record = MessageRecord {
+                meta: new.meta,
+                input_tokens: new.input_tokens,
+                output_tokens: new.output_tokens,
+                ..assistant_msg("reply", None)
+            };
+            let rest = serde_json::to_value(api_message(&record)).unwrap();
+            let export = export_message(&record);
+            let ws = serde_json::to_value(zk_db::convert::record_to_ws_message(record)).unwrap();
+            for value in [rest, export, ws] {
+                assert_eq!(value["usage"], serde_json::json!(usage));
+            }
+        }
+    }
+
     #[test]
     fn detail_and_export_null_semantics() {
         let detail = SessionDetail {

@@ -130,7 +130,9 @@ const ToolCallDetail: React.FC<{
                 {record.result !== undefined && (
                     <div>
                         <span className="text-[13px] uppercase tracking-wider text-[var(--v2-text-2)]">
-                            执行结果 {record.isError && <span className="text-err">（失败）</span>}
+                            执行结果 {record.cancellation
+                                ? <span className="text-warn">（{record.cancellation}）</span>
+                                : record.isError && <span className="text-err">（失败）</span>}
                         </span>
                         <pre className="mt-1 p-2 rounded-sm bg-[var(--v2-bg-sunken)] panel-code text-[var(--v2-text-2)] overflow-x-auto whitespace-pre-wrap break-words font-mono max-h-[120px]">
                             {record.result}
@@ -163,7 +165,7 @@ const SessionSequenceDiagram = ({ sessionId }: { sessionId: string | null }) => 
     );
 
     const selectedRecord = view.sessionId === sessionId
-        ? toolCalls.find(record => record.toolUseId === view.selectedId) ?? null : null;
+        ? toolCalls.find(record => record.id === view.selectedId) ?? null : null;
     const note = view.sessionId === sessionId ? view.note : null;
 
     // 可用工具名列表
@@ -182,7 +184,7 @@ const SessionSequenceDiagram = ({ sessionId }: { sessionId: string | null }) => 
     }, []);
 
     const handleSelectRecord = useCallback((record: ToolCallRecord) => {
-        useSequenceViewStore.getState().selectRecord(record.toolUseId);
+        useSequenceViewStore.getState().selectRecord(record.id);
     }, []);
 
     // 空状态
@@ -242,15 +244,17 @@ const SessionSequenceDiagram = ({ sessionId }: { sessionId: string | null }) => 
                     .filter(tc => selectedTools.length === 0 || selectedTools.includes(tc.toolName))
                     .map(tc => (
                         <button
-                            key={tc.toolUseId}
+                            key={tc.id}
+                            aria-pressed={selectedRecord === tc}
                             onClick={() => handleSelectRecord(tc)}
                             className={`panel-control w-full flex items-center gap-2 px-3 py-1.5 text-left text-[13px]
                                 hover:bg-[var(--v2-bg-hover)] transition-colors border-b border-[var(--v2-border-hairline)]/50
-                                ${selectedRecord?.toolUseId === tc.toolUseId ? 'bg-accent2-soft' : ''}`}
+                                ${selectedRecord === tc ? 'bg-accent2-soft' : ''}`}
                         >
-                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tc.result === undefined ? 'bg-t3' : tc.isError ? 'bg-err' : 'bg-ok'}`} />
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tc.result === undefined ? 'bg-t3' : tc.cancellation ? 'bg-warn' : tc.isError ? 'bg-err' : 'bg-ok'}`} />
                             <span className="font-medium text-[var(--v2-text-1)] truncate">{tc.toolName}</span>
                             {tc.result === undefined && <span className="text-t3">结果待确认</span>}
+                            {tc.cancellation && <span className="text-warn">{tc.cancellation}</span>}
                             <span className="text-[var(--v2-text-2)] truncate flex-1">
                                 {Object.keys(tc.input).slice(0, 2).join(', ')}
                             </span>

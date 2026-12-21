@@ -4,6 +4,9 @@
 //! selects prompts, messages, result bodies, tool input, resource metadata, or
 //! provider credentials, so it is safe to feed into low-cardinality metrics.
 
+use std::sync::LazyLock;
+
+use crate::task_dependencies::RECOVERY_SUCCESSORS;
 use crate::time::{now_millis, parse_rfc3339_millis};
 use crate::{Db, error::DbError};
 
@@ -12,7 +15,7 @@ use crate::{Db, error::DbError};
 pub struct RuntimeHealthSnapshot {
     /// Active runs that are not the owning task's matching current attempt.
     pub orphan_active_runs: u64,
-    /// Child result versions for which the parent has no durable receipt.
+    /// Attached child result versions for which the parent has no durable receipt.
     pub unconsumed_child_results: u64,
     /// Task, run, invocation, and resource rows whose cleanup is unconfirmed.
     pub cleanup_unconfirmed: u64,
@@ -28,7 +31,9 @@ pub struct RuntimeHealthSnapshot {
     pub max_queue_wait_ms: u64,
 }
 
-const RUNTIME_HEALTH_SQL: &str = r"
+static RUNTIME_HEALTH_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r"
 SELECT
     (SELECT COUNT(*)
        FROM run_envelopes AS run
@@ -46,12 +51,12 @@ SELECT
     (SELECT COUNT(*)
        FROM task_results AS result
        JOIN task_dependencies AS dependency
-         ON dependency.child_task_id=result.task_id
+         ON dependency.child_task_id=result.task_id AND dependency.lifecycle_policy='attached' AND dependency.required=1
        LEFT JOIN task_result_receipts AS receipt
          ON receipt.consumer_task_id=dependency.parent_task_id
         AND receipt.producer_task_id=result.task_id
         AND receipt.result_version=result.result_version
-      WHERE receipt.receipt_id IS NULL),
+      WHERE receipt.receipt_id IS NULL OR COALESCE(dependency.consumed_result_version,0)<result.result_version),
     (SELECT COUNT(*) FROM tasks WHERE cleanup_status='unconfirmed')
       + (SELECT COUNT(*) FROM run_envelopes WHERE cleanup_status='unconfirmed')
       + (SELECT COUNT(*) FROM tool_invocations WHERE cleanup_status='unconfirmed')
@@ -80,12 +85,19 @@ SELECT
        JOIN tasks AS task ON task.id=interrupted_run.task_id
       WHERE interrupted_run.status='interrupted'
         AND interrupted_run.exit_reason='serviceRestart'
+        AND NOT EXISTS(
+          SELECT 1 FROM ({RECOVERY_SUCCESSORS}) handoff
+          JOIN run_envelopes current_attempt ON current_attempt.id=task.current_run_id
+             AND current_attempt.task_id=task.id AND current_attempt.attempt>=handoff.attempt
+          WHERE handoff.previous_id=interrupted_run.id)
         AND (task.status<>'needsAttention'
           OR task.current_run_id IS NULL
           OR task.current_run_id<>interrupted_run.id)),
     (SELECT COUNT(*) FROM run_envelopes WHERE status='queued'),
     (SELECT MIN(created_at) FROM run_envelopes WHERE status='queued')
-";
+"
+    )
+});
 
 impl Db {
     /// Read every runtime-health signal from one reader statement and one
@@ -104,7 +116,7 @@ impl Db {
         observed_at_ms: i64,
     ) -> Result<RuntimeHealthSnapshot, DbError> {
         self.with_reader(move |connection| {
-            let raw = connection.query_row(RUNTIME_HEALTH_SQL, [], |row| {
+            let raw = connection.query_row(&RUNTIME_HEALTH_SQL, [], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,

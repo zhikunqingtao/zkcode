@@ -18,9 +18,18 @@ fn compact_node(schema: &mut Value) {
     let Some(object) = schema.as_object_mut() else {
         return;
     };
-    for annotation in ["$comment", "examples", "title"] {
+    for annotation in ["$comment", "examples", "example", "title"] {
         object.remove(annotation);
     }
+    visit_children(object, compact_node);
+}
+
+/// Share the schema grammar between normalization and compaction. A property's
+/// name can itself be "type", "example" or "properties".
+pub(crate) fn visit_children(
+    object: &mut serde_json::Map<String, Value>,
+    mut visit: impl FnMut(&mut Value),
+) {
     for map_keyword in [
         "properties",
         "patternProperties",
@@ -30,7 +39,7 @@ fn compact_node(schema: &mut Value) {
     ] {
         if let Some(Value::Object(children)) = object.get_mut(map_keyword) {
             for child in children.values_mut() {
-                compact_node(child);
+                visit(child);
             }
         }
     }
@@ -48,29 +57,29 @@ fn compact_node(schema: &mut Value) {
         "contentSchema",
     ] {
         if let Some(child) = object.get_mut(schema_keyword) {
-            compact_node(child);
+            visit(child);
         }
     }
     for array_keyword in ["allOf", "anyOf", "oneOf", "prefixItems"] {
         if let Some(Value::Array(children)) = object.get_mut(array_keyword) {
             for child in children {
-                compact_node(child);
+                visit(child);
             }
         }
     }
     if let Some(items) = object.get_mut("items") {
         if let Value::Array(children) = items {
             for child in children {
-                compact_node(child);
+                visit(child);
             }
         } else {
-            compact_node(items);
+            visit(items);
         }
     }
     // Draft-07 dependencies can contain either schemas or string arrays.
     if let Some(Value::Object(dependencies)) = object.get_mut("dependencies") {
         for dependency in dependencies.values_mut() {
-            compact_node(dependency);
+            visit(dependency);
         }
     }
 }

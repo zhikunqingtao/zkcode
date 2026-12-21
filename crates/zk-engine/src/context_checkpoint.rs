@@ -14,9 +14,17 @@ const MAX_MESSAGE_CHARS: usize = 32 * 1024;
 const MAX_ARGUMENT_CHARS: usize = 16 * 1024;
 const MAX_SYSTEM_CHARS: usize = 64 * 1024;
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ReportBinding {
+    pub endpoint: String,
+    pub workspace: String,
+}
+
 /// Why a durable checkpoint was taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CheckpointReason {
+pub(crate) enum CheckpointReason<'a> {
+    ReportReady(&'a ReportBinding),
+    FamilyReady(&'a ReportBinding),
     RunStarted,
     SteeringApplied,
     ContextCompacted,
@@ -28,9 +36,11 @@ pub(crate) enum CheckpointReason {
     Terminal,
 }
 
-impl CheckpointReason {
+impl CheckpointReason<'_> {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::ReportReady(_) => "reportReady",
+            Self::FamilyReady(_) => "familyReady",
             Self::RunStarted => "runStarted",
             Self::SteeringApplied => "steeringApplied",
             Self::ContextCompacted => "contextCompacted",
@@ -46,11 +56,13 @@ impl CheckpointReason {
 
 /// Per-run checkpoint cursor and counters.
 pub(crate) struct ContextCheckpointState {
+    pub(crate) report_binding: Option<ReportBinding>,
     run_id: String,
     session_id: String,
     agent_id: String,
     next_seq: i64,
     working_dir: Option<String>,
+    personal_memory_section: Option<String>,
     pub(crate) turn_count: u32,
     pub(crate) tool_call_count: u32,
     pub(crate) tokens_consumed: i64,
@@ -76,11 +88,13 @@ impl ContextCheckpointState {
             .as_ref()
             .map_or(0, |checkpoint| checkpoint.seq.saturating_add(1));
         Ok(Self {
+            report_binding: None,
             run_id: run_id.to_owned(),
             session_id: session_id.to_owned(),
             agent_id: agent_id.to_owned(),
             next_seq,
             working_dir,
+            personal_memory_section: None,
             turn_count: latest.as_ref().map_or(0, |checkpoint| {
                 u32::try_from(checkpoint.turn_count).unwrap_or(u32::MAX)
             }),
@@ -93,9 +107,21 @@ impl ContextCheckpointState {
         })
     }
 
+    /// Root preferences are per-request projections. Keep them out of stored
+    /// system prompts, including checkpoints exported with a project.
+    pub(crate) fn set_personal_memory_section(&mut self, section: Option<String>) {
+        self.personal_memory_section = section;
+    }
+
     pub(crate) fn note_turn(&mut self, usage_tokens: i64) {
         self.turn_count = self.turn_count.saturating_add(1);
         self.tokens_consumed = self.tokens_consumed.saturating_add(usage_tokens.max(0));
+    }
+
+    /// A rejected request still owns its physical usage. The replacement
+    /// request continues the same logical turn, including on a final report.
+    pub(crate) fn retry_current_turn(&mut self) {
+        self.turn_count -= 1;
     }
 
     /// Returns true when this completion crossed a ten-tool checkpoint boundary.
@@ -117,19 +143,26 @@ impl ContextCheckpointState {
         &mut self,
         db: &Db,
         request: &ChatRequest,
-        reason: CheckpointReason,
+        reason: CheckpointReason<'_>,
         terminal_reason: Option<&str>,
     ) -> Result<(), DbError> {
         let (messages, mut restorable, mut truncated) = checkpoint_messages(&request.messages);
         let (system_prompt, system_truncated) =
             request.system_text().map_or((None, false), |text| {
+                if let Some(section) = &self.personal_memory_section {
+                    if !text.contains(section) {
+                        return (None, true);
+                    }
+                    let sanitized = text.replace(section, "[personal memory omitted]");
+                    return (Some(redact_and_bound(&sanitized, MAX_SYSTEM_CHARS).0), true);
+                }
                 let (text, truncated) = redact_and_bound(&text, MAX_SYSTEM_CHARS);
                 (Some(text), truncated)
             });
         truncated |= system_truncated;
         restorable &= !system_truncated;
 
-        let payload = json!({
+        let mut payload = json!({
             "schemaVersion": CHECKPOINT_SCHEMA_VERSION,
             "kind": "contextCheckpoint",
             "reason": reason.as_str(),
@@ -143,6 +176,11 @@ impl ContextCheckpointState {
             "messages": messages,
             "terminalReason": terminal_reason,
         });
+        if let CheckpointReason::ReportReady(binding) | CheckpointReason::FamilyReady(binding) =
+            reason
+        {
+            payload["reportBinding"] = json!(binding);
+        }
         let mut checkpoint = zk_db::new_agent_checkpoint(
             &self.run_id,
             &self.session_id,
@@ -150,7 +188,10 @@ impl ContextCheckpointState {
             self.next_seq,
             payload,
         );
-        checkpoint.turn_count = i64::from(self.turn_count);
+        // At the dependency barrier the provider and tool batch are complete,
+        // but the enclosing turn only increments its cursor after the wait.
+        checkpoint.turn_count = i64::from(self.turn_count)
+            + i64::from(matches!(reason, CheckpointReason::FamilyReady(_)));
         checkpoint.tool_call_count = i64::from(self.tool_call_count);
         checkpoint.tokens_consumed = self.tokens_consumed;
         checkpoint.working_dir.clone_from(&self.working_dir);
@@ -161,13 +202,16 @@ impl ContextCheckpointState {
 }
 
 fn checkpoint_messages(messages: &[ChatMessage]) -> (Vec<Value>, bool, bool) {
-    let skipped = messages.len().saturating_sub(MAX_CHECKPOINT_MESSAGES);
-    let selected = &messages[skipped..];
-    let mut restorable = skipped == 0;
-    let mut truncated = skipped > 0;
-    let values = selected
+    // A handoff is re-projected from its sealed source after recovery. It must
+    // neither consume a history slot nor turn a complete checkpoint into a tail.
+    let mut history = messages
         .iter()
-        .filter(|message| !crate::context::handoff::is_projection(message))
+        .rev()
+        .filter(|message| !crate::context::handoff::is_projection(message));
+    let mut truncated = false;
+    let mut values: Vec<_> = history
+        .by_ref()
+        .take(MAX_CHECKPOINT_MESSAGES)
         .map(|message| {
             let (content, content_truncated) =
                 redact_and_bound(&message.content, MAX_MESSAGE_CHARS);
@@ -183,10 +227,7 @@ fn checkpoint_messages(messages: &[ChatMessage]) -> (Vec<Value>, bool, bool) {
                 serde_json::to_string(state)
                     .map_or(true, |text| text.chars().count() > MAX_MESSAGE_CHARS)
             });
-            restorable &= !state_too_large;
             truncated |= state_too_large;
-            let has_images = !message.images.is_empty();
-            restorable &= !content_truncated && !thinking_truncated && !has_images;
             truncated |= content_truncated || thinking_truncated;
             let tool_calls = message
                 .tool_calls
@@ -194,7 +235,6 @@ fn checkpoint_messages(messages: &[ChatMessage]) -> (Vec<Value>, bool, bool) {
                 .map(|call| {
                     let (arguments, arguments_truncated) =
                         redact_and_bound(&call.arguments, MAX_ARGUMENT_CHARS);
-                    restorable &= !arguments_truncated;
                     truncated |= arguments_truncated;
                     json!({
                         "id": call.id,
@@ -226,6 +266,9 @@ fn checkpoint_messages(messages: &[ChatMessage]) -> (Vec<Value>, bool, bool) {
             })
         })
         .collect();
+    values.reverse();
+    truncated |= history.next().is_some();
+    let restorable = !truncated && zk_db::checkpoint_messages_are_replayable(&values);
     (values, restorable, truncated)
 }
 
@@ -244,6 +287,22 @@ pub(crate) fn restore_checkpoint_messages(checkpoint: &Value) -> Result<Vec<Chat
         .ok_or_else(|| "RECOVERY_CHECKPOINT_MESSAGES_MISSING".to_owned())?;
     if messages.is_empty() {
         return Err("RECOVERY_CHECKPOINT_MESSAGES_EMPTY".to_owned());
+    }
+    // A family report adds results that were not present when the original
+    // checkpoint was bounded and redacted. Never silently clip those results.
+    if checkpoint["reason"] == "familyReady"
+        && (messages.len() > MAX_CHECKPOINT_MESSAGES
+            || messages.iter().any(|m| {
+                m["metadata"]["taskResult"] == true
+                    && m["content"]
+                        .as_str()
+                        .is_none_or(|text| redact_and_bound(text, MAX_MESSAGE_CHARS).1)
+            }))
+    {
+        return Err("FAMILY_RECEIPT_NOT_RESTORABLE".to_owned());
+    }
+    if !zk_db::checkpoint_messages_are_replayable(messages) {
+        return Err("RECOVERY_CHECKPOINT_NOT_RESTORABLE".to_owned());
     }
     messages
         .iter()
@@ -322,7 +381,7 @@ pub(crate) fn restore_checkpoint_messages(checkpoint: &Value) -> Result<Vec<Chat
 fn redact_and_bound(value: &str, max_chars: usize) -> (String, bool) {
     let mut redacted = false;
     let filtered = value
-        .lines()
+        .split_inclusive('\n')
         .map(|line| {
             let lower = line.to_ascii_lowercase();
             if [
@@ -339,13 +398,16 @@ fn redact_and_bound(value: &str, max_chars: usize) -> (String, bool) {
             .any(|marker| lower.contains(marker))
             {
                 redacted = true;
-                "[REDACTED]"
+                if line.ends_with('\n') {
+                    "[REDACTED]\n"
+                } else {
+                    "[REDACTED]"
+                }
             } else {
                 line
             }
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect::<String>();
     let char_count = filtered.chars().count();
     if char_count <= max_chars {
         return (filtered, redacted);
@@ -361,14 +423,101 @@ mod tests {
     use zk_llm::{ImageSource, ToolCallRequest};
 
     #[test]
+    fn family_receipts_must_fit_the_original_checkpoint_contract() {
+        let receipt = ChatMessage::user("observed").with_metadata(Some(json!({"taskResult":true})));
+        let (messages, _, _) = checkpoint_messages(&[receipt]);
+        let mut cp = json!({
+            "reason":"familyReady", "kind":"contextCheckpoint",
+            "restorable":true, "truncated":false, "messages":messages
+        });
+        assert_eq!(restore_checkpoint_messages(&cp).unwrap().len(), 1);
+        cp["messages"][0]["content"] = json!("password=synthetic");
+        assert!(restore_checkpoint_messages(&cp).is_err());
+        cp["messages"] = json!(vec![messages[0].clone(); MAX_CHECKPOINT_MESSAGES + 1]);
+        assert!(restore_checkpoint_messages(&cp).is_err());
+    }
+
+    #[test]
     fn transient_handoff_is_reloaded_from_sealed_binding_not_checkpointed() {
         let reference = ChatMessage::user("historical secret")
             .with_metadata(Some(serde_json::json!({"historicalHandoff":true})));
-        let (records, restorable, truncated) =
-            checkpoint_messages(&[reference, ChatMessage::user("current request")]);
+        let mut messages = vec![reference];
+        messages.extend((0..MAX_CHECKPOINT_MESSAGES).map(|n| ChatMessage::user(n.to_string())));
+        let (records, restorable, truncated) = checkpoint_messages(&messages);
         assert!(restorable && !truncated);
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["content"], "current request");
+        assert_eq!(records.len(), MAX_CHECKPOINT_MESSAGES);
+        assert_eq!(records[0]["content"], "0");
+
+        messages.push(ChatMessage::user("last"));
+        let (records, restorable, truncated) = checkpoint_messages(&messages);
+        assert!(!restorable && truncated);
+        assert_eq!(records.len(), MAX_CHECKPOINT_MESSAGES);
+        assert_eq!(records[0]["content"], "1");
+        assert_eq!(records.last().unwrap()["content"], "last");
+    }
+
+    #[test]
+    fn exact_recovery_requires_closed_tool_batches_even_if_marked_restorable() {
+        let call = |id: &str| ToolCallRequest {
+            id: id.to_owned(),
+            name: "Agent".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        let pair = ChatMessage::assistant_tool_calls("", vec![call("a"), call("b")]);
+        let a = ChatMessage::tool("a", "done");
+        let b = ChatMessage::tool_result("b", "failed", true);
+        for invalid in [
+            vec![pair.clone()],
+            vec![
+                pair.clone(),
+                a.clone(),
+                ChatMessage::user("next"),
+                b.clone(),
+            ],
+            vec![pair.clone(), a.clone(), b.clone(), b.clone()],
+            vec![a.clone()],
+            vec![
+                ChatMessage::assistant_tool_calls("", vec![call("a"), call("a")]),
+                a.clone(),
+            ],
+        ] {
+            let (messages, restorable, truncated) = checkpoint_messages(&invalid);
+            assert!(!restorable && !truncated);
+            let inconsistent = json!({
+                "kind":"contextCheckpoint", "restorable":true, "truncated":false, "messages":messages
+            });
+            assert!(restore_checkpoint_messages(&inconsistent).is_err());
+        }
+        let valid = [pair.clone(), a.clone(), b.clone(), pair, a, b];
+        let (messages, restorable, truncated) = checkpoint_messages(&valid);
+        let checkpoint = json!({
+            "kind":"contextCheckpoint", "restorable":restorable, "truncated":truncated, "messages":messages
+        });
+        assert_eq!(restore_checkpoint_messages(&checkpoint).unwrap(), valid);
+    }
+
+    #[test]
+    fn restorable_checkpoint_round_trips_mixed_line_endings_and_final_newlines() {
+        let input = [
+            ChatMessage::user("保留下面文件的格式\r\n一\n二\r\n"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCallRequest {
+                    id: "read".to_owned(),
+                    name: "Read".to_owned(),
+                    arguments: "{\r\n}\n".to_owned(),
+                }],
+            ),
+            ChatMessage::tool("read", "first\r\nlast\n\n"),
+        ];
+        let (messages, restorable, truncated) = checkpoint_messages(&input);
+        let checkpoint = json!({
+            "kind": "contextCheckpoint",
+            "messages": messages,
+            "restorable": restorable,
+            "truncated": truncated,
+        });
+        assert_eq!(restore_checkpoint_messages(&checkpoint).unwrap(), input);
     }
 
     #[test]
@@ -481,6 +630,14 @@ mod tests {
             .expect("checkpoint");
         assert_eq!(stored.seq, 1);
         assert_eq!(stored.turn_count, 1);
+        assert_eq!(
+            db.find_run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .turn_count,
+            1
+        );
         assert_eq!(stored.tool_call_count, 10);
         assert_eq!(stored.tokens_consumed, 7);
         assert_eq!(stored.messages["reason"], "terminal");

@@ -1,10 +1,11 @@
 //! Durable workbench bindings and acceptance criteria repository.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::activity::load_activities_by_session_paged_in_snapshot;
 use crate::artifact::load_manifest;
 use crate::evidence::load_bundle;
 use crate::message::load_message_rows;
@@ -66,6 +67,32 @@ pub struct WorkbenchRecord {
     pub criteria: Vec<AcceptanceCriterionRecord>,
 }
 
+/// One explicit decision in a single root-run review.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriterionDecision {
+    /// Requirement within the reviewed run.
+    pub criterion_id: String,
+    /// Decision supported by the effective evidence verdict.
+    pub status: String,
+    /// Selected bundle from this run tree.
+    pub evidence_bundle_id: String,
+    /// Version observed when the reviewer selected this bundle. Zero is the immutable base.
+    #[serde(default)]
+    pub evidence_version: i64,
+}
+
+/// Snapshot of an effective verdict together with its immutable provenance.
+#[derive(Clone, Debug)]
+pub struct WorkbenchEvidence {
+    /// Effective evidence including the most recent review.
+    pub bundle: EvidenceBundleRecord,
+    /// Sequence number of that review.
+    pub version: i64,
+    /// Type of machine observation validated against the invocation ledger.
+    pub verifier: Option<crate::VerificationKind>,
+}
+
 /// Exact subtree usage from the physical model-call ledger.
 ///
 /// A started/failed call with missing usage contributes zero to numeric totals
@@ -116,6 +143,19 @@ pub struct WorkbenchActiveTool {
     pub created_at: String,
 }
 
+/// Navigation metadata from one snapshot. No interaction payloads or tool arguments.
+#[derive(Debug)]
+pub struct WorkbenchTaskOverview {
+    /// Public persistent root session only.
+    pub session: crate::SessionSummary,
+    /// Count of actionable interaction requests in this session.
+    pub pending_count: usize,
+    /// Status of the latest root run, if there is one.
+    pub latest: Option<crate::RunStatus>,
+    /// Bound result or recorded artifact in the latest run tree.
+    pub has_result: bool,
+}
+
 /// Last successful delivery shown when the latest root Run failed.
 #[derive(Clone, Debug)]
 pub struct PreviousWorkbenchDelivery {
@@ -142,6 +182,9 @@ pub struct CurrentWorkbenchProjection {
     pub root_run: Option<RunEnvelopeView>,
     /// Complete physical Run tree, including internal child Sessions.
     pub run_tree: Vec<RunEnvelopeView>,
+    /// Attached optional services cleanly stopped by their completed parent.
+    /// Their original cancellation is still visible in the Run and Task trees.
+    pub stopped_service_runs: HashSet<String>,
     /// Explicit request/result binding and acceptance criteria.
     pub workbench: Option<WorkbenchRecord>,
     /// Bound root request message.
@@ -151,11 +194,13 @@ pub struct CurrentWorkbenchProjection {
     /// Artifact manifests across the current Run tree.
     pub manifests: Vec<ArtifactManifestRecord>,
     /// Evidence bundles across the current Run tree.
-    pub evidence: Vec<EvidenceBundleRecord>,
+    pub evidence: Vec<WorkbenchEvidence>,
     /// Pending durable interactions across the current Run tree.
     pub pending_actions: Vec<zk_protocol::InteractionView>,
     /// Run-attributed activity rows in the bounded current view.
     pub activities: Vec<Value>,
+    /// Completed tool calls in this tree, before the display limit.
+    pub activity_count: i64,
     /// Bounded research provenance for the root Task.
     pub research: ResearchProjection,
     /// Exact subtree model-call ledger projection.
@@ -164,8 +209,9 @@ pub struct CurrentWorkbenchProjection {
     pub event_high_water: i64,
     /// Non-terminal invocations across the current Run tree.
     pub active_tools: Vec<WorkbenchActiveTool>,
-    /// Most recent completed artifact-bearing delivery after current failure.
-    pub previous_delivery: Option<PreviousWorkbenchDelivery>,
+    /// Candidates in reverse chronological order. File availability is checked
+    /// outside the reader transaction so filesystem delays never hold the WAL.
+    pub previous_deliveries: Vec<PreviousWorkbenchDelivery>,
 }
 
 impl CurrentWorkbenchProjection {
@@ -175,6 +221,7 @@ impl CurrentWorkbenchProjection {
             task_tree: Vec::new(),
             root_run: None,
             run_tree: Vec::new(),
+            stopped_service_runs: HashSet::new(),
             workbench: None,
             request_message: None,
             result_message: None,
@@ -182,6 +229,7 @@ impl CurrentWorkbenchProjection {
             evidence: Vec::new(),
             pending_actions: Vec::new(),
             activities: Vec::new(),
+            activity_count: 0,
             research: ResearchProjection::default(),
             usage: WorkbenchSubtreeUsage {
                 complete: true,
@@ -189,12 +237,33 @@ impl CurrentWorkbenchProjection {
             },
             event_high_water: 0,
             active_tools: Vec::new(),
-            previous_delivery: None,
+            previous_deliveries: Vec::new(),
         }
     }
 }
 
 impl Db {
+    /// Resolve the persisted workspace without loading message bodies or temporary keys.
+    ///
+    /// # Errors
+    /// Returns a storage error if the session lookup fails.
+    pub async fn session_working_directory(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let session_id = session_id.to_owned();
+        self.with_reader(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT working_dir FROM sessions WHERE id=?1",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
     /// Create the root-run binding and initial criteria in one transaction.
     ///
     /// # Errors
@@ -366,26 +435,51 @@ impl Db {
         .await
     }
 
-    /// Update a criterion only when an explicit evidence bundle is supplied.
+    /// Commit one review atomically. Recheck the effective verdict under the
+    /// writer lock so an intervening human review cannot authorize a stale pass.
     ///
     /// # Errors
-    /// Returns [`DbError`] when the `SQLite` update fails.
+    /// Returns a conflict for changed criteria or evidence, or a storage error.
     pub async fn bind_criterion_evidence(
         &self,
-        criterion_id: &str,
-        evidence_bundle_id: &str,
-        status: &str,
-    ) -> Result<bool, DbError> {
-        let criterion_id = criterion_id.to_owned();
-        let evidence_bundle_id = evidence_bundle_id.to_owned();
-        let status = status.to_owned();
+        root_run_id: &str,
+        decisions: Vec<CriterionDecision>,
+    ) -> Result<WorkbenchRecord, DbError> {
+        let root_run_id = root_run_id.to_owned();
         self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
             let now = crate::time::format_rfc3339_micros(crate::time::now_millis());
-            Ok(conn.execute(
-                "UPDATE run_acceptance_criteria SET evidence_bundle_id=?1,status=?2,updated_at=?3 \
-                 WHERE criterion_id=?4",
-                rusqlite::params![evidence_bundle_id, status, now, criterion_id],
-            )? > 0)
+            let tree = load_run_tree(&tx, &root_run_id)?;
+            if !tree.iter().any(|r| r.id == root_run_id && r.parent_run_id.is_none()) {
+                return Err(DbError::Conflict("Root run changed".into()));
+            }
+            for decision in decisions {
+                if decision.criterion_id.starts_with("overflow-") {
+                    return Err(DbError::Invalid("A coverage notice cannot be accepted as a criterion".into()));
+                }
+                let version: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(version),0) FROM evidence_verdict_events WHERE bundle_id=?1",
+                    [&decision.evidence_bundle_id], |row| row.get(0)
+                )?;
+                if version != decision.evidence_version || !load_bundle(&tx, &decision.evidence_bundle_id)?
+                    .is_some_and(|bundle| bundle.supports_decision(&decision.status)
+                        && tree.iter().any(|run| bundle.run_id.as_deref() == Some(run.id.as_str()) && bundle.session_id == run.session_id))
+                {
+                    return Err(DbError::Conflict("Evidence verdict changed".into()));
+                }
+                let updated = tx.execute(
+                    "UPDATE run_acceptance_criteria SET evidence_bundle_id=?1,status=?2,updated_at=?3 \
+                     WHERE root_run_id=?4 AND criterion_id=?5",
+                    params![decision.evidence_bundle_id, decision.status, now, root_run_id, decision.criterion_id],
+                )?;
+                if updated != 1 {
+                    return Err(DbError::Conflict("Acceptance criterion changed".into()));
+                }
+            }
+            let result = load_workbench(&tx, &root_run_id)?
+                .ok_or_else(|| DbError::Conflict("Workbench changed".into()))?;
+            tx.commit()?;
+            Ok(result)
         })
         .await
     }
@@ -447,12 +541,68 @@ impl Db {
         let session_id = session_id.to_owned();
         self.with_reader(move |conn| {
             let tx = conn.transaction()?;
-            let projection =
-                load_current_workbench_projection_in_snapshot(&tx, &session_id, || {})?;
+            let projection = load_current_workbench_projection_in_snapshot(&tx, &session_id, || {})
+                .map_err(|error| {
+                    if crate::content::lifetime_unavailable(&error) {
+                        DbError::Conflict("EPHEMERAL_CONTENT_UNAVAILABLE".into())
+                    } else {
+                        error
+                    }
+                })?;
             tx.commit()?;
             Ok(projection)
         })
         .await
+    }
+
+    /// Read task navigation for the 500 most recently updated root sessions.
+    /// Reuse the session list's visibility rules. No per-session round trips,
+    /// loading pending authorization bodies or attribution by timestamp proximity.
+    ///
+    /// # Errors
+    /// Returns a database error if the projection cannot be read.
+    pub async fn workbench_task_overviews(&self) -> Result<Vec<WorkbenchTaskOverview>, DbError> {
+        self.with_reader(|conn| {
+            let sql = format!(r"
+                WITH RECURSIVE recent AS MATERIALIZED (
+                    {} ORDER BY s.updated_at DESC, s.id DESC LIMIT 500
+                ), latest AS MATERIALIZED (
+                    SELECT s.id AS sid, r.id AS root_id, r.status
+                    FROM recent s LEFT JOIN run_envelopes r ON r.id = (
+                        SELECT id FROM run_envelopes
+                        WHERE session_id=s.id AND parent_run_id IS NULL
+                        ORDER BY started_at DESC,id DESC LIMIT 1
+                    )
+                ), tree(root_id,id) AS (
+                    SELECT root_id,root_id FROM latest WHERE status='completed'
+                    UNION
+                    SELECT tree.root_id,r.id FROM tree JOIN run_envelopes r ON r.parent_run_id=tree.id
+                ), available AS MATERIALIZED (
+                    SELECT tree.root_id FROM tree JOIN artifact_manifests m ON m.run_id=tree.id
+                    UNION
+                    SELECT b.root_run_id FROM run_workbench_bindings b
+                    JOIN latest l ON b.root_run_id=l.root_id
+                    JOIN messages m ON m.id=b.result_message_id AND m.session_id=l.sid AND m.role='assistant'
+                )
+                SELECT s.*, l.status AS latest_status, a.root_id IS NOT NULL AS has_result,
+                  (SELECT COUNT(*) FROM interaction_requests i WHERE i.session_id=s.id AND i.status='pending') AS pending
+                FROM recent s JOIN latest l ON s.id=l.sid
+                LEFT JOIN available a ON a.root_id=l.root_id
+                ORDER BY s.updated_at DESC,s.id DESC
+            ", crate::session::SUMMARY_SELECT);
+            let mut stmt=conn.prepare(&sql)?;
+            let mut rows=stmt.query([])?;
+            let mut result=Vec::new();
+            while let Some(row)=rows.next()? {
+                result.push(WorkbenchTaskOverview{
+                    session: crate::session::map_summary_row(row)?.0,
+                    pending_count: usize::try_from(row.get::<_,i64>("pending")?).unwrap_or(usize::MAX),
+                    latest: row.get::<_,Option<String>>("latest_status")?.as_deref().map(crate::RunStatus::parse).transpose()?,
+                    has_result: row.get("has_result")?,
+                });
+            }
+            Ok(result)
+        }).await
     }
 
     /// Determine whether a completed root run has a user-visible result.
@@ -600,6 +750,7 @@ where
     };
 
     let run_tree = load_run_tree(conn, &root_run.id)?;
+    let stopped_service_runs = load_stopped_service_runs(conn, &root_run.task_id)?;
     let task_tree = load_task_tree(conn, &root_run.task_id)?;
     let root_task = task_tree
         .iter()
@@ -619,36 +770,27 @@ where
                 .find(|message| message.id == record.binding.request_message_id)
         })
         .cloned();
-    let result_message = workbench
+    let mut result_message = workbench
         .as_ref()
         .and_then(|record| record.binding.result_message_id.as_deref())
         .and_then(|id| messages.iter().find(|message| message.id == id))
         .cloned();
 
+    if let Some(answer) = result_message.as_mut() {
+        crate::message::project_continued_answer(conn, &root_run.task_id, &root_run.id, answer)?;
+    }
     let manifests = load_manifests_for_run_tree(conn, &root_run.id)?;
     let evidence = load_evidence_for_run_tree(conn, &root_run.id)?;
     let pending_actions = load_pending_actions_for_run_tree(conn, &root_run.id)?;
-    let run_ids = run_tree
-        .iter()
-        .map(|run| run.id.as_str())
-        .collect::<std::collections::HashSet<_>>();
-    let activities = load_activities_by_session_paged_in_snapshot(conn, session_id, 0, 200)?
-        .into_iter()
-        .filter(|activity| {
-            activity
-                .get("run_id")
-                .and_then(Value::as_str)
-                .is_some_and(|run_id| run_ids.contains(run_id))
-        })
-        .collect();
+    let (activities, activity_count) = load_tool_activities(conn, &root_run.id, &manifests)?;
     let research = load_research_projection(conn, &root_run.task_id)?;
-    let usage = load_subtree_usage(conn, &root_run.id)?;
+    let usage = load_subtree_usage(conn, &root_run)?;
     let event_high_water = load_event_high_water(conn, &root_run.id)?;
     let active_tools = load_active_tools(conn, &root_run.id)?;
-    let previous_delivery = if root_run.is_terminal() && root_run.status != "completed" {
-        load_previous_delivery(conn, session_id, &root_run.id, &messages)?
+    let previous_deliveries = if root_run.is_terminal() && root_run.status != "completed" {
+        load_previous_deliveries(conn, session_id, &root_run.id, &messages)?
     } else {
-        None
+        Vec::new()
     };
 
     Ok(Some(CurrentWorkbenchProjection {
@@ -656,6 +798,7 @@ where
         task_tree,
         root_run: Some(root_run),
         run_tree,
+        stopped_service_runs,
         workbench,
         request_message,
         result_message,
@@ -663,11 +806,12 @@ where
         evidence,
         pending_actions,
         activities,
+        activity_count,
         research,
         usage,
         event_high_water,
         active_tools,
-        previous_delivery,
+        previous_deliveries,
     }))
 }
 
@@ -686,6 +830,30 @@ fn load_run_tree(conn: &Connection, root_run_id: &str) -> Result<Vec<RunEnvelope
     statement
         .query_map([root_run_id], |row| map_envelope_row(conn, row))?
         .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+fn load_stopped_service_runs(
+    conn: &Connection,
+    root_task_id: &str,
+) -> Result<HashSet<String>, DbError> {
+    let mut statement = conn.prepare(
+        "SELECT run.id FROM tasks child
+         JOIN task_dependencies edge ON edge.child_task_id=child.id
+            AND edge.parent_task_id=child.parent_task_id
+         JOIN run_envelopes run ON run.id=child.current_run_id AND run.task_id=child.id
+         JOIN run_envelopes parent ON parent.id=run.parent_run_id
+            AND parent.task_id=child.parent_task_id AND parent.id=child.creator_run_id
+         WHERE child.root_task_id=?1 AND child.task_type='shell'
+            AND edge.required=0 AND edge.lifecycle_policy='attached'
+            AND child.lifecycle_policy='attached' AND parent.status='completed'
+            AND child.status='cancelled' AND run.status='cancelled'
+            AND run.exit_reason='parentCancelled' AND run.requested_exit_reason='parentCancelled'
+            AND child.cleanup_status='confirmed' AND run.cleanup_status='confirmed'",
+    )?;
+    statement
+        .query_map([root_task_id], |row| row.get(0))?
+        .collect::<Result<HashSet<_>, _>>()
         .map_err(Into::into)
 }
 
@@ -736,50 +904,57 @@ fn load_manifests_for_run_tree(
 fn load_evidence_for_run_tree(
     conn: &Connection,
     root_run_id: &str,
-) -> Result<Vec<EvidenceBundleRecord>, DbError> {
-    let ids = {
-        let mut statement = conn.prepare(
-            "WITH RECURSIVE run_tree(id) AS (
-                 SELECT id FROM run_envelopes WHERE id=?1
-                 UNION ALL
-                 SELECT child.id FROM run_envelopes child
-                 JOIN run_tree parent ON child.parent_run_id=parent.id
-             )
-             SELECT evidence.bundle_id FROM evidence_bundles evidence
-             JOIN run_tree tree ON tree.id=evidence.run_id
-             ORDER BY evidence.created_at DESC,evidence.bundle_id DESC",
-        )?;
-        statement
-            .query_map([root_run_id], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    ids.into_iter()
-        .map(|id| {
-            load_bundle(conn, &id)?
-                .ok_or_else(|| DbError::Invalid(format!("WORKBENCH_EVIDENCE_DISAPPEARED:{id}")))
-        })
-        .collect()
+) -> Result<Vec<WorkbenchEvidence>, DbError> {
+    let mut statement = conn.prepare(
+        "WITH RECURSIVE tree(id,session_id) AS (
+            SELECT id,session_id FROM run_envelopes WHERE id=?1
+            UNION ALL
+            SELECT child.id,child.session_id FROM run_envelopes child JOIN tree ON child.parent_run_id=tree.id
+         )
+         SELECT b.bundle_id,
+               (SELECT COALESCE(MAX(version),0) FROM evidence_verdict_events WHERE bundle_id=b.bundle_id),
+               inv.tool_name,inv.invocation_origin
+         FROM evidence_bundles b JOIN tree ON tree.id=b.run_id AND tree.session_id=b.session_id
+         LEFT JOIN tool_invocations inv ON inv.invocation_id=b.producer_invocation_id
+             AND inv.run_id=b.run_id AND inv.status='succeeded' AND b.origin='machine'
+         ORDER BY b.created_at DESC,b.bundle_id DESC",
+    )?;
+    let mut rows = statement.query([root_run_id])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let bundle = load_bundle(conn, &id)?
+            .ok_or_else(|| DbError::Invalid(format!("WORKBENCH_EVIDENCE_DISAPPEARED:{id}")))?;
+        let tool: Option<String> = row.get(2)?;
+        let origin: Option<String> = row.get(3)?;
+        let verifier = crate::VerificationKind::from_kind(&bundle.kind).filter(|kind| match kind {
+            crate::VerificationKind::Engineering => {
+                tool.as_deref() == Some("Bash") && origin.as_deref() == Some("engineering")
+            }
+            _ => tool.as_deref() == Some("VerifyJourney"),
+        });
+        result.push(WorkbenchEvidence {
+            bundle,
+            version: row.get(1)?,
+            verifier,
+        });
+    }
+    Ok(result)
 }
 
 fn load_subtree_usage(
     conn: &Connection,
-    root_run_id: &str,
+    root: &RunEnvelopeView,
 ) -> Result<WorkbenchSubtreeUsage, DbError> {
     conn.query_row(
-        "WITH RECURSIVE run_tree(id) AS (
-             SELECT id FROM run_envelopes WHERE id=?1
-             UNION ALL
-             SELECT child.id FROM run_envelopes child
-             JOIN run_tree parent ON child.parent_run_id=parent.id
-         )
-         SELECT COALESCE(SUM(COALESCE(call.input_tokens,0)),0),
-                COALESCE(SUM(COALESCE(call.output_tokens,0)),0),
-                COALESCE(SUM(COALESCE(call.cache_read_tokens,0)),0),
-                COALESCE(SUM(COALESCE(call.cache_create_tokens,0)),0),
-                COALESCE(SUM(COALESCE(call.cost_nanos_usd,0)),0),
-                CASE WHEN COUNT(call.call_id)=0 THEN 1 ELSE MIN(call.usage_complete) END
-         FROM run_tree tree LEFT JOIN llm_calls call ON call.run_id=tree.id",
-        [root_run_id],
+        &format!(
+            "{} SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+              COALESCE(SUM(reads),0), COALESCE(SUM(writes),0), COALESCE(SUM(usd_nanos),0),
+              COALESCE(MIN(complete=1 AND pending=0 AND usd_nanos IS NOT NULL),1)
+           FROM scoped WHERE root_id=?2",
+            crate::usage::SCOPE
+        ),
+        [&root.session_id, &root.task_id],
         |row| {
             Ok(WorkbenchSubtreeUsage {
                 input_tokens: row.get(0)?,
@@ -810,6 +985,73 @@ fn load_event_high_water(conn: &Connection, root_run_id: &str) -> Result<i64, Db
     .map_err(Into::into)
 }
 
+// Activity feed entries belong to sessions, not runs. Only the invocation
+// ledger can distinguish successive root runs and their internal children.
+// Keep request bodies and output references out of the activity view.
+fn load_tool_activities(
+    conn: &Connection,
+    root_run_id: &str,
+    manifests: &[ArtifactManifestRecord],
+) -> Result<(Vec<Value>, i64), DbError> {
+    use crate::time::parse_rfc3339_millis;
+    let mut files = std::collections::HashMap::new();
+    for m in manifests {
+        for entry in &m.entries {
+            if let Some(id) = entry.producer_invocation_id.as_deref() {
+                *files.entry((m.run_id.as_str(), id)).or_insert(0usize) += 1;
+            }
+        }
+    }
+    let mut statement = conn.prepare(
+        "WITH RECURSIVE run_tree(id,session_id) AS (
+            SELECT id,session_id FROM run_envelopes WHERE id=?1
+            UNION
+            SELECT child.id,child.session_id FROM run_envelopes child
+            JOIN run_tree parent ON child.parent_run_id=parent.id
+        )
+        SELECT i.invocation_id,i.run_id,tree.session_id,i.tool_use_id,i.tool_name,
+               i.status,i.cleanup_status,i.started_at,i.terminal_at,i.error_code,i.side_effect_class,
+               COUNT(*) OVER () AS total
+        FROM tool_invocations i JOIN run_tree tree ON tree.id=i.run_id
+        WHERE i.invocation_kind='tool' AND i.terminal_at IS NOT NULL
+        ORDER BY i.terminal_at DESC,i.invocation_id DESC LIMIT 200",
+    )?;
+    let mut rows = statement.query([root_run_id])?;
+    let mut total = 0;
+    let mut activities = Vec::new();
+    while let Some(row) = rows.next()? {
+        total = row.get("total")?;
+        let id: String = row.get("invocation_id")?;
+        let run_id: String = row.get("run_id")?;
+        let timestamp = parse_rfc3339_millis(&row.get::<_, String>("terminal_at")?);
+        let started = row
+            .get::<_, Option<String>>("started_at")?
+            .as_deref()
+            .and_then(parse_rfc3339_millis);
+        let duration = timestamp
+            .zip(started)
+            .and_then(|(end, start)| end.checked_sub(start))
+            .filter(|t| *t >= 0);
+        let error_code = row.get::<_, Option<String>>("error_code")?.filter(|code| {
+            (1..=64).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        });
+        activities.push(serde_json::json!({
+            "id":id, "runId":run_id, "sessionId":row.get::<_,String>("session_id")?,
+            "toolUseId":row.get::<_,String>("tool_use_id")?,
+            "toolName":row.get::<_,String>("tool_name")?,
+            "status":row.get::<_,String>("status")?,
+            "sideEffectClass":row.get::<_,String>("side_effect_class")?,
+            "cleanupStatus":row.get::<_,String>("cleanup_status")?,
+            "durationMs":duration, "timestamp":timestamp, "errorCode":error_code,
+            "fileCount":files.get(&(run_id.as_str(),id.as_str())).copied().unwrap_or_default()
+        }));
+    }
+    Ok((activities, total))
+}
+
 fn load_active_tools(
     conn: &Connection,
     root_run_id: &str,
@@ -827,7 +1069,7 @@ fn load_active_tools(
                 invocation.cleanup_status,invocation.started_at,invocation.created_at
          FROM tool_invocations invocation
          JOIN run_tree tree ON tree.id=invocation.run_id
-         WHERE invocation.status IN ('preparing','queued','running')
+         WHERE invocation.invocation_kind='tool' AND invocation.status IN ('preparing','queued','running')
          ORDER BY invocation.created_at,invocation.invocation_id",
     )?;
     let rows = statement
@@ -944,17 +1186,20 @@ fn load_pending_actions_for_run_tree(
         )?;
         statement
             .query_map([root_run_id], |row| {
+                let owner: String = row.get(2)?;
+                let text = |i: usize| crate::content::load_row_text(conn, &owner, row.get(i)?);
+                let optional = |i: usize| crate::content::load_optional(conn, &owner, row.get(i)?);
                 Ok(PendingInteractionRow {
                     interaction_id: row.get(0)?,
-                    correlation_key: row.get(1)?,
+                    correlation_key: text(1)?,
                     session_id: row.get(2)?,
                     run_id: row.get(3)?,
                     kind: row.get(4)?,
                     status: row.get(5)?,
-                    prompt_json: row.get(6)?,
-                    allowed_decisions_json: row.get(7)?,
-                    scope_options_json: row.get(8)?,
-                    response_json: row.get(9)?,
+                    prompt_json: text(6)?,
+                    allowed_decisions_json: text(7)?,
+                    scope_options_json: text(8)?,
+                    response_json: optional(9)?,
                     created_at: row.get(10)?,
                     delivery_window_ends_at: row.get(11)?,
                     received_at: row.get(12)?,
@@ -965,7 +1210,7 @@ fn load_pending_actions_for_run_tree(
                     child_session_id: row.get(17)?,
                     delivery_generation: row.get(18)?,
                     dispatch_attempts: row.get(19)?,
-                    authorization_context_json: row.get(20)?,
+                    authorization_context_json: optional(20)?,
                     version: row.get(21)?,
                 })
             })?
@@ -1061,17 +1306,17 @@ fn flex_epoch(value: &str) -> Option<zk_protocol::FlexEpoch> {
     crate::time::parse_rfc3339_millis(value).map(zk_protocol::FlexEpoch::from_millis)
 }
 
-fn load_previous_delivery(
+fn load_previous_deliveries(
     conn: &Connection,
     session_id: &str,
     current_root_run_id: &str,
     messages: &[MessageRecord],
-) -> Result<Option<PreviousWorkbenchDelivery>, DbError> {
+) -> Result<Vec<PreviousWorkbenchDelivery>, DbError> {
     let candidates = {
         let mut statement = conn.prepare(
             "SELECT * FROM run_envelopes
              WHERE session_id=?1 AND parent_run_id IS NULL AND id<>?2 AND status='completed'
-             ORDER BY started_at DESC,id DESC LIMIT 200",
+             ORDER BY started_at DESC,id DESC LIMIT 50",
         )?;
         statement
             .query_map(params![session_id, current_root_run_id], |row| {
@@ -1079,6 +1324,8 @@ fn load_previous_delivery(
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
+    let mut deliveries = Vec::new();
+    let mut entry_count = 0;
     for candidate in candidates {
         let manifests = load_manifests_for_run_tree(conn, &candidate.id)?;
         if !manifests.iter().any(|manifest| {
@@ -1089,16 +1336,28 @@ fn load_previous_delivery(
         }) {
             continue;
         }
-        let result_message = load_workbench(conn, &candidate.id)?
+        let mut result_message = load_workbench(conn, &candidate.id)?
             .and_then(|record| record.binding.result_message_id)
             .and_then(|id| messages.iter().find(|message| message.id == id).cloned());
-        return Ok(Some(PreviousWorkbenchDelivery {
+        if let Some(answer) = result_message.as_mut() {
+            crate::message::project_continued_answer(
+                conn,
+                &candidate.task_id,
+                &candidate.id,
+                answer,
+            )?;
+        }
+        entry_count += manifests.iter().map(|m| m.entries.len()).sum::<usize>();
+        deliveries.push(PreviousWorkbenchDelivery {
             root_run: candidate,
             result_message,
             manifests,
-        }));
+        });
+        if entry_count >= 2048 {
+            break;
+        }
     }
-    Ok(None)
+    Ok(deliveries)
 }
 
 #[cfg(test)]
@@ -1108,6 +1367,68 @@ mod tests {
         ArtifactEntryRecord, ArtifactManifestRecord, CreateTaskWithRun, EvidenceBundleRecord,
         EvidenceItemRecord, EvidenceOrigin, NewToolInvocation,
     };
+
+    #[tokio::test]
+    async fn terminal_history_limits_after_run_selection_and_excludes_runtime_scopes() {
+        let db = Db::open_in_memory().unwrap();
+        for name in ["target", "other"] {
+            let session = db.create_session("model", "/tmp").await.unwrap();
+            let root = db
+                .create_task_with_run(&CreateTaskWithRun {
+                    task_id: uuid::Uuid::new_v4().to_string(),
+                    run_id: uuid::Uuid::new_v4().to_string(),
+                    root_session_id: session.id.clone(),
+                    transcript_session_id: session.id.clone(),
+                    parent_task_id: None,
+                    parent_run_id: None,
+                    creator_tool_use_id: None,
+                    ordinal: 0,
+                    description: "snapshot fixture".to_owned(),
+                    prompt: Some("prove a stable read".to_owned()),
+                    task_type: "agent".to_owned(),
+                    model: "model".to_owned(),
+                    working_dir: "/tmp".to_owned(),
+                    execution_config_json: r#"{"isolation":"readOnly"}"#.to_owned(),
+                    startup_epoch: 1,
+                })
+                .await
+                .expect("root task and run");
+
+            db.with_writer(move |conn|{
+                conn.execute(
+                    "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<202)
+                     INSERT INTO tool_invocations(invocation_id,invocation_kind,task_id,run_id,tool_use_id,
+                         tool_name,side_effect_class,status,started_at,terminal_at,created_at,updated_at,error_code)
+                     SELECT printf('%s%03d',?1,n),CASE WHEN n=202 THEN 'runtimeScope' ELSE 'tool' END,
+                         ?2,?3,printf('call-%d',n),CASE WHEN n=202 THEN 'RunToolScope' ELSE 'Read' END,
+                         CASE WHEN n=202 THEN 'write' ELSE 'read' END,'failed','2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:01Z','2026-01-01T00:00:00Z','2026-01-01T00:00:01Z',
+                         'error with private data' FROM seq",
+                    params![name,root.task.id,root.run_id],
+                )?;
+                Ok(())
+            }).await.unwrap();
+        }
+        db.with_reader(|conn| {
+            let run: String = conn.query_row(
+                "SELECT run_id FROM tool_invocations WHERE invocation_id='target000'",
+                [],
+                |r| r.get(0),
+            )?;
+            let (rows, total) = load_tool_activities(conn, &run, &[])?;
+            assert_eq!(total, 202);
+            assert_eq!(rows.len(), 200);
+            assert_eq!(rows[0]["id"], "target201");
+            assert_eq!(rows[199]["id"], "target002");
+            assert!(rows.iter().all(|v| v["runId"] == run
+                && v["sideEffectClass"] == "read"
+                && v["durationMs"] == 1000
+                && v["errorCode"].is_null()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::too_many_lines)] // complete WAL snapshot race fixture is intentionally cohesive
@@ -1421,6 +1742,23 @@ mod tests {
             })
             .await
             .expect("evidence");
+            let decision = |status: &str| CriterionDecision {
+                criterion_id: "restart-criterion".into(),
+                status: status.into(),
+                evidence_bundle_id: "restart-evidence".into(),
+                evidence_version: 0,
+            };
+            // Simulate a later verdict no longer supporting one of the decisions.
+            let conflicting = vec![decision("passed"), decision("failed")];
+            assert!(matches!(
+                db.bind_criterion_evidence("restart-run", conflicting).await,
+                Err(DbError::Conflict(_))
+            ));
+            let unchanged = db.find_workbench("restart-run").await.unwrap().unwrap();
+            assert!(unchanged.criteria[0].evidence_bundle_id.is_none());
+            db.bind_criterion_evidence("restart-run", vec![decision("passed")])
+                .await
+                .expect("bind verified evidence");
             db.save_artifact_manifest(&ArtifactManifestRecord {
                 manifest_id: "restart-manifest".into(),
                 run_id: "restart-run".into(),
@@ -1451,12 +1789,15 @@ mod tests {
         }
 
         let reopened = Db::open(&path).expect("reopen database");
-        assert!(
-            reopened
-                .find_current_workbench_for_session(&session_id)
-                .await
-                .expect("workbench query")
-                .is_some()
+        let reviewed = reopened
+            .find_current_workbench_for_session(&session_id)
+            .await
+            .expect("workbench query")
+            .unwrap();
+        assert_eq!(reviewed.criteria[0].status, "passed");
+        assert_eq!(
+            reviewed.criteria[0].evidence_bundle_id.as_deref(),
+            Some("restart-evidence")
         );
         assert_eq!(
             reopened

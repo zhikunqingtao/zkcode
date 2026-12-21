@@ -11,15 +11,27 @@ import { useActivityStore } from '@/store/activityStore';
 import { useMessageStore } from '@/store/messageStore';
 import { useInsightStore } from '@/store/insightStore';
 import { useSessionStore } from '@/store/sessionStore';
-import { saveActivity, updateActivityInsight } from '@/api/activityApi';
-import type { ActivityData, FileChange, OperationType, Signal, RiskLevel, RunChecksRequest, RunChecksResponse } from '@/types/apos';
-import { NEEDS_VERIFICATION_OPS } from '@/types/apos';
+import type { ToolCallState, ToolResult } from '@/types';
+import type { ActivityData, FileChange, OperationType, Signal, RiskLevel } from '@/types/apos';
+import { activityKey } from '@/types/apos';
+
+// A transport interruption, approval request or recovered input alone cannot
+// establish an executed operation. Apply the same rule to both backfill paths.
+function hasToolReceipt(call: ToolCallState): call is ToolCallState & { result: ToolResult } {
+  return (call.status === 'completed' || call.status === 'error') && !!call.result
+    && !(call.result.metadata?.errorCode === 'MODEL_RESPONSE_INTERRUPTED'
+      && call.result.metadata.executionStatus === 'unknown');
+}
+
+// Paths in these calls describe the read scope, never a write target.
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'GitStatus', 'GitDiff', 'GitLog', 'GitBlame', 'GitShow', 'CodeIntel', 'LSP']);
 
 /**
  * 从工具名称推断 OperationType
  */
 function inferOperationType(toolName: string, input: unknown): OperationType {
   const name = toolName.toLowerCase();
+  if (READ_TOOLS.has(toolName)) return 'unknown';
   // 精确匹配常见工具名
   if (name === 'edit' || name === 'multiedit' || name === 'multi_edit') return 'file_edit';
   if (name === 'write' || name === 'create') return 'file_create';
@@ -27,14 +39,13 @@ function inferOperationType(toolName: string, input: unknown): OperationType {
   if (name === 'delete' || name === 'rm') return 'delete';
   if (name === 'read' || name === 'search' || name === 'grep' || name === 'find') return 'unknown';
   if (name === 'test' || name === 'vitest' || name === 'jest') return 'test_run';
-  if (name === 'git' || name === 'commit') return 'git_commit';
+  if (name === 'gitcommit' || name === 'commit') return 'git_commit';
   // 模糊匹配
   if (name.includes('edit') || name.includes('write') || name.includes('patch')) return 'file_edit';
   if (name.includes('create') || name.includes('new') || name.includes('touch')) return 'file_create';
   if (name.includes('delete') || name.includes('remove')) return 'delete';
   if (name.includes('bash') || name.includes('exec') || name.includes('command') || name.includes('terminal') || name.includes('shell')) return 'command_execute';
   if (name.includes('test')) return 'test_run';
-  if (name.includes('git') || name.includes('commit')) return 'git_commit';
   if (name.includes('install') || name.includes('dep') || name.includes('npm') || name.includes('yarn') || name.includes('pnpm')) return 'dependency';
   if (name.includes('config') || name.includes('env') || name.includes('setting')) return 'config_change';
   if (name.includes('refactor') || name.includes('rename') || name.includes('move')) return 'refactor';
@@ -42,7 +53,6 @@ function inferOperationType(toolName: string, input: unknown): OperationType {
   if (input && typeof input === 'object') {
     const inp = input as Record<string, unknown>;
     if (inp.command && typeof inp.command === 'string') return 'command_execute';
-    if (inp.file_path || inp.filePath) return 'file_edit';
   }
   return 'unknown';
 }
@@ -65,8 +75,8 @@ function generateActivitySummary(toolName: string, input: unknown, operationType
   // Edit / MultiEdit / Write
   if (name === 'edit' || name === 'multiedit' || name === 'multi_edit' || name === 'write' || name === 'create') {
     const filePath = (inp.file_path || inp.filePath || inp.path) as string | undefined;
-    if (filePath) {
-      const verb = name === 'create' || name === 'write' ? '创建' : '编辑';
+    if (typeof filePath === 'string' && filePath) {
+      const verb = name === 'write' ? '写入' : name === 'create' ? '创建' : '编辑';
       return `${verb} ${shortenPath(filePath)}`;
     }
   }
@@ -74,19 +84,19 @@ function generateActivitySummary(toolName: string, input: unknown, operationType
   // Delete
   if (name === 'delete' || name === 'rm') {
     const filePath = (inp.file_path || inp.filePath || inp.path) as string | undefined;
-    if (filePath) return `删除 ${shortenPath(filePath)}`;
+    if (typeof filePath === 'string' && filePath) return `删除 ${shortenPath(filePath)}`;
   }
 
   // Read
   if (name === 'read') {
     const filePath = (inp.file_path || inp.filePath || inp.path) as string | undefined;
-    if (filePath) return `读取 ${shortenPath(filePath)}`;
+    if (typeof filePath === 'string' && filePath) return `读取 ${shortenPath(filePath)}`;
   }
 
   // Bash / Terminal
   if (name === 'bash' || name === 'terminal' || name === 'execute' || name === 'run') {
     const cmd = (inp.command || inp.cmd) as string | undefined;
-    if (cmd) {
+    if (typeof cmd === 'string' && cmd) {
       const shortCmd = cmd.length > 60 ? cmd.slice(0, 57) + '...' : cmd;
       return `执行 ${shortCmd}`;
     }
@@ -96,15 +106,15 @@ function generateActivitySummary(toolName: string, input: unknown, operationType
   if (name === 'search' || name === 'grep' || name === 'find') {
     const pattern = (inp.pattern || inp.query || inp.regex) as string | undefined;
     const dir = (inp.directory || inp.path || inp.dir) as string | undefined;
-    if (pattern) {
-      return dir ? `搜索 "${pattern}" in ${shortenPath(dir)}` : `搜索 "${pattern}"`;
+    if (typeof pattern === 'string' && pattern) {
+      return typeof dir === 'string' && dir ? `搜索 "${pattern}" in ${shortenPath(dir)}` : `搜索 "${pattern}"`;
     }
   }
 
   // Git
   if (name === 'git' || name === 'commit') {
     const msg = (inp.message || inp.msg) as string | undefined;
-    if (msg) return `Git: ${msg.length > 50 ? msg.slice(0, 47) + '...' : msg}`;
+    if (typeof msg === 'string' && msg) return `Git: ${msg.length > 50 ? msg.slice(0, 47) + '...' : msg}`;
   }
 
   // Fallback: 用 operationType 生成中文描述
@@ -123,16 +133,12 @@ function generateActivitySummary(toolName: string, input: unknown, operationType
   return typeLabels[operationType] || toolName;
 }
 
-/**
- * 从工具调用的 input 中提取文件变更信息
- * 支持的工具名: Edit, Write, Read, Bash, Grep, Glob, Git, MultiEdit
- * 以及 str_replace_editor, write_to_file, create_file, edit_file 等外部格式
- */
+/** 来自写入参数的预览。读路径、命令文本和未知工具参数均不能证明修改了文件。 */
 function extractChangedFiles(toolName: string, input: unknown): FileChange[] {
   const files: FileChange[] = [];
 
   // 防御: input 为 null/undefined
-  if (!input) {
+  if (!input || !['file_edit', 'file_create', 'delete'].includes(inferOperationType(toolName, input))) {
     return files;
   }
 
@@ -146,7 +152,7 @@ function extractChangedFiles(toolName: string, input: unknown): FileChange[] {
     }
   }
 
-  if (typeof parsedInput !== 'object' || Array.isArray(parsedInput)) {
+  if (!parsedInput || typeof parsedInput !== 'object' || Array.isArray(parsedInput)) {
     return files;
   }
 
@@ -193,6 +199,7 @@ function extractChangedFiles(toolName: string, input: unknown): FileChange[] {
       if (inp.replacements && Array.isArray(inp.replacements)) {
         let totalAdd = 0, totalDel = 0;
         (inp.replacements as Record<string, unknown>[]).forEach((r) => {
+          if (!r || typeof r !== 'object') return;
           const ns = (r.new_text || r.new_str) as string | undefined;
           const os = (r.original_text || r.old_str || r.old_text) as string | undefined;
           if (typeof ns === 'string') totalAdd += ns.split('\n').length;
@@ -231,6 +238,7 @@ function extractChangedFiles(toolName: string, input: unknown): FileChange[] {
       if (!diffContent && inp.replacements && Array.isArray(inp.replacements)) {
         const diffLines: string[] = [];
         (inp.replacements as Record<string, unknown>[]).forEach((r) => {
+          if (!r || typeof r !== 'object') return;
           const os = (r.original_text || r.old_str || r.old_text) as string | undefined;
           const ns = (r.new_text || r.new_str) as string | undefined;
           if (typeof os === 'string') {
@@ -257,27 +265,6 @@ function extractChangedFiles(toolName: string, input: unknown): FileChange[] {
     });
   }
 
-  // replacements 数组（search_replace 类工具）
-  if (inp.replacements && Array.isArray(inp.replacements) && filePath) {
-    // 文件已通过 filePath 添加，不重复
-  }
-
-  // Bash / 命令执行: 尝试从 command 中提取文件路径
-  if (files.length === 0 && toolLower === 'bash') {
-    const cmd = (inp.command || inp.cmd) as string | undefined;
-    if (cmd && typeof cmd === 'string') {
-      // 匹配常见的文件操作命令中的路径
-      const writePatterns = /(?:>|>>|tee|cp|mv|mkdir)\s+([^\s;|&]+)/g;
-      let match;
-      while ((match = writePatterns.exec(cmd)) !== null) {
-        const p = match[1];
-        if (p && p.startsWith('/') && !p.includes('*')) {
-          files.push({ filePath: p, additions: 0, deletions: 0, changeType: 'modified' });
-        }
-      }
-    }
-  }
-
   return files;
 }
 
@@ -293,197 +280,19 @@ function signalToRiskLevel(signal: Signal): RiskLevel {
   }
 }
 
-/**
- * 根据操作类型推断默认 Signal
- * 只读操作 → auto_approve（安全放行）
- * 写入/执行操作 → review_recommended（建议审查）
- */
-function inferDefaultSignal(operationType: OperationType): Signal {
-  switch (operationType) {
-    case 'unknown': // read, search, grep, find 等只读操作
-    case 'test_run': // 测试运行不修改代码
-      return 'auto_approve';
-    case 'file_edit':
-    case 'file_create':
-    case 'delete':
-    case 'command_execute':
-    case 'git_commit':
-    case 'refactor':
-    case 'dependency':
-    case 'config_change':
-      return 'review_recommended';
-    default:
-      return 'review_recommended';
-  }
-}
-
-/** 写入类操作 — 触发后端验证 */
-const WRITE_OPS: OperationType[] = [
-  'file_edit', 'file_create', 'command_execute', 'git_commit',
-  'refactor', 'dependency', 'config_change', 'delete',
-];
-
-/** 根据验证结果计算 Signal */
-function computeSignalFromVerification(result: RunChecksResponse): Signal {
-  if (result.status === 'all_pass') return 'auto_approve';
-  if (result.status === 'has_warning') return 'review_recommended';
-  return 'manual_required'; // has_error
-}
-
-/** 异步触发后端验证并更新 Activity insight（带超时降级） */
-async function triggerVerification(activity: ActivityData): Promise<void> {
-  const filePaths = activity.changedFiles.map(f => f.filePath).filter(Boolean);
-
-  // 无文件路径时跳过验证，降级
-  if (filePaths.length === 0) {
-    // 命令执行类且无文件变更 → 只读命令，安全放行
-    const isReadOnlyCommand = activity.operationType === 'command_execute';
-    const signal: Signal = isReadOnlyCommand ? 'auto_approve' : 'review_recommended';
-    const insightData: NonNullable<ActivityData['insight']> = {
-      signal,
-      riskLevel: signalToRiskLevel(signal),
-      summary: isReadOnlyCommand
-        ? '命令未检测到文件写入，自动批准'
-        : '无可验证文件，建议人工审查',
-      factors: [],
-      suggestions: [],
-      verificationStatus: 'skipped',
-    };
-
-    useActivityStore.getState().updateActivity(activity.id, { insight: insightData });
-    // 同步 insight 到后端
-    updateActivityInsight(activity.id, insightData);
-
-    // 只读命令 + auto_approve + 开关开启 → 自动写入 decision
-    if (isReadOnlyCommand && useInsightStore.getState().autoApproveEnabled) {
-      const current = useActivityStore.getState().activities.get(activity.id);
-      if (current && current.decision === undefined) {
-        useActivityStore.getState().approveActivity(activity.id);
-        console.log('[APOS] Auto-approved read-only command (no file changes):', activity.id);
-      }
-    }
-
-    return;
-  }
-
-  const sessionId = useSessionStore.getState().sessionId || 'default';
-  const request: RunChecksRequest = {
-    sessionId,
-    operationId: activity.id,
-    checks: ['typescript', 'eslint'],
-    filePaths,
-    timeout: 10000,
-  };
-
-  // 超时控制：10秒后自动 abort，避免请求永远 hang
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-  try {
-    const response = await fetch('/api/verify/run-checks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      useActivityStore.getState().updateActivity(activity.id, {
-        insight: {
-          signal: 'manual_required',
-          riskLevel: 'warning',
-          summary: `验证服务异常 (HTTP ${response.status})，需手动验证`,
-          factors: [],
-          suggestions: [],
-          verificationStatus: 'failed',
-        },
-      });
-      return;
-    }
-
-    const rawResult = await response.json();
-
-    // Phase 2 响应判别：包含 signal 字段则为 VerifyCheckResponse
-    let signal: Signal;
-    let verificationStatus: string;
-    let summary: string;
-
-    if ('signal' in rawResult && 'overallStatus' in rawResult) {
-      // Phase 2: VerifyCheckResponse
-      signal = rawResult.signal as Signal;
-      verificationStatus = rawResult.overallStatus === 'pass' ? 'all_pass'
-        : rawResult.overallStatus === 'fail' ? 'has_error' : 'has_warning';
-      summary = rawResult.signalReason || (rawResult.overallStatus === 'pass' ? '验证通过' : '验证发现问题');
-    } else {
-      // Phase 1 fallback: RunChecksResponse
-      const result = rawResult as RunChecksResponse;
-      signal = computeSignalFromVerification(result);
-      verificationStatus = result.status;
-      summary = result.status === 'all_pass' ? '验证通过' : '验证发现问题';
-    }
-
-    useActivityStore.getState().updateActivity(activity.id, {
-      insight: {
-        signal,
-        riskLevel: signalToRiskLevel(signal),
-        summary,
-        factors: [],
-        suggestions: [],
-        verificationStatus,
-      },
-    });
-    // 同步 insight 到后端
-    updateActivityInsight(activity.id, {
-      signal,
-      riskLevel: signalToRiskLevel(signal),
-      summary,
-      factors: [],
-      suggestions: [],
-      verificationStatus,
-    });
-
-    // 自动审批：signal 为 auto_approve 且 feature flag 开启时，自动写入决策
-    if (signal === 'auto_approve' && useInsightStore.getState().autoApproveEnabled) {
-      const current = useActivityStore.getState().activities.get(activity.id);
-      if (current && current.decision === undefined) {
-        useActivityStore.getState().approveActivity(activity.id);
-        console.log('[APOS] Auto-approved activity:', activity.id);
-      }
-    }
-  } catch (err) {
-    clearTimeout(timeoutId);
-    const isTimeout = err instanceof DOMException && err.name === 'AbortError';
-    console.warn('[APOS] Verification failed:', isTimeout ? 'timeout (10s)' : err);
-
-    // 降级：设置 verificationStatus 为 'failed'，停止 spinner
-    useActivityStore.getState().updateActivity(activity.id, {
-      insight: {
-        signal: 'manual_required',
-        riskLevel: 'warning',
-        summary: isTimeout ? '验证超时，需手动审查' : '验证失败，需手动审查',
-        factors: [],
-        suggestions: [],
-        verificationStatus: 'failed',
-      },
-    });
-    // 同步 insight 到后端
-    updateActivityInsight(activity.id, {
-      signal: 'manual_required',
-      riskLevel: 'warning',
-      summary: isTimeout ? '验证超时，需手动审查' : '验证失败，需手动审查',
-      factors: [],
-      suggestions: [],
-      verificationStatus: 'failed',
-    });
-  }
+function toolIdentity(call: ToolCallState, fallback: string) {
+  const runId = /^(?:sourceRun|run):(.+)$/.exec(call.runtimePartitionKey ?? '')?.[1];
+  return { id: activityKey(runId, call.toolUseId ?? fallback), runId };
 }
 
 export function useAPOSInitialization(): void {
   const processedToolCallsRef = useRef<Set<string>>(new Set());
   const processedAssessmentsRef = useRef<Set<string>>(new Set());
-  const verifiedActivitiesRef = useRef<Set<string>>(new Set());
+  useEffect(() => useSessionStore.subscribe((current, previous) => {
+    if (current.sessionId === previous.sessionId) return;
+    processedToolCallsRef.current.clear();
+    processedAssessmentsRef.current.clear();
+  }), []);
 
   // 职责 1: 监听 messageStore 工具调用完成
   useEffect(() => {
@@ -492,12 +301,10 @@ export function useAPOSInitialization(): void {
       (activeToolCalls) => {
         const { addActivity } = useActivityStore.getState();
 
-        activeToolCalls.forEach((toolCall, toolUseId) => {
-          // 只处理已完成的工具调用，且未被处理过
-          if (
-            (toolCall.status === 'completed' || toolCall.status === 'error') &&
-            !processedToolCallsRef.current.has(toolUseId)
-          ) {
+        activeToolCalls.forEach((toolCall, key) => {
+          const { id: toolUseId, runId } = toolIdentity(toolCall, key);
+          if (useActivityStore.getState().activities.get(toolUseId)?.invocationId) return;
+          if (hasToolReceipt(toolCall) && !processedToolCallsRef.current.has(toolUseId)) {
             processedToolCallsRef.current.add(toolUseId);
 
             const operationType = inferOperationType(toolCall.toolName, toolCall.input);
@@ -506,48 +313,23 @@ export function useAPOSInitialization(): void {
             // 从 input 中提取文件变更信息
             // 权限被拒绝的工具不应显示 changedFiles（文件实际未被修改）
             const isDenied = useActivityStore.getState().isToolUseDenied(toolUseId);
-            const isApproved = useActivityStore.getState().isToolUseApproved(toolUseId);
-            const changedFiles = isDenied ? [] : extractChangedFiles(toolCall.toolName, toolCall.input);
-
-            // 根据操作类型决定初始 verificationStatus
-            // 需要验证的操作（文件编辑/创建/删除等）→ 'pending'，显示 spinner
-            // 不需要验证的操作（command_execute/test_run/unknown）→ 'skipped'，不显示 spinner
-            const needsVerification = NEEDS_VERIFICATION_OPS.includes(operationType);
-            const defaultSignal = inferDefaultSignal(operationType);
-            const shouldAutoApprove = defaultSignal === 'auto_approve'
-              && useInsightStore.getState().autoApproveEnabled;
-
-            // 决定初始 decision:
-            // - 已被用户批准（在 PermissionDialog 中点击“允许”）→ 'approved'
-            // - 工具成功执行且未被拒绝，属于写入操作 → 'approved'（成功执行意味着已被批准）
-            // - 符合自动放行策略 → 随 Activity 一次性持久化为 approved
-            // - 其他情况 → undefined
-            let initialDecision: 'approved' | 'rejected' | undefined;
-            if (isDenied) {
-              initialDecision = 'rejected';
-            } else if (isApproved) {
-              initialDecision = 'approved';
-            } else if (
-              toolCall.status === 'completed' &&
-              WRITE_OPS.includes(operationType)
-            ) {
-              // 写入操作成功完成，必然已被批准（用户批准或系统自动放行）
-              initialDecision = 'approved';
-            } else if (shouldAutoApprove) {
-              initialDecision = 'approved';
-            }
+            const failed = toolCall.status === 'error' || toolCall.result.isError || isDenied;
+            const changedFiles = failed ? [] : extractChangedFiles(toolCall.toolName, toolCall.input);
+            const knownRead = READ_TOOLS.has(toolCall.toolName);
+            const defaultSignal: Signal = failed ? 'manual_required' : knownRead ? 'auto_approve' : 'review_recommended';
 
             const activity: ActivityData = {
               id: toolUseId,
+              runId,
+              toolName: toolCall.toolName,
               sessionId: useSessionStore.getState().sessionId || undefined,
               operationType,
               summary,
-              status: toolCall.status === 'error' ? 'error' : 'completed',
+              status: failed ? 'error' : 'completed',
               timestamp: toolCall.startTime,
               duration: toolCall.duration,
               fileCount: changedFiles.length,
               changedFiles,
-              decision: initialDecision,
               ...(toolCall.result && {
                 toolResult: {
                   content: toolCall.result.content,
@@ -558,30 +340,14 @@ export function useAPOSInitialization(): void {
               insight: {
                 signal: defaultSignal,
                 riskLevel: signalToRiskLevel(defaultSignal),
-                summary: !needsVerification
-                  ? '只读/命令操作，无需验证'
-                  : '等待验证或人工审查',
+                summary: failed ? '未成功执行，请核对回执' : knownRead ? '只读操作' : '请核对实际结果',
                 factors: [],
                 suggestions: [],
-                verificationStatus: needsVerification ? 'pending' : 'skipped',
+                verificationStatus: 'skipped',
               },
             };
 
             addActivity(activity);
-
-            // 同步到后端持久化
-            saveActivity(activity);
-
-            // 写入类操作 → 异步触发后端验证（不阻塞 UI）
-            if (
-              WRITE_OPS.includes(operationType) &&
-              !verifiedActivitiesRef.current.has(toolUseId)
-            ) {
-              verifiedActivitiesRef.current.add(toolUseId);
-              triggerVerification(activity).catch(err => {
-                console.warn('[APOS] Verification request failed:', err);
-              });
-            }
           }
         });
       }
@@ -598,7 +364,7 @@ export function useAPOSInitialization(): void {
         const { attachInsight } = useActivityStore.getState();
 
         assessments.forEach((assessment, operationId) => {
-          if (processedAssessmentsRef.current.has(operationId)) return;
+          if (processedAssessmentsRef.current.has(operationId) || useActivityStore.getState().activities.get(operationId)?.invocationId) return;
           processedAssessmentsRef.current.add(operationId);
 
           // 将 RiskAssessment 转换为 ActivityData['insight'] 格式
@@ -620,15 +386,6 @@ export function useAPOSInitialization(): void {
           };
 
           attachInsight(operationId, insight);
-
-          // 自动审批
-          if (insight.signal === 'auto_approve' && useInsightStore.getState().autoApproveEnabled) {
-            const current = useActivityStore.getState().activities.get(operationId);
-            if (current && current.decision === undefined) {
-              useActivityStore.getState().approveActivity(operationId);
-              console.log('[APOS] Auto-approved via assessment:', operationId);
-            }
-          }
         });
       }
     );
@@ -646,7 +403,9 @@ export function useAPOSInitialization(): void {
       (activeToolCalls) => {
         const { activities, updateActivity } = useActivityStore.getState();
 
-        activeToolCalls.forEach((toolCall, toolUseId) => {
+        activeToolCalls.forEach((toolCall, key) => {
+          const { id: toolUseId } = toolIdentity(toolCall, key);
+          if (!hasToolReceipt(toolCall) || toolCall.status === 'error' || toolCall.result.isError) return;
           const existing = activities.get(toolUseId);
 
           // 回溯条件放宽：已有 Activity + (changedFiles 为空 OR summary 为工具名原始值) + input 非空对象
@@ -659,7 +418,7 @@ export function useAPOSInitialization(): void {
           const hasStringInput = typeof inputObj === 'string' && inputObj.length > 2;
 
           if (
-            existing &&
+            existing && !existing.invocationId &&
             existing.changedFiles.length === 0 &&
             (hasValidInput || hasStringInput)
           ) {
@@ -687,19 +446,6 @@ export function useAPOSInitialization(): void {
                   },
                 }),
               });
-
-              // 回溯后如果是写入操作且还没触发验证，补充触发
-              if (
-                WRITE_OPS.includes(operationType) &&
-                changedFiles.length > 0 &&
-                !verifiedActivitiesRef.current.has(toolUseId)
-              ) {
-                verifiedActivitiesRef.current.add(toolUseId);
-                const updatedActivity: ActivityData = { ...existing, operationType, summary, changedFiles, fileCount: changedFiles.length };
-                triggerVerification(updatedActivity).catch(err => {
-                  console.warn('[APOS] Backfill verification failed:', err);
-                });
-              }
             }
           }
         });
@@ -716,13 +462,13 @@ export function useAPOSInitialization(): void {
       (activeToolCalls) => {
         const { activities, updateActivity } = useActivityStore.getState();
 
-        activeToolCalls.forEach((toolCall, toolUseId) => {
+        activeToolCalls.forEach((toolCall, key) => {
+          const { id: toolUseId } = toolIdentity(toolCall, key);
           const existing = activities.get(toolUseId);
           if (
-            existing &&
+            existing && !existing.invocationId &&
             !existing.toolResult &&
-            toolCall.result &&
-            (toolCall.status === 'completed' || toolCall.status === 'error')
+            hasToolReceipt(toolCall)
           ) {
             updateActivity(toolUseId, {
               toolResult: {

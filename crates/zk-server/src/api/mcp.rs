@@ -274,12 +274,12 @@ fn resource_view(resource: &ResourceDefinition) -> Value {
 /// 连接视图——旧 `McpServerConnection` 被 Jackson 按 getter 序列化出的 7 个
 /// 属性（`getConfig` / `getName` / `getStatus` / `getTools` / `getResources` /
 /// `getReconnectAttempts` / `isAlive`；`getTransport` 无 getter 故不在内）。
-fn connection_view(connection: &McpServerConnection) -> Value {
+fn connection_view(manager: &McpClientManager, connection: &Arc<McpServerConnection>) -> Value {
     json!({
         "name": connection.name(),
         "status": connection.status().as_str(),
         "config": config_view(connection.config()),
-        "tools": connection.tools().iter().map(tool_view).collect::<Vec<_>>(),
+        "tools": manager.published_tools(connection).iter().map(tool_view).collect::<Vec<_>>(),
         "resources": connection
             .resources()
             .iter()
@@ -370,11 +370,11 @@ fn prompt_messages(messages: &[PromptMessage]) -> Vec<Value> {
 )]
 #[allow(clippy::unused_async)] // axum handler 必须返回 Future
 pub(crate) async fn list_servers(State(state): State<AppState>) -> Json<Value> {
-    let servers: Vec<Value> = state
-        .mcp()
+    let manager = state.mcp();
+    let servers: Vec<Value> = manager
         .list_connections()
         .iter()
-        .map(|connection| connection_view(connection))
+        .map(|connection| connection_view(&manager, connection))
         .collect();
     Json(json!({ "servers": servers }))
 }
@@ -1024,11 +1024,15 @@ mod tests {
         assert!(serde_json::from_str::<AddServerRequest>(r#"{"type":"STDIO"}"#).is_err());
     }
 
-    /// `ManagerError` 的状态码分档（400 只给 `ServerNotFound`）。
+    /// Unknown servers and namespace conflicts are request errors. Neither is
+    /// the missing capability ID handled by the toggle endpoint's 404.
     #[test]
     fn manager_error_maps_not_found_to_bad_request() {
         let error = manager_error(&ManagerError::ServerNotFound("srv".to_owned()));
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let conflict = manager_error(&ManagerError::ToolNamespaceCollision("a_b".to_owned()));
+        assert_eq!(conflict.status, StatusCode::BAD_REQUEST);
+        assert_eq!(conflict.code, "MCP_TOOL_NAMESPACE_COLLISION");
         assert_eq!(
             manager_error(&ManagerError::NotRunning).status,
             StatusCode::INTERNAL_SERVER_ERROR

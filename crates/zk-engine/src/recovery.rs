@@ -57,9 +57,11 @@ pub fn is_context_limit_error(status: Option<u16>, message: &str) -> bool {
     if status == Some(413) {
         return true;
     }
+    if !matches!(status, None | Some(400 | 422)) {
+        return false;
+    }
     let lower = message.to_ascii_lowercase();
-    lower.contains("prompt_too_long")
-        || lower.contains("prompt is too long")
+    zk_llm::error::is_context_length_rejection(message)
         || lower.contains("context length")
         || lower.contains("maximum context")
         || lower.contains("token limit")
@@ -135,6 +137,7 @@ enum LocalRecoveryKind {
 /// 跨轮次持久化的恢复簿记（对照旧 `QueryLoopState` 的三个 413 相关字段）。
 #[derive(Debug, Default, Clone)]
 pub struct RecoveryState {
+    history_ceilings: HashMap<String, u32>,
     /// Tool-summary compression is assessed at the next physical request too.
     pub(crate) pending_compaction_before_tokens: Option<u32>,
     /// Successful provider turns confirm only tool image sources actually dispatched.
@@ -153,6 +156,47 @@ pub struct RecoveryState {
     pub has_attempted_reactive: bool,
     /// 恢复是否已耗尽（旧 `recoveryExhausted`）。
     pub recovery_exhausted: bool,
+}
+
+impl RecoveryState {
+    /// A successful tool turn changes the input. Give the new history its own
+    /// recovery attempts while retaining the learned model budget, delivered
+    /// image identities and notices for this run.
+    pub(crate) fn advance_tool_turn(&mut self) {
+        self.local_attempts.clear();
+        self.last_transition_reason = None;
+        self.has_attempted_reactive = false;
+        self.recovery_exhausted = false;
+        self.final_answer_recovery_attempted = false;
+        self.summary_attempt = Arc::default();
+    }
+
+    // Only an explicit upstream context rejection can teach us a smaller model
+    // window. Never turn an image/upload limit or a rate limit into a token cap.
+    pub(crate) fn note_rejection(
+        &mut self,
+        model: &str,
+        status: Option<u16>,
+        message: &str,
+        sent_tokens: u32,
+    ) {
+        if !matches!(status, Some(400 | 413 | 422)) {
+            return;
+        }
+        let lower = message.to_ascii_lowercase();
+        if !lower.contains("token") || !zk_llm::error::is_context_length_rejection(message) {
+            return;
+        }
+        let target = sent_tokens / 2;
+        self.history_ceilings
+            .entry(model.to_owned())
+            .and_modify(|old| *old = (*old).min(target))
+            .or_insert(target);
+    }
+
+    pub(crate) fn history_ceiling(&self, model: &str) -> Option<u32> {
+        self.history_ceilings.get(model).copied()
+    }
 }
 
 // ============ 三阶段恢复编排器 ============
@@ -341,7 +385,7 @@ impl ContextRecovery {
         }
 
         tracing::error!(
-            "ContextRecovery: 413 恢复策略已耗尽（collapse drain / reactive compact / media strip 均失败）"
+            "ContextRecovery: 上下文恢复策略已耗尽（collapse drain / reactive compact / media strip 均失败）"
         );
         state.recovery_exhausted = true;
         RecoveryOutcome::Exhausted
@@ -695,6 +739,28 @@ mod tests {
     // ---- 错误分类 ----
 
     #[test]
+    fn history_ceiling_is_monotonic_and_scoped_to_run_and_model() {
+        let mut state = RecoveryState::default();
+        for (status, message) in [
+            (Some(413), "file too large"),
+            (Some(429), "maximum context tokens"),
+            (Some(400), "token limit"),
+            (None, "context length tokens"),
+        ] {
+            state.note_rejection("m", status, message, 500);
+            assert_eq!(state.history_ceiling("m"), None);
+        }
+        state.note_rejection("m", Some(413), "Prompt is too long: 501 tokens", 501);
+        assert_eq!(state.history_ceiling("m"), Some(250));
+        state.note_rejection("m", Some(400), "Maximum context length in tokens", 800);
+        assert_eq!(state.history_ceiling("m"), Some(250));
+        state.note_rejection("m", Some(400), "prompt_too_long token", 240);
+        assert_eq!(state.history_ceiling("m"), Some(120));
+        assert_eq!(state.history_ceiling("other"), None);
+        assert_eq!(RecoveryState::default().history_ceiling("m"), None);
+    }
+
+    #[test]
     fn context_limit_error_detects_413_and_known_substrings() {
         assert!(is_context_limit_error(Some(413), ""));
         assert!(is_context_limit_error(None, "prompt_too_long"));
@@ -703,6 +769,8 @@ mod tests {
         assert!(is_context_limit_error(None, "maximum context reached"));
         assert!(is_context_limit_error(None, "token limit hit"));
         assert!(!is_context_limit_error(Some(500), "internal error"));
+        assert!(!is_context_limit_error(Some(429), "token limit per minute"));
+        assert!(!is_context_limit_error(Some(403), "maximum context denied"));
         assert!(!is_context_limit_error(None, "rate limited"));
     }
 
@@ -731,6 +799,27 @@ mod tests {
             )));
         }
         msgs
+    }
+
+    #[test]
+    fn recovery_attempts_reset_only_after_tool_progress() {
+        let recovery = ContextRecovery::new();
+        let mut state = RecoveryState::default();
+        let msgs = long_history();
+        let model = "gpt-4o";
+        state.note_rejection(model, Some(400), "maximum context length in tokens", 8192);
+        for _ in 0..11 {
+            for expected in [RecoveryPhase::CollapseDrain, RecoveryPhase::ReactiveCompact] {
+                let RecoveryOutcome::Recovered { phase, .. } =
+                    recovery.recover(&msgs, model, 8192, "prompt is too long", &mut state)
+                else {
+                    panic!("a later tool turn must have its own recovery attempts")
+                };
+                assert_eq!(phase, expected);
+            }
+            state.advance_tool_turn();
+            assert_eq!(state.history_ceiling(model), Some(4096));
+        }
     }
 
     #[test]

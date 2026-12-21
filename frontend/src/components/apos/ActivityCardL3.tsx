@@ -9,7 +9,6 @@ import { computeButtonDisabled } from '@/types/apos';
 import { SignalBadge } from './SignalBadge';
 import { VerificationIcon } from './VerificationIcon';
 import { OperationIcon } from './OperationIcon';
-import { useMessageStore } from '@/store/messageStore';
 import { ensureZkMonacoThemes, zkMonacoTheme } from '@/styles/zkMonaco';
 
 const MonacoDiffEditor = lazy(() =>
@@ -228,18 +227,8 @@ export function ActivityCardL3({
   const panelRef = useRef<HTMLDivElement>(null);
   useModalBehavior(true, panelRef, onClose);
 
-  // 从 messageStore 获取 toolCall result（备用降级）
-  const toolCallResult = useMessageStore((state) => {
-    const tc = state.activeToolCalls.get(activity.id);
-    return tc?.result;
-  });
-
-  // 优先使用 activity.toolResult，降级到 messageStore
-  const resultData = activity.toolResult || (toolCallResult ? {
-    content: toolCallResult.content,
-    isError: toolCallResult.isError,
-    metadata: toolCallResult.metadata,
-  } : null);
+  // Only use receipts already matched by the session/run-aware projection.
+  const resultData = activity.toolResult;
 
   const signal = activity.insight?.signal
     ?? (activity.status === 'completed' || activity.status === 'error' ? 'unavailable' : 'loading');
@@ -294,10 +283,9 @@ export function ActivityCardL3({
               <h3 className="text-[var(--v2-text-2)] uppercase tracking-wide mb-2 text-base font-semibold">
                 命令输出
               </h3>
-              <div className="flex items-center gap-2 text-sm text-[var(--v2-text-2)] py-4">
-                <div className="w-4 h-4 border-2 border-[var(--v2-text-2)] border-t-transparent rounded-full animate-spin"></div>
-                等待命令执行完成...
-              </div>
+              <p className="text-sm text-t2 py-2">
+                {activity.invocationId ? '历史活动仅保留执行摘要，请在会话中查看可用回执。' : '暂无命令输出。'}
+              </p>
             </section>
           )}
 
@@ -305,7 +293,7 @@ export function ActivityCardL3({
           {activity.changedFiles.length > 0 && (
             <section>
               <h3 className="text-[var(--v2-text-2)] uppercase tracking-wide mb-2 text-base font-semibold">
-                变更文件列表
+                文件参数预览
               </h3>
               <FileListWithDiff files={activity.changedFiles} />
             </section>
@@ -315,9 +303,13 @@ export function ActivityCardL3({
           {activity.operationType !== 'command_execute' && activity.changedFiles.length === 0 && (
             <section>
               <h3 className="text-[var(--v2-text-2)] uppercase tracking-wide mb-2 text-base font-semibold">
-                变更文件列表
+                文件明细
               </h3>
-              <div className="text-sm text-[var(--v2-text-2)] py-2">无文件变更</div>
+              <div className="text-sm text-[var(--v2-text-2)] py-2">
+                {activity.invocationId
+                  ? `历史摘要中有 ${activity.fileCount ?? 0} 个已封存文件，未加载文件明细。`
+                  : '暂无文件变更明细。'}
+              </div>
             </section>
           )}
 
@@ -404,10 +396,6 @@ export function ActivityCardL3({
                 <><X size={14} /> 已拒绝 ✗</>
               )}
             </span>
-          ) : activity.insight?.signal === 'auto_approve' ? (
-            <span className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-sm bg-sunken2 text-t2">
-              <Check size={16} /> 已自动放行
-            </span>
           ) : (
             (() => {
               // 统一三重禁用判定（与 L2 保持一致）
@@ -421,7 +409,7 @@ export function ActivityCardL3({
                     onClick={onApprove}
                     disabled={isDisabled}
                     className={`panel-control inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-medium rounded-sm bg-oksoft text-ok hover:bg-[color:color-mix(in_srgb,var(--v2-ok)_22%,transparent)] transition-colors ${disabledClass}`}
-                    title={isDisabled ? '等待文件变更数据或验证完成' : '批准此操作'}
+                    title={isDisabled ? '等待审查回执或验证完成' : '批准此操作'}
                   >
                     <Check size={14} /> 批准
                   </button>
@@ -429,7 +417,7 @@ export function ActivityCardL3({
                     onClick={onReject}
                     disabled={isDisabled}
                     className={`panel-control inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-medium rounded-sm bg-errsoft text-err hover:bg-errsoft transition-colors ${disabledClass}`}
-                    title={isDisabled ? '等待文件变更数据或验证完成' : '拒绝此操作'}
+                    title={isDisabled ? '等待审查回执或验证完成' : '拒绝此操作'}
                   >
                     <X size={14} /> 拒绝
                   </button>

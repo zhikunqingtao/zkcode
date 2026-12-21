@@ -222,6 +222,12 @@ impl Tool for WebBrowserTool {
         ChildToolAccess::WriteGated
     }
 
+    fn needs_workspace_write_lease(&self, input: &serde_json::Value) -> bool {
+        // Screenshots are user files. Browser navigation and remote effects do
+        // not mutate the local workspace and retain their normal permissions.
+        !matches!(Self::validate(input), Ok(action) if action != "screenshot")
+    }
+
     fn parameters(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -495,6 +501,11 @@ mod tests {
     fn spec_matches_baseline() {
         let tool = tool();
         assert_eq!(tool.name(), "WebBrowser");
+        let click = json!({"action":"click","selector":"button"});
+        assert!(!tool.needs_workspace_write_lease(&click));
+        assert!(!tool.is_read_only(&click));
+        assert!(tool.needs_workspace_write_lease(&json!({"action":"screenshot"})));
+        assert!(tool.needs_workspace_write_lease(&json!({"action":"unknown"})));
         assert_eq!(tool.timeout(), Duration::from_mins(10)); // 旧 600_000ms
         assert_eq!(MAX_SCRIPT_LENGTH, 10_000);
         assert_eq!(MAX_TIMEOUT_MS, 600_000);

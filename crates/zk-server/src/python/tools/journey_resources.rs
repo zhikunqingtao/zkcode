@@ -71,11 +71,18 @@ impl JourneyResources {
         Ok(())
     }
 
+    pub(super) fn existing_service(input: &Value) -> Option<&str> {
+        input
+            .get("base_url")?
+            .as_str()
+            .filter(|_| input.get("start_command").is_none())
+    }
+
     pub(super) async fn start_preview(&mut self, input: &Value) -> Result<String, String> {
-        let supplied = input.get("base_url").and_then(Value::as_str);
-        if supplied.is_some() && input.get("start_command").is_none() {
-            return Ok(supplied.unwrap_or_default().to_owned());
+        if let Some(url) = Self::existing_service(input) {
+            return Ok(url.to_owned());
         }
+        let supplied = input.get("base_url").and_then(Value::as_str);
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| "PREVIEW_PORT_UNAVAILABLE")?;
         let port = listener

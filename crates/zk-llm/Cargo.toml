@@ -17,6 +17,7 @@ zk-protocol = { version = "0.1.0", path = "../zk-protocol" }
 # 序列化与错误建模：走 workspace 池。
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # S6 引入（按需增补原则）：

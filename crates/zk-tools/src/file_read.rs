@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 
 use crate::atomic::sha256_hex;
-use crate::file_state::{self, ReadObservation, session_key};
+use crate::file_state::{self, TextPage, session_key};
 use crate::input::{failure, optional_usize, required_str, resolve_path};
 use crate::tool::{Tool, ToolContext, ToolOutput};
 
@@ -48,13 +48,28 @@ struct Slice {
 }
 
 impl Tool for ReadFileTool {
+    fn batch_mode(&self, input: &serde_json::Value) -> crate::BatchMode {
+        // Ordered pages update one contiguous coverage record. Keep full
+        // reads parallel; an explicit range or encoding must not race another
+        // observation (including a path alias resolved during admission).
+        if ["offset", "limit", "encoding"]
+            .iter()
+            .any(|key| input.get(key).is_some())
+        {
+            crate::BatchMode::Serial
+        } else {
+            crate::BatchMode::Independent
+        }
+    }
+
     fn name(&self) -> &'static str {
         "Read"
     }
 
     fn description(&self) -> &'static str {
         "Read a local text file with line numbers, or inspect a PNG/JPEG/GIF/WebP/BMP image. \
-         Text supports 1-based offset/limit. Images are bounded to 10 MiB and 40 million pixels."
+         Text supports 1-based offset/limit. Before Edit or overwrite, read the whole file \
+         from line 1, continuing at each nextOffset without gaps. Images are bounded to 10 MiB and 40 million pixels."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -182,23 +197,29 @@ fn finish(
     let slice = render(text, start_line, limit);
     let next_offset = start_line + slice.lines;
     let has_more = next_offset <= total_lines;
-    // Only a complete read starting at line one may authorize a later full-file
-    // overwrite. Ranged or byte/line-limited views intentionally carry no hash.
-    let is_partial = start_line != 1 || slice.truncated || has_more;
-    let overwrite_eligible = !is_partial && !decoded.fallback && decoded.reversible;
-    file_state::global().mark_text_read(
+    let stalled = slice.truncated && slice.lines == 0;
+    let overwrite_eligible = file_state::global().mark_text_read(
         session_key(ctx.session_id()),
         display,
-        &slice.raw,
-        ReadObservation {
-            offset: Some(start_line),
-            limit: Some(limit),
-            is_partial,
-            content_sha256: overwrite_eligible.then(|| content_sha256.to_owned()),
+        &TextPage {
+            content: &slice.raw,
+            start: start_line,
+            limit,
+            lines: slice.lines,
+            has_more,
+            digest: (!stalled && !decoded.fallback && decoded.reversible).then_some(content_sha256),
+            format: decoded.format,
         },
-        decoded.format,
     );
-    let body = if decoded.fallback {
+    if stalled {
+        return failure(
+            "FILE_READ_LINE_TOO_LONG",
+            format!(
+                "Line {start_line} exceeds the 1 MiB output limit. Narrow the search with Grep. This file cannot be overwritten through this preview."
+            ),
+        );
+    }
+    let mut body = if decoded.fallback {
         format!(
             "Encoding fallback: ISO-8859-1 preview only; encoding was not identified. Read again with the actual encoding (for example GB18030) before editing.\n{}",
             slice.body
@@ -211,6 +232,9 @@ fn finish(
     } else {
         slice.body
     };
+    if has_more {
+        body.insert_str(0, &format!("[Read continues: nextOffset={next_offset}]\n"));
+    }
     let mut output = ToolOutput::ok(body);
     output.metadata = Some(json!({
         "structuredResult": {
@@ -234,6 +258,8 @@ fn finish(
 
 /// 渲染 `[start_line, start_line + limit)` 行，附 `cat -n` 风格行号。
 fn render(text: &str, start_line: usize, limit: usize) -> Slice {
+    // Reserve room for the model-visible continuation and encoding notices.
+    const PAGE_BYTES: usize = MAX_READ_OUTPUT_BYTES - 256;
     let mut body = String::new();
     let mut raw: Vec<&str> = Vec::new();
     let mut lines = 0;
@@ -243,8 +269,12 @@ fn render(text: &str, start_line: usize, limit: usize) -> Slice {
             truncated = true;
             break;
         }
+        if line.len() > PAGE_BYTES - body.len() {
+            truncated = true;
+            break;
+        }
         let rendered = format!("{:>LINE_NUMBER_WIDTH$}\t{line}\n", index + 1);
-        if body.len() + rendered.len() > MAX_READ_OUTPUT_BYTES {
+        if body.len() + rendered.len() > PAGE_BYTES {
             truncated = true;
             break;
         }
@@ -306,7 +336,10 @@ mod tests {
             "limit": 2,
         }))
         .await;
-        assert_eq!(output.content, "     2\tl2\n     3\tl3\n");
+        assert_eq!(
+            output.content,
+            "[Read continues: nextOffset=4]\n     2\tl2\n     3\tl3\n"
+        );
         let metadata = output.metadata.expect("metadata");
         let structured = &metadata["structuredResult"];
         assert_eq!(structured["startLine"], 2);

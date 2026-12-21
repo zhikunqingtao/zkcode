@@ -82,6 +82,35 @@ const DOCUMENT_MAX_SIZE: usize = 1_048_576;
 const ENTRY_PREFIX: &str = "<!-- zk-memory:v1 ";
 const ENTRY_END: &str = "\n<!-- /zk-memory -->\n";
 
+fn document_too_large() -> ApiError {
+    ApiError {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        code: "MEMORY_DOCUMENT_TOO_LARGE".to_owned(),
+        message: "memory document exceeds maxSize".to_owned(),
+    }
+}
+
+fn append_entry(document: &mut String, meta: &MemoryUpsert, content: &str) -> Result<(), ApiError> {
+    let json = serde_json::to_vec(meta).map_err(|_| ApiError::internal())?;
+    document.push_str(ENTRY_PREFIX);
+    document.push_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json));
+    document.push_str(" -->\n");
+    for (index, line) in content.split('\n').enumerate() {
+        if index > 0 {
+            document.push('\n');
+        }
+        if line.starts_with('\\')
+            || line.starts_with("<!-- zk-memory:")
+            || line.starts_with("<!-- /zk-memory")
+        {
+            document.push('\\');
+        }
+        document.push_str(line);
+    }
+    document.push_str(ENTRY_END);
+    Ok(())
+}
+
 fn render_document(entries: &[zk_db::MemoryRecord]) -> Result<String, ApiError> {
     let mut document = String::new();
     for row in entries {
@@ -93,34 +122,33 @@ fn render_document(entries: &[zk_db::MemoryRecord]) -> Result<String, ApiError> 
             keywords: row.keywords.clone(),
             source: Some(row.source.clone()),
         };
-        let json = serde_json::to_vec(&meta).map_err(|_| ApiError::internal())?;
-        document.push_str(ENTRY_PREFIX);
-        document.push_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json));
-        document.push_str(" -->\n");
-        document.push_str(
-            &row.content
-                .split('\n')
-                .map(|line| {
-                    if line.starts_with('\\')
-                        || line.starts_with("<!-- zk-memory:")
-                        || line.starts_with("<!-- /zk-memory")
-                    {
-                        format!("\\{line}")
-                    } else {
-                        line.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        document.push_str(ENTRY_END);
+        append_entry(&mut document, &meta, &row.content)?;
     }
     Ok(document)
 }
 
+// Include metadata, assigned IDs, escapes and markers in the byte limit before
+// entering the scope CAS. A saved card must remain editable in the raw view.
+fn validate_document(entries: &mut [MemoryUpsert]) -> Result<(), ApiError> {
+    let mut document = String::new();
+    for entry in entries {
+        entry
+            .id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        entry.source.get_or_insert_with(|| "USER".to_owned());
+        let content = std::mem::take(&mut entry.content);
+        append_entry(&mut document, entry, &content)?;
+        entry.content = content;
+        if document.len() > DOCUMENT_MAX_SIZE {
+            return Err(document_too_large());
+        }
+    }
+    Ok(())
+}
+
 fn parse_document(content: &str) -> Result<Vec<MemoryUpsert>, ApiError> {
     if content.len() > DOCUMENT_MAX_SIZE {
-        return Err(ApiError::validation("memory document exceeds maxSize"));
+        return Err(document_too_large());
     }
     if content.is_empty() {
         return Ok(Vec::new());
@@ -176,9 +204,12 @@ fn parse_document(content: &str) -> Result<Vec<MemoryUpsert>, ApiError> {
 }
 
 fn document_response(snapshot: &zk_db::MemorySnapshot) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({"content": render_document(&snapshot.entries)?, "entries": snapshot.entries, "revision": snapshot.revision, "updatedAt": snapshot.updated_at, "maxSize": DOCUMENT_MAX_SIZE}),
-    ))
+    let content = render_document(&snapshot.entries)?;
+    Ok(Json(json!({
+        "size": content.len(), "content": content, "entries": snapshot.entries,
+        "globalPreferencesEnabled": crate::auxiliary::global_preferences_enabled(),
+        "revision": snapshot.revision, "updatedAt": snapshot.updated_at, "maxSize": DOCUMENT_MAX_SIZE,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -212,7 +243,8 @@ pub(crate) async fn save_document(
     State(state): State<AppState>,
     Json(request): Json<SaveDocumentRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let entries = parse_document(&request.content)?;
+    let mut entries = parse_document(&request.content)?;
+    validate_document(&mut entries)?;
     document_response(
         &state
             .db
@@ -230,22 +262,15 @@ pub(crate) async fn save_document_entries(
     State(state): State<AppState>,
     Json(request): Json<SaveEntriesRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if request
-        .entries
-        .iter()
-        .map(|e| e.content.len())
-        .sum::<usize>()
-        > DOCUMENT_MAX_SIZE
-    {
-        return Err(ApiError::validation("memory document exceeds maxSize"));
-    }
+    let mut entries = request.entries;
+    validate_document(&mut entries)?;
     document_response(
         &state
             .db
             .replace_memory_scope(
                 target(&state, request.selector)?,
                 request.expected_revision,
-                request.entries,
+                entries,
             )
             .await?,
     )
@@ -383,6 +408,25 @@ mod tests {
         let markdown = render_document(&snapshot.entries).unwrap();
         assert_eq!(parse_document(&markdown).unwrap(), vec![row]);
         assert!(parse_document("<!-- zk-memory:v1 invalid -->\nbody").is_err());
+    }
+
+    #[test]
+    fn raw_and_card_limits_use_the_canonical_utf8_document() {
+        let mut near_limit = parse_document(&"x".repeat(DOCUMENT_MAX_SIZE - 1)).unwrap();
+        assert_eq!(
+            validate_document(&mut near_limit).unwrap_err().status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let mut row = parse_document("记录").unwrap();
+        row[0].title = "x".repeat(DOCUMENT_MAX_SIZE);
+        assert_eq!(
+            validate_document(&mut row).unwrap_err().status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let mut row = parse_document("记录").unwrap();
+        validate_document(&mut row).unwrap();
+        assert!(row[0].id.is_some());
+        assert_eq!(row[0].content, "记录");
     }
 
     #[test]

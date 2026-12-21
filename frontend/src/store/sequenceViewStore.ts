@@ -31,9 +31,14 @@ export const useSequenceViewStore = create<SequenceViewState>()((set, get) => ({
         const requested = [...new Set(candidates.map(text).filter((name): name is string => name !== null))];
         const tools = requested.filter(name => names.has(name));
         const id = text(props.toolUseId ?? props.tool_use_id);
-        const record = id ? records.find(item => item.toolUseId === id) : undefined;
-        set({ sessionId, tools: record ? [record.toolName] : tools, selectedId: record?.toolUseId ?? null,
-            note: record || tools.length ? '已定位当前会话的实际调用；建议未执行任何工具。'
+        const runId = text(props.runId ?? props.run_id);
+        const matches = id ? records.filter(item => item.toolUseId === id
+            && (!runId || item.runId === runId)
+            && (!requested.length || requested.includes(item.toolName))) : [];
+        const record = matches.length === 1 ? matches[0] : undefined;
+        set({ sessionId, tools: record ? [record.toolName] : tools, selectedId: record?.id ?? null,
+            note: matches.length > 1 ? '有多条调用使用相同编号，请从列表中选择具体记录。'
+                : record || tools.length ? '已定位当前会话的实际调用；建议未执行任何工具。'
                 : '建议没有匹配当前会话的已有调用；可查看下方真实记录，不会生成或执行调用。' });
     },
     setTools: tools => set({ sessionId: useSessionStore.getState().sessionId, tools, selectedId: null, note: null }),

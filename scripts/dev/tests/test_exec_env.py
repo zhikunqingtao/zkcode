@@ -48,6 +48,32 @@ class ExecEnvTests(unittest.TestCase):
         self.assertTrue(values)
         self.assertEqual(warnings, [])
 
+    def test_model_transport_and_new_channel_options_are_forwarded(self) -> None:
+        values, warnings = self.parse(
+            "LLM_HTTP_WRITETIMEOUTSECONDS=30\n"
+            "LLM_FAST_MODEL=deepseek-v4.1-flash\n"
+            "LLM_PROVIDER_MINIMAX_TOKEN_PLAN_MODELS=minimax-plan/MiniMax-M4\n"
+        )
+        self.assertEqual(values["LLM_HTTP_WRITETIMEOUTSECONDS"], "30")
+        self.assertEqual(values["LLM_FAST_MODEL"], "deepseek-v4.1-flash")
+        self.assertEqual(
+            values["LLM_PROVIDER_MINIMAX_TOKEN_PLAN_MODELS"], "minimax-plan/MiniMax-M4"
+        )
+        self.assertEqual(warnings, [])
+
+    def test_only_supported_model_tier_variables_are_forwarded(self) -> None:
+        values, warnings = self.parse(
+            "AGENT_MODEL_LIGHT=deepseek-flash\n"
+            "AGENT_MODEL_STANDARD=qwen4-max\n"
+            "AGENT_MODEL_PREMIUM=glm-5.4\n"
+            "AGENT_MODEL_OTHER=unrelated\n"
+        )
+        self.assertEqual(values["AGENT_MODEL_LIGHT"], "deepseek-flash")
+        self.assertEqual(values["AGENT_MODEL_STANDARD"], "qwen4-max")
+        self.assertEqual(values["AGENT_MODEL_PREMIUM"], "glm-5.4")
+        self.assertNotIn("AGENT_MODEL_OTHER", values)
+        self.assertEqual(len(warnings), 1)
+
     def test_command_substitution_is_never_evaluated(self) -> None:
         values, _ = self.parse("ZK_DEFAULT_MODEL=$(touch /tmp/never-run)\n")
         self.assertEqual(values["ZK_DEFAULT_MODEL"], "$(touch /tmp/never-run)")

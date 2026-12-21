@@ -62,12 +62,28 @@ impl ContextQuality {
     /// additional summarization request.
     #[must_use]
     pub fn for_request(before_tokens: u32, request: &ChatRequest, attempted: bool) -> Self {
+        Self::with_ceiling(before_tokens, request, attempted, None)
+    }
+
+    pub(crate) fn with_ceiling(
+        before: u32,
+        request: &ChatRequest,
+        attempted: bool,
+        ceiling: Option<u32>,
+    ) -> Self {
+        let budget = super::request_history_budget(request);
+        let known = zk_llm::is_known_model(&request.model);
+        let budget = match (known, ceiling) {
+            (true, Some(limit)) => budget.min(limit),
+            (false, Some(limit)) => limit,
+            (_, None) => budget,
+        };
         Self::evaluate(
-            before_tokens,
+            before,
             history_tokens(&request.messages, &request.model),
-            super::request_history_budget(request),
+            budget,
             attempted,
-            zk_llm::is_known_model(&request.model),
+            known || ceiling.is_some(),
         )
     }
 

@@ -8,7 +8,6 @@ interface InsightStoreState {
   assessments: Map<string, RiskAssessment>;
   selfReviews: Map<string, SelfReviewResult>;
   sessionSummary: InsightSummary;
-  autoApproveEnabled: boolean;
   approvalStrategy: BatchApprovalStrategy;
   globalSuggestions: AISuggestion[];
 
@@ -25,7 +24,6 @@ interface InsightStoreState {
   computeSessionSummary: () => void;
   addGlobalSuggestion: (suggestion: AISuggestion) => void;
   dismissSuggestion: (index: number) => void;
-  setAutoApproveEnabled: (enabled: boolean) => void;
   updateApprovalStrategy: (strategy: Partial<BatchApprovalStrategy>) => void;
 
   // Phase 2: 验证进度 actions
@@ -67,7 +65,6 @@ export const useInsightStore = create<InsightStoreState>()(
     assessments: new Map(),
     selfReviews: new Map(),
     sessionSummary: { totalOperations: 0, signalCounts: { auto_approve: 0, review_recommended: 0, manual_required: 0, blocked: 0 }, lastUpdated: Date.now() },
-    autoApproveEnabled: true,
     approvalStrategy: { autoApproveOnGreen: false, requireConfirmOnYellow: true, blockOnRed: true },
     globalSuggestions: [],
 
@@ -97,7 +94,6 @@ export const useInsightStore = create<InsightStoreState>()(
     }),
     addGlobalSuggestion: (suggestion) => set(d => { d.globalSuggestions.push(suggestion); }),
     dismissSuggestion: (index) => set(d => { d.globalSuggestions.splice(index, 1); }),
-    setAutoApproveEnabled: (enabled) => set(d => { d.autoApproveEnabled = enabled; }),
     updateApprovalStrategy: (strategy) => set(d => { Object.assign(d.approvalStrategy, strategy); }),
 
     // Phase 2: 验证进度 actions

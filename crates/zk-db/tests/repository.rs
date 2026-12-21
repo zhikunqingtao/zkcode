@@ -586,6 +586,7 @@ async fn status_and_usage_updates() {
             output_tokens: 50,
             cache_read_input_tokens: 7,
             cache_creation_input_tokens: 3,
+            ..Usage::default()
         },
         0.25,
     )

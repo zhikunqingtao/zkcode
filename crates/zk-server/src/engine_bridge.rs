@@ -76,13 +76,9 @@ fn independent_compact_summarizer(
     state: &AppState,
 ) -> Arc<dyn zk_engine::context::compact::Summarizer> {
     let name = std::env::var("LLM_COMPACT_PROVIDER").unwrap_or_else(|_| "deepseek".into());
-    let model = std::env::var("LLM_COMPACT_MODEL").unwrap_or_else(|_| "deepseek-flash".into());
-    if let Some(registry) = state.providers.load().isolated_provider(&name, &model) {
-        Arc::new(LlmSummarizer::from_summary_env(Arc::new(registry)))
-    } else {
-        tracing::info!(provider=%name, model=%model, "independent summarizer unavailable; using local compaction");
-        Arc::new(zk_engine::context::compact::NoopSummarizer)
-    }
+    Arc::new(LlmSummarizer::from_summary_env(
+        crate::auxiliary::compact_provider(state.providers.clone(), name),
+    ))
 }
 
 /// Build the process-wide durable task runtime before any transport or tool
@@ -136,6 +132,26 @@ struct EngineBridge {
 }
 
 impl EngineHook for EngineBridge {
+    fn try_on_skill(
+        &self,
+        session_id: &str,
+        prompt: String,
+        options: zk_engine::ConversationRunOptions,
+    ) -> Option<ServerMessage> {
+        let Some(lease) = self.engine.reserve_conversation(session_id) else {
+            return Some(ServerMessage::Error {
+                request_id: None,
+                code: "query_busy".into(),
+                message: "当前会话正在执行任务，请稍后重试".into(),
+                retryable: false,
+            });
+        };
+        drop(tokio::spawn(
+            Arc::clone(&self.engine).run_reserved_prompt(lease, prompt, options),
+        ));
+        None
+    }
+
     fn on_client_message(&self, session_id: &str, message: ClientMessage) {
         self.engine.handle_client_message(session_id, message);
     }
@@ -170,10 +186,6 @@ pub fn wire_engine(state: &AppState) -> Arc<Engine> {
     // 同一实例交给授权链与执行体。
     let admission: Arc<dyn ToolAdmission> =
         Arc::new(EngineAdmission::new(state.authz.clone(), tools.clone()));
-    // Batch 0 Step 0-6：会话/全局费用累加器（对照旧 `CostTrackerService`
-    // Spring bean 装配）。Batch 3 起 `/cost` 命令是它的读侧消费方，故实例上提
-    // 到 `AppState`——引擎写入与命令读取必须同源，否则 `/cost` 恒读到零。
-    let cost_tracker = state.costs.clone();
     let lightweight_model = select_lightweight_model(
         &state.providers.load(),
         std::env::var("ZK_LIGHTWEIGHT_MODEL").ok().as_deref(),
@@ -207,10 +219,17 @@ pub fn wire_engine(state: &AppState) -> Arc<Engine> {
         .with_execution_supervisor(&state.execution_supervisor)
         .with_task_runtime(Arc::clone(&state.task_runtime))
         .with_run_tool_scopes(Arc::clone(&state.run_tool_scopes))
+        .with_session_tool_policy(state.tool_session_state.clone())
         .with_coordinator(Arc::clone(&state.coordinator))
         .with_run_cancellation(state.authz.terminations.clone())
         .with_root_task_budget_policy(state.config.root_task_budget_policy.clone())
         .with_startup_epoch(state.startup_epoch())
+        .with_report_recovery(
+            state
+                .config
+                .auto_resume_safe_tasks
+                .then(|| state.providers.clone()),
+        )
         .with_summarizers(compact_summarizer, tool_summarizer)
         .with_visualization_router(crate::auxiliary::visualization_router(Arc::clone(
             &state.providers,
@@ -218,7 +237,6 @@ pub fn wire_engine(state: &AppState) -> Arc<Engine> {
         .with_memory_retriever(crate::auxiliary::memory_retriever(Arc::clone(
             &state.providers,
         )))
-        .with_cost_tracker(cost_tracker)
         // Batch 5 Step 5：回合事务边界端口。实例上提到 `AppState`，与
         // `/api/sessions/{id}/history/*` 端点同源——否则端点侧读不到引擎
         // 登记的变更集。
@@ -259,13 +277,16 @@ fn select_lightweight_model(
     fast_model: Option<&str>,
 ) -> String {
     if let Some(configured) = configured.filter(|model| !model.trim().is_empty()) {
-        return configured.trim().to_owned();
+        return providers.resolve_model_alias(configured).to_owned();
     }
     if let Some(model) = fast_model
-        .map(str::trim)
+        .map(|model| providers.resolve_model_alias(model))
         .filter(|model| providers.supports_model(model))
     {
         return model.to_owned();
+    }
+    if providers.model_owner(zk_llm::DEFAULT_MODEL).is_some() {
+        return zk_llm::DEFAULT_MODEL.to_owned();
     }
     providers
         .models()
@@ -536,15 +557,13 @@ fn resolve_agent_model(
     let agent_default = AgentDefinition::resolve(agent_type).default_model;
     let requested = requested.map(str::trim).filter(|model| !model.is_empty());
     let resolved = match requested {
-        Some("premium" | "default") => providers.default_model(),
+        Some("default") => providers.default_model(),
         Some("inherit") => inherited,
         Some(model) => model,
         None => agent_default.unwrap_or(inherited),
     };
-    if resolved.is_empty()
-        || (!providers.models().is_empty()
-            && !providers.models().iter().any(|model| model == resolved))
-    {
+    let resolved = providers.resolve_model_alias(resolved);
+    if !providers.supports_model(resolved) {
         return Err(format!(
             "AGENT_MODEL_INVALID: unsupported model '{}'",
             requested.unwrap_or(resolved)
@@ -592,7 +611,7 @@ impl TaskCoordinatorBridge {
     )]
     async fn submit_agent_with_lifecycle(
         &self,
-        invocation: AgentInvocation,
+        mut invocation: AgentInvocation,
         caller_cancel: tokio_util::sync::CancellationToken,
         lifecycle: &str,
     ) -> Result<TaskSnapshot, TaskPortError> {
@@ -619,6 +638,34 @@ impl TaskCoordinatorBridge {
         )
         .map_err(|message| TaskPortError::new("AGENT_MODEL_INVALID", message, false))?;
 
+        let write_tool_allowlist = if invocation.isolation == "sharedWorkspace" {
+            let allowed = invocation
+                .allowed_tools
+                .get_or_insert_with(Default::default);
+            let definition = AgentDefinition::resolve(invocation.subagent_type.as_deref());
+            allowed.retain(|name| {
+                READ_ONLY_CHILD_TOOLS.contains(&name.as_str())
+                    || name == "TaskUpdate"
+                    || (invocation.write_paths.is_some()
+                        && matches!(name.as_str(), "Edit" | "Write")
+                        && definition.is_tool_allowed(name))
+            });
+            let writes = allowed
+                .iter()
+                .filter(|name| matches!(name.as_str(), "Edit" | "Write"))
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            if invocation.write_paths.is_some() && writes.is_empty() {
+                return Err(TaskPortError::new(
+                    "AGENT_WRITE_NOT_ALLOWED",
+                    "parent tool selection and agent type must permit Edit or Write",
+                    false,
+                ));
+            }
+            Some(writes)
+        } else {
+            None
+        };
         let (isolation, allow_write_tools) = match invocation.isolation.as_str() {
             "worktree" => (
                 IsolationMode::Worktree,
@@ -626,7 +673,9 @@ impl TaskCoordinatorBridge {
             ),
             "sharedWorkspace" => (
                 IsolationMode::None,
-                self.child_write_enabled && self.shared_workspace_enabled,
+                self.child_write_enabled
+                    && self.shared_workspace_enabled
+                    && invocation.write_paths.is_some(),
             ),
             "readOnly" => (IsolationMode::None, false),
             _ => {
@@ -661,6 +710,7 @@ impl TaskCoordinatorBridge {
             "waitMode": invocation.wait_mode,
             "lifecycle": lifecycle,
             "allowWriteTools": allow_write_tools,
+            "writePaths": invocation.write_paths.as_ref().map(zk_tools::agent_tool::SharedWriteScope::paths),
             "allowedTools": persisted_allowed_tools,
             "permissionPolicyVersion": 1,
         })
@@ -704,7 +754,8 @@ impl TaskCoordinatorBridge {
                     tool_use_id,
                     allowed_tools,
                     allow_write_tools,
-                    write_tool_allowlist: None,
+                    write_tool_allowlist,
+                    write_paths: invocation.write_paths,
                     include_project_prompt: true,
                 };
                 let budget = execution.budget.clone();
@@ -840,6 +891,7 @@ impl ShellTaskCoordinatorBridge {
             subagent_type: None,
             model_override: None,
             isolation: "readOnly".to_owned(),
+            write_paths: None,
             wait_mode: "background".to_owned(),
             parent_session_id: invocation.session_id.clone(),
             parent_run_id: invocation.parent_run_id.clone(),
@@ -877,7 +929,7 @@ impl ShellTaskCoordinatorBridge {
             submission.timeout =
                 std::time::Duration::from_millis(timeout.min(zk_tools::bash::BASH_MAX_TIMEOUT_MS));
         }
-        submission.execution_config_json=serde_json::json!({"timeoutMs":invocation.timeout_ms,"lifecycle":invocation.lifecycle,"command":command,"isolation":"sharedWorkspace","allowedTools":["Bash"],"permissionPolicyVersion":1}).to_string();
+        submission.execution_config_json=serde_json::json!({"timeoutMs":invocation.timeout_ms,"lifecycle":invocation.lifecycle,"waitMode":"background","temporaryService":invocation.temporary_service,"command":command,"isolation":"sharedWorkspace","allowedTools":["Bash"],"permissionPolicyVersion":1}).to_string();
         let engine = Arc::clone(&self.shell_engine);
         let working_directory = working_directory.to_string_lossy().into_owned();
         let receipt = self
@@ -941,6 +993,7 @@ impl TaskCoordinatorPort for TaskCoordinatorBridge {
                     subagent_type: None,
                     model_override: None,
                     isolation: "readOnly".to_owned(),
+                    write_paths: None,
                     wait_mode: "background".to_owned(),
                     parent_session_id: invocation.session_id,
                     parent_run_id: invocation.parent_run_id,
@@ -1164,11 +1217,6 @@ impl TaskCoordinatorPort for ShellTaskCoordinatorBridge {
                 }
                 response = self.runtime.read_output(request) => response.map_err(port_error)?,
             };
-            let next_cursor = response
-                .result
-                .as_ref()
-                .and_then(|result| result.next_cursor)
-                .map(|cursor| cursor.to_string());
             let content = response
                 .result
                 .as_ref()
@@ -1176,11 +1224,7 @@ impl TaskCoordinatorPort for ShellTaskCoordinatorBridge {
             let mut task =
                 runtime_snapshot_with_result(&self.db, response.task, response.result).await?;
             task.wait_expired = response.wait_expired;
-            Ok(TaskOutputPage {
-                task,
-                content,
-                next_cursor,
-            })
+            Ok(TaskOutputPage { task, content })
         })
     }
 
@@ -1367,8 +1411,13 @@ async fn runtime_snapshot_with_result(
         result_version,
         partial,
         result_ref,
+        next_cursor: result
+            .as_ref()
+            .and_then(|chunk| chunk.next_cursor)
+            .map(|pos| pos.to_string()),
         cleanup_status: task.cleanup_status.as_db().to_owned(),
         usage_summary,
+        workspace_changes: result.and_then(|chunk| chunk.workspace_changes),
         wait_expired: false,
         created_at: zk_db::time::parse_rfc3339_millis(&task.created_at).unwrap_or(0),
         child_count,
@@ -1410,13 +1459,35 @@ pub(crate) fn build_tool_registry(state: &AppState) -> ToolRegistry {
     let search_endpoint = std::env::var("ZK_WEB_SEARCH_ENDPOINT")
         .ok()
         .filter(|endpoint| !endpoint.trim().is_empty());
-    build_tool_registry_with_search_endpoint(state, search_endpoint.as_deref())
+    let backend = std::env::var("WEB_SEARCH_BACKEND").unwrap_or_default();
+    let search: Arc<dyn zk_tools::SearchBackend> =
+        match backend.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => select_search_backend(
+                search_endpoint.as_deref(),
+                Arc::new(SafeHttpFetchPort::new()),
+                state.mcp_slot(),
+            ),
+            "mcp" => Arc::new(McpSearchBackend::new(state.mcp_slot())),
+            "deepseek" => {
+                if let Ok(provider) = crate::deepseek_search::DeepSeekSearch::configured(state) {
+                    Arc::new(provider)
+                } else {
+                    tracing::warn!("invalid DeepSeek Search configuration; WebSearch unavailable");
+                    Arc::new(zk_tools::UnavailableSearchBackend)
+                }
+            }
+            _ => {
+                tracing::warn!("unrecognized WEB_SEARCH_BACKEND; WebSearch unavailable");
+                Arc::new(zk_tools::UnavailableSearchBackend)
+            }
+        };
+    build_tool_registry_with_search(state, search)
 }
 
 #[allow(clippy::too_many_lines)] // production composition root intentionally lists every tool
-fn build_tool_registry_with_search_endpoint(
+fn build_tool_registry_with_search(
     state: &AppState,
-    search_endpoint: Option<&str>,
+    search_backend: Arc<dyn zk_tools::SearchBackend>,
 ) -> ToolRegistry {
     let snapshot_sink = Arc::new(DbSnapshotSink::new(state.db.clone()));
     let mut registry = ToolRegistry::new();
@@ -1486,7 +1557,6 @@ fn build_tool_registry_with_search_endpoint(
     )));
     let safe_http: Arc<dyn zk_tools::WebFetchPort> = Arc::new(SafeHttpFetchPort::new());
     registry.register(Arc::new(WebFetchTool::new(Arc::clone(&safe_http))));
-    let search_backend = select_search_backend(search_endpoint, Arc::clone(&safe_http), mcp_slot);
     registry.register(Arc::new(WebSearchTool::new(search_backend)));
     let mut skill_fork_backend: Option<Arc<dyn AgentToolBackend>> = None;
     if state.config.worktree_enabled && !state.config.agent_enabled {
@@ -1536,7 +1606,6 @@ fn build_tool_registry_with_search_endpoint(
                 db: state.db.clone(),
             }),
             child_admission,
-            state.costs.clone(),
             state.file_history.clone(),
             state.hooks.clone(),
             Arc::clone(&state.observability),
@@ -1769,7 +1838,7 @@ mod tests {
 
     use super::{
         PersistedChildExecution, SendMessageBackendBridge, build_tool_registry,
-        build_tool_registry_with_search_endpoint, needs_attention_error, resolve_agent_model,
+        build_tool_registry_with_search, needs_attention_error, resolve_agent_model,
         select_search_backend, snapshot_requires_attention, sync_python_tool_registry,
     };
     use crate::config::Config;
@@ -1911,7 +1980,10 @@ mod tests {
         let state = AppState::for_tests();
         let slot = state.mcp_slot();
         assert!(Arc::ptr_eq(&slot, &state.mcp_slot()));
-        let registry = build_tool_registry_with_search_endpoint(&state, None);
+        let registry = build_tool_registry_with_search(
+            &state,
+            select_search_backend(None, Arc::new(SearchFixtureFetch), state.mcp_slot()),
+        );
         let tool = registry.get("WebSearch").expect("WebSearch");
         let (tx, _rx) = mpsc::unbounded_channel();
         let output = tool
@@ -1937,6 +2009,7 @@ mod tests {
         );
         let results = backend
             .search(SearchRequest {
+                include_content: false,
                 query: "rust security".to_owned(),
                 limit: 1,
             })
@@ -1951,7 +2024,10 @@ mod tests {
     /// canonical digest over every production name/description/schema triple.
     #[test]
     fn base_tool_schema_sha256_is_stable() {
-        let registry = build_tool_registry(&AppState::for_tests());
+        let registry = build_tool_registry_with_search(
+            &AppState::for_tests(),
+            Arc::new(zk_tools::UnavailableSearchBackend),
+        );
         let canonical: Vec<_> = registry
             .specs()
             .into_iter()
@@ -1963,11 +2039,17 @@ mod tests {
                 })
             })
             .collect();
+        // Base catalog includes Bash.temporary_service. Agent.writePaths is
+        // covered separately because the test base configuration disables Agent.
+        assert_eq!(
+            registry.get("Bash").unwrap().parameters()["properties"]["temporary_service"]["type"],
+            "boolean"
+        );
         let encoded = serde_json::to_vec(&canonical).expect("canonical tool schemas");
         let digest = format!("{:x}", Sha256::digest(encoded));
         assert_eq!(
             digest,
-            "9cf070a498aea955528188ea7b15fa1fd77a706ca30cb975b3d5d316c770a95c"
+            "16457896349deeec2bfe7de09faf3344b8330155f1af53f06098a75729c2d987"
         );
     }
 
@@ -2505,6 +2587,7 @@ mod tests {
             allowed_tools: None,
             allow_write_tools: false,
             write_tool_allowlist: None,
+            write_paths: None,
             include_project_prompt: true,
         };
         let persisted = PersistedChildExecution::try_new(
@@ -2733,32 +2816,33 @@ mod tests {
             .expect("create production Swarm");
 
         let jsonl = root.join(".zk/observability-events.jsonl");
-        let mut events = Vec::<serde_json::Value>::new();
-        for _ in 0..100 {
-            let contents = std::fs::read_to_string(&jsonl).unwrap_or_default();
-            if !contents.is_empty() && !contents.ends_with('\n') {
+        // The terminal task row may be visible before its completion event
+        // reaches the sink. A submit/start event cannot prove completion.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let contents = std::fs::read_to_string(&jsonl).unwrap_or_default();
+                if contents.ends_with('\n') {
+                    let events: Vec<serde_json::Value> = contents
+                        .lines()
+                        .map(|line| serde_json::from_str(line).expect("parse complete JSONL line"))
+                        .collect();
+                    let observed = |domain: &str, action: &str, outcome: &str| {
+                        events.iter().any(|event| {
+                            event["domain"] == domain
+                                && event["action"] == action
+                                && event["outcome"] == outcome
+                        })
+                    };
+                    if observed("task", "complete", "ok") && observed("swarm", "create", "created")
+                    {
+                        return;
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
-                continue;
             }
-            events = contents
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("parse complete JSONL line"))
-                .collect();
-            let has_task = events.iter().any(|event| event["domain"] == "task");
-            let has_swarm = events.iter().any(|event| event["domain"] == "swarm");
-            if has_task && has_swarm {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(events.iter().any(|event| {
-            event["domain"] == "task" && event["action"] == "complete" && event["outcome"] == "ok"
-        }));
-        assert!(events.iter().any(|event| {
-            event["domain"] == "swarm"
-                && event["action"] == "create"
-                && event["outcome"] == "created"
-        }));
+        })
+        .await
+        .expect("task completion and swarm creation reached JSONL");
         let health = state.observability.health();
         assert!(health.accepted >= 4);
         assert_eq!(health.dropped, 0);
@@ -2771,7 +2855,29 @@ mod tests {
 
     #[test]
     fn agent_model_aliases_resolve_before_child_execution() {
-        let providers = zk_llm::ProviderRegistry::new().with_default_model("configured-default");
+        let providers = zk_llm::ProviderRegistry::from_configs(vec![zk_llm::ProviderConfig::new(
+            "gateway",
+            "http://127.0.0.1:1",
+            zk_llm::ApiKey::new("synthetic"),
+            "configured-default",
+            vec![
+                "configured-default".into(),
+                "agent-light".into(),
+                "agent-standard".into(),
+                "parent-model".into(),
+            ],
+        )])
+        .unwrap()
+        .with_model_aliases(&std::collections::BTreeMap::from([
+            ("light".to_owned(), "agent-light".to_owned()),
+            ("standard".to_owned(), "agent-standard".to_owned()),
+        ]));
+        for tier in ["light", "standard"] {
+            assert_eq!(
+                resolve_agent_model(&providers, Some(tier), None, "parent-model").unwrap(),
+                format!("agent-{tier}")
+            );
+        }
         assert_eq!(
             resolve_agent_model(&providers, Some("premium"), None, "parent-model")
                 .expect("premium alias"),
@@ -2807,8 +2913,10 @@ mod tests {
             result_version: None,
             partial: false,
             result_ref: None,
+            next_cursor: None,
             cleanup_status: "confirmed".to_owned(),
             usage_summary: serde_json::json!({"complete": false}),
+            workspace_changes: None,
             wait_expired: false,
             created_at: 0,
             child_count: 0,

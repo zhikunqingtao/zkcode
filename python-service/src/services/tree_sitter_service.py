@@ -74,11 +74,15 @@ class TreeSitterService:
     # 各语言的函数/类定义 node type
     FUNCTION_TYPES = {
         "function_definition", "function_declaration", "method_definition",
-        "method_declaration", "arrow_function",
+        "method_declaration", "arrow_function", "function_item", "function_signature_item",
     }
-    CLASS_TYPES = {"class_definition", "class_declaration", "class_specifier"}
+    CLASS_TYPES = {
+        "class_definition", "class_declaration", "class_specifier",
+        "struct_item", "enum_item", "trait_item", "union_item",
+    }
     IMPORT_TYPES = {
         "import_statement", "import_from_statement", "import_declaration",
+        "use_declaration", "extern_crate_declaration",
     }
 
     def __init__(self) -> None:
@@ -193,15 +197,27 @@ class TreeSitterService:
             lines.append(f"{indent}{s.kind} {s.name} (L{s.start_line}-{s.end_line}){doc}")
         return "\n".join(lines)
 
+    @staticmethod
+    def declaration_name(node) -> Optional[str]:
+        """Read tree-sitter's UTF-8 byte range without indexing a Unicode string."""
+        if node.type == "impl_item":
+            name = node.child_by_field_name("type")
+            if name and name.type == "generic_type":
+                name = name.child_by_field_name("type")
+        elif node.type == "arrow_function" and node.parent and node.parent.type == "variable_declarator":
+            name = node.parent.child_by_field_name("name")
+        else:
+            name = node.child_by_field_name("name")
+        return name.text.decode("utf-8") if name else None
+
     def _walk_symbols(self, node, code: str, symbols: list[SymbolInfo],
                       parent: Optional[str]) -> None:
         """递归遍历 AST 提取符号"""
         node_type = node.type
 
         if node_type in self.FUNCTION_TYPES:
-            name_node = node.child_by_field_name("name")
-            if name_node:
-                name = code[name_node.start_byte:name_node.end_byte]
+            name = self.declaration_name(node)
+            if name:
                 kind = "method" if parent else "function"
                 symbols.append(SymbolInfo(
                     name=name, kind=kind,
@@ -210,10 +226,11 @@ class TreeSitterService:
                     parent=parent,
                 ))
 
+        elif node_type == "impl_item":
+            parent = self.declaration_name(node)
         elif node_type in self.CLASS_TYPES:
-            name_node = node.child_by_field_name("name")
-            if name_node:
-                class_name = code[name_node.start_byte:name_node.end_byte]
+            class_name = self.declaration_name(node)
+            if class_name:
                 symbols.append(SymbolInfo(
                     name=class_name, kind="class",
                     start_line=node.start_point[0] + 1,
@@ -230,7 +247,7 @@ class TreeSitterService:
     def _walk_imports(self, node, code: str, imports: list[str]) -> None:
         """递归遍历 AST 提取 import 语句"""
         if node.type in self.IMPORT_TYPES:
-            text = code[node.start_byte:node.end_byte].strip()
+            text = node.text.decode("utf-8").strip()
             imports.append(text)
             return
         for child in node.children:

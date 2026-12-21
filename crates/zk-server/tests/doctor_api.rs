@@ -19,19 +19,21 @@ fn external_probe_gate_enabled() -> bool {
 }
 
 /// 检查项清单（顺序即旧 `checks.add` 追加顺序）。
-const CHECK_NAMES: [&str; 6] = [
+const CHECK_NAMES: [&str; 8] = [
     "runtime",
     "git",
     "ripgrep",
     "database",
     "llm_providers",
     "python_service",
+    "process_memory",
+    "disk_space",
 ];
 
 /// 旧状态词表（`doctorCheck` 的三值）。
 const STATUSES: [&str; 3] = ["ok", "warning", "error"];
 
-/// 200 + `{checks:[…]}`：6 项齐备、顺序稳定、状态取值在词表内、
+/// 200 + `{checks:[…]}`：8 项齐备、顺序稳定、状态取值在词表内、
 /// `name`/`status` 恒在。
 #[tokio::test]
 async fn doctor_reports_all_checks() {

@@ -196,6 +196,39 @@ impl SkillDefinition {
     pub fn render_template(&self, params: &std::collections::BTreeMap<String, String>) -> String {
         parser::substitute(&self.content, params)
     }
+
+    /// 命令和工具共用同一渲染路径。只按内置文件名识别需要完整说明的工作流，
+    /// 避免同名覆盖或显示别名改变自定义技能的模板语义。
+    #[must_use]
+    pub fn render_prompt(&self, arguments: &str) -> String {
+        let mut rendered = self.render_template(&self.parse_args(arguments));
+        if self.source == SkillSource::Bundled
+            && !arguments.trim().is_empty()
+            && matches!(
+                self.name.as_str(),
+                "commit"
+                    | "pr"
+                    | "test"
+                    | "verify"
+                    | "debug"
+                    | "remember"
+                    | "software-architecture"
+                    | "prompt-engineering"
+                    | "csv-data-summarizer"
+                    | "test-driven-development"
+            )
+        {
+            // 在模板替换完成后追加，保留原文中的空白和字面量占位符。
+            rendered.push_str(
+                "\n\n## 本次用户补充说明\n\n\
+                 结合原对话和以下完整说明判断范围，授权以用户实际指示为准。\
+                 对于已声明的参数，显式命名参数（key=value）优先于位置参数，同名命名参数采用最后一个值。\
+                 如果模板参数因空白切分而不完整，请核对原文中的路径和范围。仍有歧义时再澄清。\n\n",
+            );
+            rendered.push_str(arguments);
+        }
+        rendered
+    }
 }
 
 /// 技能注册表（旧 `SkillRegistry` 的 `skills` / `builtinSkills` 双表）。
@@ -689,7 +722,18 @@ mod tests {
     fn migrated_project_skills_parse_with_real_tool_names_and_project_priority() {
         let directory =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.zkcode/skills");
-        for name in ["batch", "deep-research", "deploy", "refactor", "skillify"] {
+        let registry = SkillRegistry::with_builtin_skills();
+        for name in [
+            "batch",
+            "browser-e2e-test",
+            "deep-research",
+            "deploy",
+            "full-page-screenshot",
+            "refactor",
+            "skillify",
+            "subagent-driven-development",
+            "translate",
+        ] {
             let file = directory.join(format!("{name}.md"));
             let content = std::fs::read_to_string(&file).unwrap();
             let skill = SkillDefinition::from_markdown(
@@ -700,9 +744,37 @@ mod tests {
             );
             assert_eq!(skill.effective_name(), name);
             assert!(!skill.frontmatter.allowed_tools.is_empty());
+            let tools = &skill.frontmatter.allowed_tools;
+            let permitted: &[&str] = match name {
+                "browser-e2e-test" | "full-page-screenshot" => &["WebBrowser", "Read"],
+                "deep-research" => &["Read", "Write", "Grep", "Glob", "WebSearch", "WebFetch"],
+                "deploy" => &["Read", "Grep", "Glob", "Bash"],
+                "subagent-driven-development" => &[
+                    "Agent",
+                    "TaskOutput",
+                    "TaskGet",
+                    "Read",
+                    "Grep",
+                    "Glob",
+                    "Edit",
+                    "Write",
+                    "Bash",
+                ],
+                _ => &["Read", "Write", "Edit", "Grep", "Glob", "Bash"],
+            };
+            assert_eq!(tools.len(), permitted.len(), "{name}");
+            for tool in permitted {
+                assert!(tools.iter().any(|t| t == tool), "{name} missing {tool}");
+            }
             assert!(!skill.content.contains(".zhikun/"));
             assert!(skill.frontmatter.user_invocable);
             assert_eq!(skill.frontmatter.context, "inline");
+            assert!(!skill.frontmatter.arguments.is_empty());
+            let prompt = skill.render_prompt("example rust dest");
+            assert!(prompt.contains("example"), "{name}");
+            assert!(!prompt.contains("{{"), "{name}");
+            assert!(registry.register(skill));
+            assert_eq!(registry.resolve(name).unwrap().source, SkillSource::Project);
         }
     }
 
@@ -711,7 +783,6 @@ mod tests {
     fn builtin_skills_cover_applicable_names() {
         let registry = SkillRegistry::with_builtin_skills();
         assert_eq!(registry.len(), 13);
-        assert!(registry.resolve("publish-oss").is_none());
         for name in BUILTIN_SKILL_NAMES {
             let skill = registry
                 .resolve(name)
@@ -728,19 +799,92 @@ mod tests {
     }
 
     #[test]
+    fn bundled_workflows_keep_tool_allowlists_and_argument_order() {
+        let registry = SkillRegistry::with_builtin_skills();
+        for (name, arguments, tools) in [
+            (
+                "csv-data-summarizer",
+                vec!["file_path"],
+                vec!["Bash", "Read", "Write"],
+            ),
+            ("prompt-engineering", vec!["raw_prompt"], vec![]),
+            (
+                "software-architecture",
+                vec!["problem_description", "tech_stack"],
+                vec!["Read", "Write"],
+            ),
+        ] {
+            let skill = registry.resolve(name).unwrap();
+            assert_eq!(skill.frontmatter.arguments, arguments);
+            assert_eq!(skill.frontmatter.allowed_tools, tools);
+            assert_eq!(skill.render_prompt(""), skill.content);
+            let rendered = skill.render_prompt("target rust");
+            assert!(rendered.contains("target"));
+            for argument in arguments {
+                let placeholder = format!("{{{{{argument}}}}}");
+                assert!(skill.content.contains(&placeholder));
+                assert!(!rendered.contains(&placeholder));
+            }
+        }
+        let commit = registry.resolve("commit").unwrap();
+        assert!(commit.content.contains("仍然有效"));
+        assert!(commit.content.contains("无需重复确认"));
+        assert!(commit.content.contains("提交与推送分别判断授权"));
+        let pr = registry.resolve("pr").unwrap();
+        assert!(pr.content.contains("git diff <base>...HEAD"));
+        assert!(!pr.content.contains("git diff main..HEAD"));
+    }
+
+    #[test]
     fn removing_bundled_publishing_does_not_block_user_owned_skills() {
         let registry = SkillRegistry::with_builtin_skills();
-        let skill = SkillDefinition::from_markdown(
-            "publish-oss.md",
-            "User-managed workflow",
+        let commands = crate::command::CommandRegistry::with_builtin_commands();
+        for name in ["publish-oss", "publish-meoo"] {
+            assert!(commands.find_command(name).is_none());
+            assert!(registry.resolve(name).is_none());
+            let skill = SkillDefinition::from_markdown(
+                &format!("{name}.md"),
+                "User-managed workflow",
+                SkillSource::User,
+                Some(format!("/user/skills/{name}.md")),
+            );
+            assert!(registry.register(skill));
+            let skill = registry.resolve(name).unwrap();
+            assert_eq!(skill.source, SkillSource::User);
+            assert_eq!(
+                skill.render_prompt("some arguments"),
+                "User-managed workflow"
+            );
+        }
+    }
+
+    #[test]
+    fn supplemental_text_depends_on_bundled_filename_and_survives_single_pass_rendering() {
+        let arguments = "first scope=second scope=last  \"a b\"\nC:\\path {{scope}} $text";
+        let template = "---\nname: verify\narguments:\n  - scope\n---\nScope {{scope}}";
+        for source in [
+            SkillSource::Project,
             SkillSource::User,
-            Some("/user/skills/publish-oss.md".into()),
+            SkillSource::Managed,
+            SkillSource::Plugin,
+            SkillSource::Mcp,
+        ] {
+            let skill = SkillDefinition::from_markdown("verify.md", template, source, None);
+            assert_eq!(skill.render_prompt(arguments), "Scope last");
+        }
+        let aliased =
+            SkillDefinition::from_markdown("other.md", template, SkillSource::Bundled, None);
+        assert_eq!(aliased.render_prompt(arguments), "Scope last");
+        let bundled = SkillDefinition::from_markdown(
+            "verify.md",
+            &template.replace("name: verify", "name: check"),
+            SkillSource::Bundled,
+            None,
         );
-        assert!(registry.register(skill));
-        assert_eq!(
-            registry.resolve("publish-oss").unwrap().source,
-            SkillSource::User
-        );
+        assert_eq!(bundled.render_prompt(" \t\n"), "Scope {{scope}}");
+        let prompt = bundled.render_prompt(arguments);
+        assert!(prompt.starts_with("Scope last\n\n## 本次用户补充说明"));
+        assert!(prompt.ends_with(arguments));
     }
 
     /// 内置技能 description 来源二分：带 frontmatter 者取 YAML，

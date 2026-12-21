@@ -351,6 +351,50 @@ pub struct NewMessage {
     pub output_tokens: i64,
 }
 
+impl NewMessage {
+    /// Store the per-response display snapshot with its message. Budget decisions
+    /// and costs use the physical-call ledger, never this display metadata.
+    #[must_use]
+    pub fn assistant(
+        content: Vec<StoredBlock>,
+        stop_reason: Option<String>,
+        usage: Option<Usage>,
+    ) -> Self {
+        Self {
+            meta: usage.map(|value| serde_json::json!({"responseUsage": value})),
+            role: MessageRole::Assistant,
+            content,
+            stop_reason,
+            input_tokens: usage.map_or(0, |value| value.input_tokens),
+            output_tokens: usage.map_or(0, |value| value.output_tokens),
+        }
+    }
+}
+
+impl MessageRecord {
+    /// Shared by REST, export and WebSocket snapshots. Token columns remain
+    /// authoritative when there is no valid response metadata.
+    #[must_use]
+    pub fn assistant_usage(&self) -> Option<Usage> {
+        if self.role != MessageRole::Assistant {
+            return None;
+        }
+        let stored = self
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("responseUsage"))
+            .and_then(|value| <Usage as serde::Deserialize>::deserialize(value).ok());
+        if stored.is_none() && self.input_tokens == 0 && self.output_tokens == 0 {
+            return None;
+        }
+        Some(Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            ..stored.unwrap_or_default()
+        })
+    }
+}
+
 /// 会话列表分页结果（`GET /api/sessions` 载体；nextCursor 已编码）。
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -79,7 +79,7 @@ impl Db {
                    AND root.cleanup_status IN ('notRequired','confirmed')
                    AND NOT EXISTS(SELECT 1 FROM task_dependencies dep
                        JOIN task_results result ON result.task_id=dep.child_task_id
-                       WHERE dep.child_task_id=task.id AND
+                       WHERE dep.child_task_id=task.id AND dep.required=1 AND
                          COALESCE(dep.consumed_result_version,0)<result.result_version)
                    AND event.event_type IN ('ws_stream_delta','ws_thinking_delta','ws_tool_input_delta','ws_tool_use_progress')
                    AND event.seq<(SELECT MAX(tail.seq) FROM run_event_log tail WHERE tail.run_id=event.run_id)

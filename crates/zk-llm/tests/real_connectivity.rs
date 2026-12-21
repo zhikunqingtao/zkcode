@@ -66,7 +66,7 @@ async fn drive(provider: &dyn ChatProvider, model: &str) -> Tally {
                     }
                     ProviderEvent::ThinkingDelta { .. } => tally.thinking_deltas += 1,
                     ProviderEvent::ToolUseStart { .. } => tally.tool_starts += 1,
-                    ProviderEvent::ResponseState { .. } | ProviderEvent::ToolInputDelta { .. } | ProviderEvent::UsageUpdate { .. } => {}
+                    ProviderEvent::ResponseState { .. } | ProviderEvent::ToolInputDelta { .. } | ProviderEvent::PartialUsage { .. } | ProviderEvent::UsageUpdate { .. } => {}
                     ProviderEvent::Finish { finish_reason, .. } => {
                         tally.finish = Some(finish_reason.as_str().to_owned());
                     }
@@ -165,7 +165,7 @@ async fn deepseek_live() {
         zk_llm::config::DEEPSEEK_BASE_URL,
         "LLM_PROVIDER_DEEPSEEK_API_KEY",
         "ZK_REAL_DEEPSEEK_MODEL",
-        "deepseek-v4-pro",
+        "deepseek-flash",
     )
     .await;
 }
@@ -178,7 +178,7 @@ async fn dashscope_live() {
         zk_llm::config::DASHSCOPE_BASE_URL,
         "LLM_PROVIDER_DASHSCOPE_API_KEY",
         "ZK_REAL_DASHSCOPE_MODEL",
-        "qwen3.8-max-0902",
+        "dashscope/qwen4-max",
     )
     .await;
 }
@@ -191,7 +191,7 @@ async fn dashscope_token_plan_live() {
         zk_llm::config::DASHSCOPE_TOKEN_PLAN_BASE_URL,
         "LLM_PROVIDER_DASHSCOPE_TOKEN_PLAN_API_KEY",
         "ZK_REAL_DASHSCOPE_TOKEN_PLAN_MODEL",
-        "qwen3.8-max",
+        "qwen4-max",
     )
     .await;
 }

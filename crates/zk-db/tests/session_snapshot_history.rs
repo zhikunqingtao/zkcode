@@ -299,6 +299,7 @@ async fn ordinary_history_can_only_truncate_an_unchanged_prefix_and_keeps_usage(
             output_tokens: 11,
             cache_read_input_tokens: 7,
             cache_creation_input_tokens: 5,
+            ..zk_protocol::Usage::default()
         },
         0.75,
     )
@@ -724,6 +725,20 @@ async fn same_snapshot_preserves_consumed_child_receipt_and_message_source_attri
         .unwrap()
         .unwrap();
     assert_eq!(receipt_message.session_id, session);
+    let mut changed = messages(&db, &session).await;
+    let saved_receipt = changed
+        .iter_mut()
+        .find(|message| message.id == receipt.message_id)
+        .unwrap();
+    assert_eq!(saved_receipt.meta, Some(json!({"taskResult":true})));
+    saved_receipt.meta = None;
+    assert_rejected(
+        &db,
+        &session,
+        changed,
+        SnapshotRestoreOutcome::HistoryConflict,
+    )
+    .await;
     let receipt_id = receipt.message_id.clone();
     let child_task = child.task.id.clone();
     db.with_reader(move |conn| {

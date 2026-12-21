@@ -40,8 +40,10 @@ pub(crate) fn build_session_restored(
         detail,
         run_snapshot,
         task_tree,
+        task_dependencies,
         snapshot_event_seq,
         active_tool_calls,
+        activity_page,
         cost_summary,
     } = restore;
     let messages: Vec<WsMessage> = detail
@@ -52,6 +54,7 @@ pub(crate) fn build_session_restored(
     ServerMessage::SessionRestored {
         messages,
         metadata: SessionMetadata {
+            working_directory: Some(detail.working_dir),
             purpose: detail.purpose,
             session_id: detail.session_id,
             model: detail.model,
@@ -64,15 +67,16 @@ pub(crate) fn build_session_restored(
             .to_owned(),
             status: detail.status,
         },
-        activities: None,
-        total_activity_count: None,
-        has_more: None,
+        activities: (activity_page.total > 0).then_some(activity_page.activities),
+        total_activity_count: (activity_page.total > 0).then_some(activity_page.total),
+        has_more: (activity_page.total > 0).then_some(activity_page.has_more),
         protocol_version: i64::from(WS_PROTOCOL_VERSION),
         bind_request_id,
         binding_epoch: Some(i64::try_from(binding_epoch).unwrap_or(i64::MAX)),
         server_now: Some(now_millis()),
         run_snapshot: run_snapshot.and_then(|run| serde_json::to_value(run).ok()),
         task_tree: serde_json::json!(task_tree),
+        task_dependencies: serde_json::json!(task_dependencies),
         snapshot_event_seq: Some(snapshot_event_seq),
         active_tool_calls: Some(serde_json::json!(active_tool_calls)),
         cost_summary: Some(serde_json::json!(cost_summary)),
@@ -91,9 +95,12 @@ mod tests {
             detail,
             run_snapshot: None,
             task_tree: Vec::new(),
+            task_dependencies: Vec::new(),
             snapshot_event_seq: 0,
             active_tool_calls: Vec::new(),
+            activity_page: zk_db::ActivityPage::default(),
             cost_summary: RestoreCostSummary {
+                turn_cost: None,
                 session_cost: 0.0,
                 total_cost: 0.0,
                 usage: Usage::default(),
@@ -143,12 +150,28 @@ mod tests {
         assert!(value.get("activities").is_none());
         assert!(value.get("runSnapshot").is_none());
         assert_eq!(value["taskTree"], serde_json::json!([]));
+        assert_eq!(value["taskDependencies"], serde_json::json!([]));
         assert_eq!(value["snapshotEventSeq"], 0);
         assert_eq!(value["activeToolCalls"], serde_json::json!([]));
         assert_eq!(value["costSummary"]["sessionCost"], 0.0);
         assert_eq!(value["costSummary"]["usageComplete"], true);
         assert_eq!(value["costSummary"]["sessionPricingStatus"], "known");
         assert_eq!(value["costSummary"]["totalPricingStatus"], "known");
+    }
+
+    #[test]
+    fn nonempty_history_uses_the_durable_bind_snapshot() {
+        let mut snapshot = runtime(detail(Vec::new(), "active"));
+        snapshot.activity_page = zk_db::ActivityPage {
+            total: 51,
+            has_more: true,
+            activities: vec![serde_json::json!({"id":"tool:r:1","invocationId":"i0"})],
+        };
+        let msg = build_session_restored(snapshot, None, 4, PermissionMode::Default);
+        let value = serde_json::to_value(msg).unwrap();
+        assert_eq!(value["totalActivityCount"], 51);
+        assert_eq!(value["hasMore"], true);
+        assert_eq!(value["activities"][0]["invocationId"], "i0");
     }
 
     #[test]

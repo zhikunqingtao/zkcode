@@ -7,7 +7,7 @@
 //! ——**不同于** [`crate::api::doctor`] 的 `ok` / `warning` / `error`（旧仓库两
 //! 处就用两套词表，不可混用）。
 //!
-//! # 检查项映射（旧 9 项 → 本移植 7 项）
+//! # 检查项映射（旧 9 项 → 本移植 9 项）
 //!
 //! | # | 旧检查项 | 本实现 |
 //! |---|---|---|
@@ -17,9 +17,9 @@
 //! | 4 | `auth` / `Authentication`（`context.isAuthenticated()`） | `CommandContext::is_authenticated`（旧 `of()` 同样恒 false） |
 //! | 5 | `session` / `Active Session`（`context.sessionId() != null`） | `CommandContext::session_id` 非空 |
 //! | 6 | `tool` / `Git`（`git --version` 退出码 0） | 复用 [`crate::api::doctor::check_external_tool`] |
-//! | 7 | `runtime` / `JVM Memory` | **未移植**（见差异 2） |
+//! | 7 | `runtime` / `JVM Memory` | 进程 RSS |
 //! | 8 | `service` / `Python Service`（打侧车 `/api/health`） | 复用 [`crate::api::doctor::python_service_check`] |
-//! | 9 | `env` / `Disk Space` | **未移植**（见差异 3） |
+//! | 9 | `env` / `Disk Space` | 可用空间 |
 //!
 //! # 与旧实现的刻意差异（留痕）
 //!
@@ -28,16 +28,12 @@
 //!    workspace `rust-version` 在**编译期**强制——低于门槛根本编译不出二进制，
 //!    故本项值取 `CARGO_PKG_RUST_VERSION` 且状态恒 `ok`（旧「版本过低告警」在
 //!    Rust 侧不可能发生）。
-//! 2. **`JVM Memory` 未移植**：旧项读 JVM 托管堆（`Runtime.totalMemory /
-//!    freeMemory / maxMemory`），Rust 无托管堆；改测 RSS 需新增依赖
-//!    （`sysinfo`），超出本 Batch 范围。与 [`crate::api::doctor`] 的同名偏离
-//!    一致（Batch 1 已留痕）。
-//! 3. **`Disk Space` 未移植**：旧项调 `File.getFreeSpace()`；Rust 标准库无该
-//!    能力，同样需新增依赖（`sysinfo` / `nix::statvfs`），归后续 Batch。
-//! 4. **Git / Python 两项复用 REST 端点的探测函数**：判据（退出码 0 / 侧车
+//! 2. 内存按进程 RSS 计量，磁盘按工作目录所在文件系统对当前用户可用空间计量。
+//!    无法读取或剩余不足 1 GiB 时给出警告。
+//! 3. **Git / Python 两项复用 REST 端点的探测函数**：判据（退出码 0 / 侧车
 //!    Running）与旧一致，但两处词表不同，故本命令只读复用函数的**布尔结论**
 //!    （`status() == "ok"`），文案仍按旧 `/doctor` 命令的中文逐字输出。
-//! 5. **`summary` 的键序**：旧 `Map.of(...)` 无序，本实现以 JSON 对象序
+//! 4. **`summary` 的键序**：旧 `Map.of(...)` 无序，本实现以 JSON 对象序
 //!    `ok/warn/error/total` 输出（前端按键取值，与序无关）。
 
 use futures::future::BoxFuture;
@@ -145,8 +141,7 @@ async fn collect_checks(ctx: &CommandContext) -> Vec<Value> {
         ("未找到", CHECK_WARN, Some("安装 Git 以启用版本控制功能"))
     };
     let git = build_check("tool", "Git", value, status, hint);
-    // 8. Python 服务（旧 L86-87 + `checkPythonService` L138-157；旧第 7 项
-    // JVM Memory 与第 9 项 Disk Space 不移植，见模块文档）。
+    // 8. Python 服务（旧 L86-87 + `checkPythonService` L138-157）。
     let (value, status, hint) = if python_service_check(&ctx.state).status() == STATUS_OK {
         ("运行中", CHECK_OK, None)
     } else {
@@ -157,7 +152,31 @@ async fn collect_checks(ctx: &CommandContext) -> Vec<Value> {
         )
     };
     let python = build_check("service", "Python Service", value, status, hint);
-    vec![runtime, providers, working_dir, auth, session, git, python]
+    let [rss, disk] = crate::api::doctor::resource_checks(ctx.working_dir.clone().into()).await;
+    let metric = |category, name, check: &crate::api::doctor::DoctorCheck| {
+        build_check(
+            category,
+            name,
+            check.message(),
+            if check.status() == STATUS_OK {
+                CHECK_OK
+            } else {
+                CHECK_WARN
+            },
+            None,
+        )
+    };
+    vec![
+        runtime,
+        providers,
+        working_dir,
+        auth,
+        session,
+        git,
+        metric("runtime", "Process Memory", &rss),
+        python,
+        metric("env", "Disk Space", &disk),
+    ]
 }
 
 /// 旧 `buildCheck`（L117-126）：`hint` 为 null 时整键剥离，其余四键恒在且按
@@ -222,13 +241,13 @@ mod tests {
         assert_eq!(hinted["hint"], "x");
     }
 
-    /// 报告信封（`action` / 7 项检查 / 汇总四键）与旧结构逐键对齐。
+    /// 报告信封（`action` / 9 项检查 / 汇总四键）与旧结构逐键对齐。
     #[tokio::test]
     async fn report_envelope_matches_the_legacy_shape() {
         let data = run("s-1", "/tmp/zk-doctor").await;
         assert_eq!(data["action"], "diagnosticReport");
         let checks = data["checks"].as_array().expect("checks array");
-        assert_eq!(checks.len(), 7);
+        assert_eq!(checks.len(), 9);
         let names: Vec<&str> = checks
             .iter()
             .map(|check| check["name"].as_str().expect("name"))
@@ -242,15 +261,17 @@ mod tests {
                 "Authentication",
                 "Active Session",
                 "Git",
-                "Python Service"
+                "Process Memory",
+                "Python Service",
+                "Disk Space"
             ]
         );
-        assert_eq!(data["summary"]["total"], 7);
+        assert_eq!(data["summary"]["total"], 9);
         let tally = ["ok", "warn", "error"]
             .iter()
             .map(|key| data["summary"][*key].as_u64().expect("count"))
             .sum::<u64>();
-        assert_eq!(tally, 7, "每项恰计入一个状态桶");
+        assert_eq!(tally, 9, "每项恰计入一个状态桶");
     }
 
     /// 测试装配下的确定性判据：无 provider → error；认证位 false → warn。

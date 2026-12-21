@@ -178,7 +178,7 @@ pub(crate) fn canonicalize_for_create(
 /// # Errors
 /// 409 `WORKSPACE_UNAVAILABLE` / `WORKSPACE_REBOUND`；403
 /// `WORKSPACE_ACCESS_DENIED`（含越 allowed roots）。
-pub(crate) fn require_current_binding(
+pub fn require_current_binding(
     config: &Config,
     saved_workspace_root: &str,
 ) -> Result<PathBuf, ApiError> {

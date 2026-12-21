@@ -85,7 +85,7 @@ fn server_listing(manager: &McpClientManager) -> String {
             text,
             "- **{name}**: {mark} (工具: {tools})",
             name = connection.name(),
-            tools = connection.tools().len()
+            tools = manager.published_tools(&connection).len()
         );
     }
     text
@@ -136,7 +136,7 @@ fn status_listing(manager: &McpClientManager) -> String {
             "- **{name}**: {status} (工具: {tools}, 资源: {resources})",
             name = connection.name(),
             status = connection.status(),
-            tools = connection.tools().len(),
+            tools = manager.published_tools(&connection).len(),
             resources = connection.resources().len()
         );
     }

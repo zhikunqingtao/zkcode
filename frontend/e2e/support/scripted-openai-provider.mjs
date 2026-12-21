@@ -32,7 +32,7 @@ const server = http.createServer((request, response) => {
       writeJson(response, 400, { error: { message: 'invalid JSON request' } });
       return;
     }
-    if (!['qwen3.8-max-0902', 'qwen3.8-flash', 'deepseek-flash'].includes(body.model) || body.stream !== true
+    if (!['qwen4-max', 'deepseek-flash'].includes(body.model) || body.stream !== true
         || !Array.isArray(body.messages)) {
       writeJson(response, 422, { error: { message: 'unexpected fixture request shape' } });
       return;
@@ -60,6 +60,13 @@ const server = http.createServer((request, response) => {
       'content-type': 'text/event-stream; charset=utf-8',
       connection: 'keep-alive',
     });
+    if (!isSummary && body.messages.some(message =>
+      message.role === 'user' && JSON.stringify(message.content).includes('interrupted-stream-regression'))) {
+      // A valid delta followed by EOF, without finish_reason or [DONE].
+      const delta = { content: '已收到的部分回答' };
+      response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
+      return;
+    }
     // A prompt can request both fixtures. First require the real Read result,
     // then keep the subsequent assistant text streaming for browser assertions.
     if (!isSummary && (!isThemeTool || themeToolResult)
@@ -79,8 +86,16 @@ const server = http.createServer((request, response) => {
       response.once('close', () => clearInterval(timer));
       return;
     }
-    if (isThemeTool && !themeToolResult) {
-      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'theme_read_1', type: 'function', function: { name: 'Read', arguments: JSON.stringify({ file_path: 'theme-evidence.txt' }) } }] }, finish_reason: null }] })}\n\n`);
+    const checkpoint = !isSummary && body.messages.some(message =>
+      message.role === 'user' && JSON.stringify(message.content).includes('checkpoint-keyboard-regression'));
+    const read = body.messages.find(message => message.role === 'tool' && message.tool_call_id === 'checkpoint_read');
+    const edited = body.messages.some(message => message.role === 'tool' && message.tool_call_id === 'checkpoint_edit');
+    if ((isThemeTool && !themeToolResult) || (checkpoint && !edited)) {
+      const [id, name, input] = !checkpoint ? ['theme_read_1', 'Read', { file_path: 'theme-evidence.txt' }]
+        : !read ? ['checkpoint_read', 'Read', { file_path: 'checkpoint.txt' }]
+        : ['checkpoint_edit', 'Edit', { file_path: 'checkpoint.txt', old_string: 'checkpoint-before', new_string: 'after' }];
+      const delta = { tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(input) } }] };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: null }] })}\n\n`);
       response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 13, completion_tokens: 8 } })}\n\n`);
       response.end('data: [DONE]\n\n');
       return;
@@ -90,7 +105,7 @@ const server = http.createServer((request, response) => {
     })}\n\n`);
     response.write(`data: ${JSON.stringify({
       choices: [{ delta: {}, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 13, completion_tokens: 8 },
+      usage: { prompt_tokens: 13, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 4 } },
     })}\n\n`);
     response.end('data: [DONE]\n\n');
   });

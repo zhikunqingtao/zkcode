@@ -98,7 +98,7 @@ export function resolveSectionStatus(
         for (const block of message.content) {
             if (block.type !== 'tool_use') continue;
             const tc = resolveToolCallState(block, activeToolCalls);
-            if (isCancelledResult(tc.result)) {
+            if (tc.status === 'interrupted' || isCancelledResult(tc.result)) {
                 hasCancelled = true;
                 continue;
             }
@@ -106,7 +106,7 @@ export function resolveSectionStatus(
                 hasError = true;
                 continue;
             }
-            if ((tc.status === 'running' || tc.status === 'pending')
+            if ((tc.status === 'running' || tc.status === 'pending' || tc.status === 'preparing')
                 && opts.isActiveTurn && opts.isRunActive) {
                 hasLive = true;
             }

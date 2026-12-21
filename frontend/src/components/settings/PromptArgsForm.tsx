@@ -13,16 +13,12 @@ interface PromptArgsFormProps {
  */
 export function PromptArgsForm({ arguments: argDefs, onSubmit, executing }: PromptArgsFormProps) {
   const [values, setValues] = useState<Record<string, string>>(() => {
-    const init: Record<string, string> = {};
-    for (const arg of argDefs) {
-      init[arg.name] = '';
-    }
-    return init;
+    return Object.fromEntries(argDefs.map(arg => [arg.name, '']));
   });
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   const validate = useCallback((): boolean => {
-    const newErrors: Record<string, string> = {};
+    const newErrors: Record<string, string> = Object.create(null);
     for (const arg of argDefs) {
       const val = values[arg.name] || '';
       if (arg.required && !val.trim()) {
@@ -37,8 +33,8 @@ export function PromptArgsForm({ arguments: argDefs, onSubmit, executing }: Prom
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (validate()) {
-      onSubmit(values);
+    if (!executing && validate()) {
+      onSubmit(Object.fromEntries(argDefs.map(arg => [arg.name, values[arg.name] || ''])));
     }
   };
 
@@ -87,15 +83,16 @@ export function PromptArgsForm({ arguments: argDefs, onSubmit, executing }: Prom
           )}
           <input
             type="text"
+            aria-label={arg.name}
             value={values[arg.name] || ''}
             onChange={(e) => handleChange(arg.name, e.target.value)}
             placeholder={arg.required ? `Required: ${arg.name}` : `Optional: ${arg.name}`}
             className={`w-full p-2 text-sm border rounded-xl bg-sunken2 shadow-well text-t1
               placeholder:text-t4 transition-surface duration-fast
               focus-visible:outline-hidden focus-visible:ring-[3px] focus-visible:ring-accent2-ring
-              ${errors[arg.name] ? 'border-err' : 'border-hairline'}`}
+              ${Object.hasOwn(errors, arg.name) ? 'border-err' : 'border-hairline'}`}
           />
-          {errors[arg.name] && (
+          {Object.hasOwn(errors, arg.name) && (
             <p className="text-[13px] text-err mt-1">{errors[arg.name]}</p>
           )}
         </div>

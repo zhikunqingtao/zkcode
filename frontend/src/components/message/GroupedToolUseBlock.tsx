@@ -10,6 +10,7 @@
 import React, { useState, useCallback } from 'react';
 import { ChevronRight, Wrench } from 'lucide-react';
 import type { ToolCallState } from '@/types';
+import { countToolStates } from './toolCallState';
 import ToolCallBlock from './ToolCallBlock';
 
 interface GroupedToolUseBlockProps {
@@ -39,10 +40,9 @@ const GroupedToolUseBlock: React.FC<GroupedToolUseBlockProps> = ({
         );
     }
 
-    // Cancelled tool results are normalized to `error` by the message store.
-    const completedCount = entries.filter(([, tc]) => ['completed', 'error'].includes(tc.status)).length;
-    const failedCount = entries.filter(([, tc]) => tc.status === 'error').length;
-    const runningCount = entries.filter(([, tc]) => tc.status === 'running').length;
+    const counts = countToolStates(Object.values(toolCalls));
+    const ended = counts.completed + counts.error + counts.cancelled + counts.notStarted;
+    const running = counts.running + counts.pending;
     const toolNames = [...new Set(entries.map(([, tc]) => tc.toolName))];
 
     return (
@@ -64,9 +64,14 @@ const GroupedToolUseBlock: React.FC<GroupedToolUseBlockProps> = ({
                     ({toolNames.join(', ')})
                 </span>
                 <span className="ml-auto text-[13px] text-t2">
-                    {completedCount}/{entries.length} done
-                    {failedCount > 0 && ` · ${failedCount} failed`}
-                    {runningCount > 0 && ` · ${runningCount} running`}
+                    {ended}/{entries.length} done
+                    {counts.error > 0 && ` · ${counts.error} failed`}
+                    {counts.cancelled > 0 && ` · ${counts.cancelled} 取消`}
+                    {counts.notStarted > 0 && ` · ${counts.notStarted} 未启动`}
+                    {counts.permission_needed > 0 && ` · ${counts.permission_needed} 待审批`}
+                    {counts.preparing > 0 && ` · ${counts.preparing} 准备中`}
+                    {counts.interrupted > 0 && ` · ${counts.interrupted} 执行状态未确认`}
+                    {running > 0 && ` · ${running} running`}
                 </span>
             </button>
 

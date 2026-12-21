@@ -61,9 +61,9 @@ impl Command for ModelCommand {
                 return CommandResult::text(text);
             }
 
-            let model_name = args.trim();
+            let model_name = providers.resolve_model_alias(args);
             // 旧 L56-61 的存在性校验（放行条件见模块文档的差异表）。
-            let supported = available.is_empty() || available.iter().any(|m| m == model_name);
+            let supported = providers.supports_model(model_name);
             if !supported {
                 return CommandResult::error(format!(
                     "Unknown model: {model_name}\nAvailable models: {joined}",

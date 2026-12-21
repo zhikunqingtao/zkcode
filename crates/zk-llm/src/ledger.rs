@@ -20,6 +20,8 @@ pub struct LlmExecutionAttribution {
     pub run_id: String,
     /// Request purpose, for example `conversation`, `subAgent`, or `summary`.
     pub kind: String,
+    /// Local correlation ID shared by all attempts of one logical generation.
+    pub request_id: Option<uuid::Uuid>,
 }
 
 impl LlmExecutionAttribution {
@@ -35,6 +37,7 @@ impl LlmExecutionAttribution {
             task_id: task_id.into(),
             run_id: run_id.into(),
             kind: kind.into(),
+            request_id: None,
         }
     }
 }
@@ -88,8 +91,16 @@ pub struct LlmCallFinished {
     pub model: String,
     /// Terminal attempt state.
     pub status: LlmCallStatus,
-    /// Provider-reported usage. `None` must remain unknown, never synthetic zero.
+    /// Reported usage or proven zero before dispatch. Missing usage stays unknown.
     pub usage: Option<Usage>,
+    /// True only for final counters or a proven pre-dispatch zero.
+    pub usage_complete: bool,
+    /// First body byte through stream termination, for multi-batch output only.
+    pub stream_duration_us: Option<i64>,
+    /// Numeric observations only. Custom providers may not use the HTTP transport.
+    pub transport: Option<zk_protocol::model::LlmTransport>,
+    /// Main conversation requests alone contribute to the chat window and speed.
+    pub conversation: bool,
     /// Stable local error category; provider response bodies are intentionally excluded.
     pub error_code: Option<String>,
 }

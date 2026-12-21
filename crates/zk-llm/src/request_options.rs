@@ -47,12 +47,22 @@ pub fn supported_reasoning_efforts(model: &str) -> &'static [ReasoningEffort] {
         | "deepseek-v4-flash-0731"
         | "kimi-k3.1-pro"
         | "k3.1-pro" => &[Low, High, Max],
-        "openai/gpt-5.6-sol" | "openai/gpt-6-astra" => &[XHigh],
-        "google/gemini-3.8-flash" | "x-ai/grok-4.6" => &[High],
+        "openai/gpt-5.6-sol" | "openai/gpt-6-astra" | "openai/gpt-6.3-astra" => &[XHigh],
+        "google/gemini-3.8-flash"
+        | "x-ai/grok-4.6"
+        | "google/gemini-4-neon"
+        | "x-ai/grok-4.7"
+        | "meta/muse-wonder-1.0" => &[High],
         // OpenRouter's namespaced routes are deliberately exact: custom routes
         // must not inherit a claim of support from an arbitrary string prefix.
         "gpt-5.6-sol"
         | "gpt-6-astra"
+        | "gpt-6.3-astra"
+        | "MiniMax-M4"
+        | "minimax-plan/MiniMax-M4"
+        | "glm-5.4"
+        | "bailian/glm-5.4"
+        | "openrouter/anthropic/claude-fable-5.2"
         | "kimi-k3.1-pro-highspeed"
         | "k3.1-pro-highspeed"
         | "kimi-k3"
@@ -127,6 +137,19 @@ pub fn kimi_always_thinks(provider: &str, model: &str) -> bool {
         || (provider == "kimi-code" && is_kimi_code_max_model(model))
 }
 
+/// Routes that require reasoning even if a caller turns off the global switch.
+#[must_use]
+pub fn always_thinks(provider: &str, model: &str) -> bool {
+    kimi_always_thinks(provider, model)
+        || matches!(model, "MiniMax-M4" | "minimax-plan/MiniMax-M4" | "glm-5.4")
+        || matches!(
+            (provider, model),
+            ("openai", "gpt-6.3-astra")
+                | ("openrouter", "openrouter/anthropic/claude-fable-5.2")
+                | ("dashscope-token-plan", "bailian/glm-5.4")
+        )
+}
+
 /// Validate explicit options before reserving a physical call or opening HTTP.
 ///
 /// # Errors
@@ -156,7 +179,7 @@ pub fn validate_request_options(
         ));
     }
     if let Some(effort) = request.reasoning_effort {
-        if (!request.thinking.requires_support() && !kimi_always_thinks(provider, &request.model))
+        if (!request.thinking.requires_support() && !always_thinks(provider, &request.model))
             || request.summary_thinking.is_some()
         {
             return Err(reject("REASONING_OPTIONS_CONFLICT: explicit effort requires enabled thinking and cannot override independent summary settings".into()));

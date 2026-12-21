@@ -18,7 +18,7 @@ workspace = true
 # 见 zk-protocol model.rs 模块文档）不同而由本 crate 自持（见 src/model.rs）。
 zk-protocol = { version = "0.1.0", path = "../zk-protocol" }
 # SQLite 访问 + 内嵌迁移（版本联动裁定见根 Cargo.toml S5 注释）。
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["blob"] }
 refinery = { workspace = true }
 # 游标 Base64 与主键 UUID。
 base64 = { workspace = true }

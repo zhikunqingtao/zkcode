@@ -105,7 +105,7 @@ pub enum ContentBlock {
         input: serde_json::Value,
     },
     /// 工具结果块（Java `ContentBlock.ToolResultBlock`；WS 层将 `tool_use_id`/
-    /// `is_error` 重映射为 camelCase）。`metadata` 仅承载 `structuredResult`。
+    /// `is_error` 重映射为 camelCase）。`metadata` 承载结构化结果及引擎确认的取消状态。
     #[serde(rename_all = "camelCase")]
     ToolResult {
         /// 工具调用 ID。
@@ -143,6 +143,27 @@ pub enum ContentBlock {
     RedactedThinking,
 }
 
+/// Payload-free transport observations for one physical generation attempt.
+/// Times are monotonic offsets from HTTP dispatch, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmTransport {
+    /// Serialized body size, without headers.
+    pub request_bytes: i64,
+    /// Bytes consumed by the HTTP client. This does not prove delivery.
+    pub consumed_bytes: i64,
+    /// HTTP status, independent of any subsequent in-stream error.
+    pub http_status: Option<u16>,
+    /// Absent if response headers were never observed.
+    pub headers_ms: Option<i64>,
+    /// First nonempty generation body read, including heartbeats.
+    pub first_byte_ms: Option<i64>,
+    /// Number of nonempty generation body reads, independent of SSE framing.
+    pub body_reads: i64,
+    /// Time through termination, excluding admission and settlement.
+    pub elapsed_ms: i64,
+}
+
 /// Token 用量统计——字段名逐字对齐 `Usage.java` / 后端 `usageMap` 构造
 /// （`WebSocketController` L427-431、L1925-1929 双处一致）：
 /// `inputTokens` / `outputTokens` / `cacheReadInputTokens` /
@@ -158,6 +179,17 @@ pub struct Usage {
     pub cache_read_input_tokens: i64,
     /// 缓存创建 token 数（字段名与 `Usage.cacheCreationInputTokens` 逐字一致）。
     pub cache_creation_input_tokens: i64,
+    /// True only when the provider explicitly reported the read count, including zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_read_reported: bool,
+    /// Long-lived writes are a subset of cache creation, never additional input.
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub cache_long_write_tokens: i64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_tokens(value: &i64) -> bool {
+    *value == 0
 }
 
 impl Usage {
@@ -178,6 +210,10 @@ impl std::ops::Add for Usage {
             cache_read_input_tokens: self.cache_read_input_tokens + other.cache_read_input_tokens,
             cache_creation_input_tokens: self.cache_creation_input_tokens
                 + other.cache_creation_input_tokens,
+            cache_read_reported: (self.cache_read_reported || self.input_tokens == 0)
+                && (other.cache_read_reported || other.input_tokens == 0)
+                && (self.cache_read_reported || other.cache_read_reported),
+            cache_long_write_tokens: self.cache_long_write_tokens + other.cache_long_write_tokens,
         }
     }
 }

@@ -157,7 +157,7 @@ pub(super) async fn resolve_new_session_model(
     requested: Option<&str>,
 ) -> Result<String, ApiError> {
     match requested.map(str::trim).filter(|value| !value.is_empty()) {
-        None | Some("premium" | "default" | "inherit") => {
+        None | Some("default" | "inherit") => {
             Ok(super::config::load_user_config(state).await?.default_model)
         }
         explicit => resolve_model(state, explicit),
@@ -168,8 +168,8 @@ pub(super) fn resolve_model(state: &AppState, requested: Option<&str>) -> Result
     let providers = state.providers.load();
     let requested = requested.map(str::trim).filter(|model| !model.is_empty());
     let resolved = match requested {
-        None | Some("premium" | "default" | "inherit") => providers.effective_default_model(),
-        Some(model) => model,
+        None | Some("default" | "inherit") => providers.effective_default_model(),
+        Some(model) => providers.resolve_model_alias(model),
     };
     if !providers.supports_model(resolved) {
         return Err(ApiError::validation_with_code(
@@ -187,8 +187,12 @@ pub(crate) async fn recover_retired_session_model(
 ) -> Result<(), ApiError> {
     let replacement = {
         let providers = state.providers.load();
-        (!providers.supports_model(&detail.model))
-            .then(|| providers.effective_default_model().to_owned())
+        let resolved = providers.resolve_model_alias(&detail.model);
+        if providers.supports_model(resolved) {
+            (resolved != detail.model).then(|| resolved.to_owned())
+        } else {
+            Some(providers.effective_default_model().to_owned())
+        }
     };
     let Some(replacement) = replacement else {
         return Ok(());

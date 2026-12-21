@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Brain, Check, FileText, LayoutGrid, Loader2, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
-import { useMemoryStore, type MemoryEntry } from '@/store/memoryStore';
+import { generateUUID } from '@/utils/uuid';
+import { useMemoryStore, type MemoryDocument, type MemoryEntry } from '@/store/memoryStore';
 import { usePageExitGuard } from '@/hooks/usePageExitGuard';
+import { useSessionStore } from '@/store/sessionStore';
 import { useProjectStore } from '@/store/projectStore';
 import { MemoryEditorPanel } from './MemoryEditorPanel';
 
@@ -49,23 +51,64 @@ const DirtyPageExitGuard = () => {
 
 export function MemoryPage({ onClose }: MemoryPageProps) {
   const {
-    content, entries, updatedAt, size, maxSize,
-    loading, saving, loaded, error, conflict,
+    content, entries, revision, updatedAt, size, maxSize, scope, projectPath, setScope,
+    loading, saving, loaded, error, conflict, globalPreferencesEnabled,
     loadFile, saveRaw, saveEntries, setDirty,
   } = useMemoryStore();
   const projects = useProjectStore(s => s.projects);
-  const {scope, projectPath, setScope} = useMemoryStore();
+  const activePath = useSessionStore(s => s.sessionId ? s.workingDirectory : null);
+  const selectedPath = scope === 'project' ? projectPath : '';
+  const extraPaths = [...new Set([activePath, selectedPath])].filter(
+    (path): path is string => !!path && !projects.some(project => project.workspaceRoot === path),
+  );
   useEffect(() => { void useProjectStore.getState().loadProjects(); }, []);
   const [mode, setMode] = useState<ViewMode>('cards');
   const [editedEntries, setEditedEntries] = useState<MemoryEntry[]>(entries);
   const [rawContent, setRawContent] = useState(content);
   const [savedHint, setSavedHint] = useState(false);
 
-  useEffect(() => { void loadFile(); }, [loadFile]);
+  // The store may fetch a newer revision while this mounted editor still owns
+  // an older draft. Only its own acknowledged write can advance that draft.
+  const draftBase = useRef(revision);
+  const edits = useRef(0);
+  const synced = useRef(0);
+  const operation = useRef(0);
+  const accept = useCallback((snapshot: Pick<MemoryDocument, 'entries' | 'content' | 'revision'>) => {
+    draftBase.current = snapshot.revision;
+    synced.current = edits.current;
+    setEditedEntries(snapshot.entries);
+    setRawContent(snapshot.content);
+  }, []);
 
-  // 服务端数据变化（首次加载 / 冲突后刷新 / 保存后规范化）时同步本地编辑态
-  useEffect(() => { setEditedEntries(entries); }, [entries]);
-  useEffect(() => { setRawContent(content); }, [content]);
+  // Scope follows the bound workspace on open and on a session switch.
+  // Never redirect an in-progress edit to another project.
+  useLayoutEffect(() => {
+    const editor = operation;
+    const current = useMemoryStore.getState();
+    if (edits.current === synced.current && !current.saving
+        && (current.scope === 'project' ? current.projectPath : '') !== (activePath ?? '')) {
+      void setScope(activePath ? 'project' : 'global', activePath ?? '');
+    } else {
+      void loadFile();
+    }
+    return () => { editor.current++; };
+  }, [activePath, loadFile, setScope]);
+
+  // Switching scope is an explicit discard. A late response from another
+  // scope is invalidated independently by the store.
+  useLayoutEffect(() => {
+    operation.current++;
+    synced.current = edits.current;
+    setSavedHint(false);
+  }, [scope, projectPath]);
+  useLayoutEffect(() => {
+    if (synced.current === edits.current) accept({ content, entries, revision });
+  }, [content, entries, revision, accept, scope, projectPath]);
+
+  const markEdit = useCallback(() => {
+    edits.current++;
+    setSavedHint(false);
+  }, []);
 
   // dirty 派生：当前模式的本地编辑态与已保存态的差异，同步进 store 供全局读取
   const cardsDirty = useMemo(
@@ -74,7 +117,7 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
   );
   const rawDirty = rawContent !== content;
   const dirtyNow = mode === 'cards' ? cardsDirty : rawDirty;
-  useEffect(() => { setDirty(dirtyNow); }, [dirtyNow, setDirty]);
+  useEffect(() => { setDirty(dirtyNow); }, [dirtyNow, entries, content, setDirty]);
 
   // 保存成功提示（2 秒自动消失）
   useEffect(() => {
@@ -89,43 +132,66 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
   );
 
   const switchMode = useCallback((next: ViewMode) => {
-    if (next === mode || !confirmDiscard()) return;
-    // 丢弃本地未保存修改，回到已保存态
-    setEditedEntries(entries);
-    setRawContent(content);
+    if (saving || next === mode || !confirmDiscard()) return;
+    operation.current++;
+    accept({ entries, content, revision });
     setMode(next);
-  }, [mode, confirmDiscard, entries, content]);
+  }, [saving, mode, confirmDiscard, entries, content, revision, accept]);
 
   const handleClose = useCallback(() => {
     if (confirmDiscard()) onClose();
   }, [confirmDiscard, onClose]);
 
-  const handleRefresh = useCallback(() => {
-    if (confirmDiscard()) void loadFile();
-  }, [confirmDiscard, loadFile]);
+  const handleRefresh = useCallback(async () => {
+    if (useMemoryStore.getState().saving || useMemoryStore.getState().loading) return;
+    if ((dirtyNow || conflict) && !window.confirm('刷新将丢弃当前草稿，请先复制需要保留的内容。继续吗？')) return;
+    const version = edits.current;
+    const request = ++operation.current;
+    setSavedHint(false);
+    const snapshot = await loadFile();
+    if (snapshot && request === operation.current && version === edits.current) accept(snapshot);
+  }, [dirtyNow, conflict, loadFile, accept]);
 
   const handleSave = useCallback(async () => {
-    const ok = mode === 'cards' ? await saveEntries(editedEntries) : await saveRaw(rawContent);
-    if (ok) setSavedHint(true);
-  }, [mode, editedEntries, rawContent, saveEntries, saveRaw]);
+    if (useMemoryStore.getState().saving || useMemoryStore.getState().loading) return;
+    const version = edits.current;
+    const request = ++operation.current;
+    const base = {
+      revision: draftBase.current,
+      onSaved: (snapshot: MemoryDocument) => {
+        if (request !== operation.current) return;
+        draftBase.current = snapshot.revision;
+        if (version === edits.current) {
+          accept(snapshot);
+          setSavedHint(true);
+        }
+      },
+    };
+    if (mode === 'cards') await saveEntries(editedEntries, base);
+    else await saveRaw(rawContent, base);
+  }, [mode, editedEntries, rawContent, saveEntries, saveRaw, accept]);
 
   const updateEntry = useCallback((index: number, next: Partial<MemoryEntry>) => {
+    markEdit();
     setEditedEntries(prev => prev.map((entry, i) => (i === index ? { ...entry, ...next } : entry)));
-  }, []);
+  }, [markEdit]);
 
   const removeEntry = useCallback((index: number) => {
     if (!window.confirm('确定删除这条记忆吗？')) return;
+    markEdit();
     setEditedEntries(prev => prev.filter((_, i) => i !== index));
-  }, []);
+  }, [markEdit]);
 
   const addEntry = useCallback(() => {
+    markEdit();
     setEditedEntries(prev => [...prev, {
+      id: generateUUID(),
       source: 'USER',
       category: 'semantic',
       timestamp: new Date().toISOString(),
       content: '',
     }]);
-  }, []);
+  }, [markEdit]);
 
   const usageRatio = maxSize > 0 ? size / maxSize : 0;
   const nearLimit = usageRatio > 0.8;
@@ -152,7 +218,6 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
         <header className="flex items-center justify-between gap-2 border-b border-[var(--v2-border-hairline)] px-4 md:px-6 py-4">
           <div className="flex min-w-0 items-center gap-2">
             <Brain className="h-5 w-5 shrink-0 text-accent2-ink" aria-hidden="true" />
-            <select disabled={saving} aria-label="记忆范围" value={scope === 'global' ? 'global' : projectPath} onChange={event => { if (confirmDiscard()) void setScope(event.target.value === 'global' ? 'global' : 'project', event.target.value === 'global' ? '' : event.target.value); }} className="rounded-sm border border-hairline bg-surface2 p-2"><option value="global">全局记忆</option>{projects.map(project => <option key={project.id} value={project.workspaceRoot}>{project.name}（项目）</option>)}</select>
             <h2 className="text-[var(--v2-text-1)] text-xl font-semibold whitespace-nowrap">记忆</h2>
             <div className="ml-1 flex rounded-[10px] border border-[var(--v2-border-hairline)] bg-[var(--v2-bg-sunken)] p-0.5" role="tablist" aria-label="记忆视图模式">
               {MODE_OPTIONS.map(({ id, label, icon: Icon }) => (
@@ -160,6 +225,7 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
                   key={id}
                   role="tab"
                   aria-selected={mode === id}
+                  disabled={saving}
                   onClick={() => switchMode(id)}
                   className={`flex min-h-11 md:min-h-9 items-center gap-1 rounded-[8px] px-3 text-sm transition-colors
                     focus-visible:outline-hidden focus-visible:ring-[3px] focus-visible:ring-accent2-ring
@@ -197,12 +263,38 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
           </div>
         </header>
 
+        <section className="space-y-1 border-b border-hairline px-4 py-2 text-sm md:px-6" aria-label="记忆生效范围">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="memory-target">保存到</label>
+            <select id="memory-target" disabled={saving} aria-label="记忆范围" value={selectedPath || 'global'}
+              onChange={event => {
+                const path = event.target.value;
+                if (confirmDiscard()) void setScope(path === 'global' ? 'global' : 'project', path === 'global' ? '' : path);
+              }} className="min-w-0 max-w-full rounded-sm border border-hairline bg-surface2 p-2">
+              <option value="global">全局记忆</option>
+              {extraPaths.map(path => <option key={path} value={path}>{path}</option>)}
+              {projects.map(project => <option key={project.id} value={project.workspaceRoot}>{project.name}（项目）</option>)}
+            </select>
+            {selectedPath && <span className="break-all">{selectedPath}</span>}
+          </div>
+          <p className="break-all text-t2">当前会话工作目录　{activePath || '未绑定'}</p>
+          {selectedPath && activePath && selectedPath !== activePath &&
+            <p className="text-warnstrong dark:text-warn">正在编辑其他项目，保存仅写入上方所选目录的记忆。</p>}
+          <p className="text-t2">{scope === 'project'
+            ? '同一工作目录的会话按上下文预算自动选取项目记忆。'
+            : globalPreferencesEnabled === undefined ? '正在确认全局偏好设置。'
+              : globalPreferencesEnabled
+                ? '全局偏好已开启。允许使用记忆的持久主会话可自动参考用户保存的偏好，工具和自动生成的全局记录仅供查询。'
+                : '全局偏好自动引用已关闭。全局记录仅供查询。'}</p>
+        </section>
+
         {/* 冲突警示条 */}
         {conflict && (
           <div className="flex items-center justify-between gap-3 border-b border-warnsoft bg-warnsoft px-4 md:px-6 py-2.5 text-sm text-warnstrong dark:text-warn" role="alert">
             <span>内容已在别处被修改，请刷新后继续编辑</span>
             <button
               onClick={handleRefresh}
+              disabled={loading || saving}
               className="panel-control shrink-0 rounded-[8px] border border-current px-3 py-1.5 min-h-11 md:min-h-0 text-[13px] hover:opacity-80"
             >
               刷新
@@ -224,16 +316,18 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
               <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
               正在读取记忆文档…
             </div>
+          ) : !loaded ? (
+            <p className="py-8 text-center text-sm text-t2">未能读取记忆，请刷新后再编辑。</p>
           ) : mode === 'raw' ? (
             <div className="h-full">
-              <MemoryEditorPanel content={rawContent} onChange={setRawContent} disabled={saving} fileName={scope === 'global' ? '全局记忆文档' : '项目记忆文档'} dirty={rawDirty} />
+              <MemoryEditorPanel content={rawContent} onChange={value => { markEdit(); setRawContent(value); }} disabled={!loaded} fileName={scope === 'global' ? '全局记忆文档' : '项目记忆文档'} dirty={rawDirty} />
             </div>
           ) : editedEntries.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 py-16 text-center">
               <Brain className="h-10 w-10 text-[var(--v2-text-2)]" aria-hidden="true" />
               <p className="text-sm text-[var(--v2-text-2)]">暂无记忆，AI 会在对话中自动记录，你也可以手动添加</p>
               <button
-                disabled={saving}
+                disabled={!loaded}
                 onClick={addEntry}
                 className="panel-control inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border border-[var(--v2-border-hairline)] px-4 py-2 text-sm text-[var(--v2-text-1)] hover:bg-[var(--v2-bg-hover)]"
               >
@@ -243,15 +337,15 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
           ) : (
             <div className="space-y-3">
               {editedEntries.map((entry, index) => (
-                <article key={index} className="rounded-[14px] border border-[var(--v2-border-hairline)] bg-[var(--v2-bg-sunken)] p-4">
+                <article key={entry.id ?? index} className="rounded-[14px] border border-[var(--v2-border-hairline)] bg-[var(--v2-bg-sunken)] p-4">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className={`rounded-sm px-2 py-0.5 text-[13px] font-medium ${SOURCE_BADGE[entry.source] ?? SOURCE_BADGE.AUTO}`}>
-                      {entry.source}
+                      {{ USER: '用户保存', TOOL: '工具生成', AUTO: '自动生成' }[entry.source] ?? entry.source}
                     </span>
                     <span className="rounded-sm bg-[var(--v2-bg-hover)] px-2 py-0.5 text-[13px] text-[var(--v2-text-2)]">{entry.category}</span>
                     <time className="text-[13px] text-[var(--v2-text-2)]">{formatTime(entry.timestamp)}</time>
                     <button
-                      disabled={saving}
+                      disabled={!loaded}
                       onClick={() => removeEntry(index)}
                       className="dialog-control ml-auto rounded-[8px] p-2 max-md:min-h-11 max-md:min-w-11 text-[var(--v2-text-2)] hover:bg-errsoft hover:text-err"
                       aria-label={`删除记忆条目 ${index + 1}`}
@@ -261,7 +355,7 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
                     </button>
                   </div>
                   <textarea
-                    disabled={saving}
+                    disabled={!loaded}
                     ref={autoResize}
                     value={entry.content}
                     onChange={e => { updateEntry(index, { content: e.target.value }); autoResize(e.target); }}
@@ -273,7 +367,7 @@ export function MemoryPage({ onClose }: MemoryPageProps) {
                 </article>
               ))}
               <button
-                disabled={saving}
+                disabled={!loaded}
                 onClick={addEntry}
                 className="panel-control flex min-h-11 w-full items-center justify-center gap-2 rounded-[14px] border border-dashed border-[var(--v2-border-hairline)] py-3 text-sm text-[var(--v2-text-2)] hover:bg-[var(--v2-bg-hover)] hover:text-[var(--v2-text-1)]"
               >

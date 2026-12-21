@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { useMcpStore } from '@/store/mcpStore';
+import { afterEach, describe, expect, it } from 'vitest';
 import ToolCallBlock from './ToolCallBlock';
 
 describe('ToolCallBlock structured result renderer', () => {
@@ -89,5 +90,39 @@ describe('ToolCallBlock structured result renderer', () => {
         expect(screen.queryByRole('complementary', { name: 'Hook 展示备注' })).not.toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: 'Result' }));
         expect(screen.getByText('Original result')).toBeInTheDocument();
+    });
+});
+
+describe('MCP progress', () => {
+    afterEach(() => {
+        cleanup();
+        useMcpStore.setState({ inflightMcpCalls: new Map() });
+    });
+
+    it('follows the exact run and tool call even when collapsed, without exposing global interrupt as cancel', () => {
+        const event = { type: 'mcp_tool_progress' as const, runId: 'root', toolUseId: 'tool-1',
+            progressToken: 'token', serverName: 'search', toolName: 'query', message: 'remote-private-data',
+            progress: 1, total: 4, terminal: false };
+        const send = (data: Partial<typeof event>) => act(() => useMcpStore.getState().updateMcpProgress({ ...event, ...data }));
+        const props = { toolUseId: 'tool-1', expanded: false, toolCall: {
+            toolName: 'mcp__search__query', input: {}, status: 'running' as const,
+            runtimePartitionKey: 'sourceRun:root', startTime: Date.now(),
+        } };
+        const view = render(<ToolCallBlock {...props} />);
+        send({ progressToken: 'other-run', runId: 'other' });
+        send({ progressToken: 'other-tool', toolUseId: 'tool-2' });
+        expect(screen.queryByRole('progressbar')).toBeNull();
+        send({});
+        expect(screen.getByRole('progressbar')).toHaveAttribute('value', '25');
+        expect(screen.queryByText('remote-private-data')).toBeNull();
+        expect(useMcpStore.getState().inflightMcpCalls.get(event.progressToken)).not.toHaveProperty('message');
+        expect(screen.queryByRole('button', { name: '取消' })).toBeNull();
+        send({ total: 0 });
+        expect(screen.getByRole('progressbar')).not.toHaveAttribute('value');
+        send({ terminal: true });
+        expect(screen.queryByRole('progressbar')).toBeNull();
+        view.rerender(<ToolCallBlock {...props} toolCall={{ ...props.toolCall, status: 'completed' }} />);
+        send({});
+        expect(screen.queryByRole('progressbar')).toBeNull();
     });
 });

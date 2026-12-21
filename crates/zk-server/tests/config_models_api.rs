@@ -9,9 +9,69 @@ mod common;
 use axum::http::StatusCode;
 use serde_json::json;
 
-use common::{app, assert_same_shape, call, json_body, local_get, local_put, sample};
+use common::{app, assert_same_shape, call, json_body, local_get, local_post, local_put, sample};
 
 // ───── GET /api/models ─────
+
+#[tokio::test]
+async fn tier_aliases_survive_key_refresh_and_restart_without_persisting_a_tier_as_model() {
+    let state = zk_server::state::AppState::for_tests();
+    let mut router = zk_server::routes::build_router(state.clone());
+    let updates = json!({"defaultModel":"standard","modelAliases":{
+        "light":"dashscope/qwen4-max","standard":"glm-5.4","premium":"missing"
+    }});
+    let put = local_put("/api/config", Some(updates.to_string()));
+    assert_eq!(call(&mut router, put).await.0, StatusCode::OK);
+    let keys = json!({"keys":{"dashscope":"synthetic-dashscope","zhipu":"synthetic-zhipu"}});
+    let put = local_put("/api/llm-keys", Some(keys.to_string()));
+    assert_eq!(call(&mut router, put).await.0, StatusCode::OK);
+    let (status, _, body) = call(&mut router, local_get("/api/config")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["defaultModel"], "glm-5.4");
+    let (status, _, _) = call(&mut router, local_get("/api/models?modelId=light")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let restarted =
+        zk_server::state::AppState::new(state.db.clone(), zk_server::config::Config::test_config());
+    restarted.merge_db_llm_keys().await.unwrap();
+    let mut router = zk_server::routes::build_router(restarted.clone());
+    for (request, expected) in [
+        (json!({}), "glm-5.4"),
+        (json!({"model":"standard"}), "glm-5.4"),
+        (json!({"model":"light"}), "dashscope/qwen4-max"),
+        (json!({"model":"premium"}), "dashscope/qwen4-max"),
+    ] {
+        let (status, _, body) = call(
+            &mut router,
+            local_post("/api/sessions", Some(request.to_string())),
+        )
+        .await;
+        let result = json_body(&body);
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        assert_eq!(result["model"], expected);
+        let session = restarted
+            .db
+            .get_session(result["sessionId"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.model, expected);
+    }
+    let put = local_put(
+        "/api/config",
+        Some(json!({"modelAliases":{"standard":"dashscope/qwen4-max"}}).to_string()),
+    );
+    let (status, _, body) = call(&mut router, put).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json_body(&body)["config"]["defaultModel"],
+        "dashscope/qwen4-max"
+    );
+    assert_eq!(
+        restarted.providers.load().resolve_model_alias("standard"),
+        "dashscope/qwen4-max"
+    );
+}
 
 /// 形状逐键对齐样例；目录包含当前已验证模型且 defaultModel 可被目录选择。
 #[tokio::test]
@@ -31,29 +91,26 @@ async fn models_shape_matches_sample() {
             .collect()
     };
     let ids = ids(&body);
-    assert_eq!(ids.len(), 30);
+    assert_eq!(ids, zk_llm::declared_models());
+    assert_eq!(ids.len(), 20);
     assert_eq!(
         ids.iter().collect::<std::collections::HashSet<_>>().len(),
         ids.len(),
         "model ids stay unique"
     );
-    for expected in [
-        "qwen3.8-max-0902",
-        "deepseek-flash",
-        "deepseek-v4.1-flash",
-        "bailian/glm-5.3",
-        "openrouter/anthropic/claude-fable-5.1",
-        "deepseek-v4-pro-0813",
-        "deepseek-v4-flash-0731",
-        "deepseek-v4-flash-vision-exp",
-        "openai/gpt-5.6-sol",
-        "openai/gpt-6-astra",
+    assert_eq!(
+        &ids[..3],
+        ["deepseek-v4.1-flash", "bailian/glm-5.4", "qwen4-max"]
+    );
+    for retired in [
+        "qwen3.8-flash",
+        "MiniMax-M3",
+        "glm-5.3",
         "google/gemini-3.8-flash",
-        "x-ai/grok-4.6",
+        "openai/gpt-6-astra",
     ] {
-        assert!(ids.iter().any(|id| id == expected), "missing {expected}");
+        assert!(!ids.iter().any(|id| id == retired));
     }
-    assert!(!ids.iter().any(|id| id == "google/gemini-3.5-flash"));
     let max_images = |value: &serde_json::Value, id: &str| {
         value["models"]
             .as_array()
@@ -64,25 +121,25 @@ async fn models_shape_matches_sample() {
             .as_i64()
             .expect("maxImages integer")
     };
-    assert_eq!(max_images(&body, "qwen3.8-flash"), 20);
-    assert_eq!(max_images(&sample, "qwen3.8-flash"), 20);
+    assert_eq!(max_images(&body, "qwen4-max"), 4);
+    assert_eq!(max_images(&body, "anthropic/claude-fable-5.2"), 5);
     // 测试配置的默认模型（Config::test_config）。
-    assert_eq!(body["defaultModel"], "qwen3.8-max-0902");
+    assert_eq!(body["defaultModel"], "deepseek-v4.1-flash");
     assert!(
         ids.iter()
             .any(|id| id == body["defaultModel"].as_str().expect("default model"))
     );
-    let qwen_0902 = body["models"]
+    let qwen = body["models"]
         .as_array()
         .expect("models array")
         .iter()
-        .find(|model| model["id"] == "qwen3.8-max-0902")
-        .expect("qwen3.8-max-0902 model entry");
-    assert_eq!(qwen_0902["displayName"], "Qwen 3.8 Max 0902");
-    assert_eq!(qwen_0902["contextWindow"], 1_000_000);
-    assert_eq!(qwen_0902["maxOutputTokens"], 65_536);
-    assert_eq!(qwen_0902["supportsThinking"], true);
-    assert_eq!(qwen_0902["supportsImages"], true);
+        .find(|model| model["id"] == "dashscope/qwen4-max")
+        .expect("dashscope/qwen4-max model entry");
+    assert_eq!(qwen["displayName"], "Qwen 4 Max（DashScope）");
+    assert_eq!(qwen["contextWindow"], 1_000_000);
+    assert_eq!(qwen["maxOutputTokens"], 65_536);
+    assert_eq!(qwen["supportsThinking"], true);
+    assert_eq!(qwen["supportsImages"], true);
     // 每个条目 11 键齐全（assert_same_shape 只锁首元素，此处全量锁）。
     for model in body["models"].as_array().expect("array") {
         assert_eq!(model.as_object().expect("obj").len(), 11, "model: {model}");
@@ -130,7 +187,7 @@ async fn kimi_upgrade_catalog_exposes_both_new_routes() {
     }
 }
 
-/// 百炼版本和视觉实验版必须使用已登记的展示名与能力，不能退回动态兜底值。
+/// 百炼版本和直连版必须使用已登记的展示名与能力，不能退回动态兜底值。
 #[tokio::test]
 async fn models_expose_registered_deepseek_metadata() {
     let mut router = app();
@@ -138,13 +195,13 @@ async fn models_expose_registered_deepseek_metadata() {
     assert_eq!(status, StatusCode::OK);
     let body = json_body(&body);
 
-    for (id, display_name) in [
-        ("deepseek-v4-pro-0813", "DeepSeek V4 Pro 0813（百炼）"),
-        ("deepseek-v4-flash-0731", "DeepSeek V4 Flash 0731（百炼）"),
+    for (id, display_name, output) in [
         (
-            "deepseek-v4-flash-vision-exp",
-            "DeepSeek V4 Flash Vision Exp（旧版）",
+            "deepseek-v4.1-flash",
+            "DeepSeek V4.1 Flash（百炼）",
+            393_216,
         ),
+        ("deepseek-flash", "DeepSeek V4.1 Flash", 384_000),
     ] {
         let model = body["models"]
             .as_array()
@@ -154,7 +211,7 @@ async fn models_expose_registered_deepseek_metadata() {
             .expect("registered DeepSeek model");
         assert_eq!(model["displayName"], display_name);
         assert_eq!(model["contextWindow"], 1_000_000);
-        assert_eq!(model["maxOutputTokens"], 384_000);
+        assert_eq!(model["maxOutputTokens"], output);
         assert_eq!(model["supportsThinking"], true);
     }
 }
@@ -171,7 +228,7 @@ async fn models_known_model_id_passes() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         json_body(&body)["models"].as_array().expect("arr").len(),
-        30
+        20
     );
 }
 
@@ -200,7 +257,7 @@ async fn config_get_default_shape_matches_sample() {
     assert_same_shape(&sample("GET_api-config.json"), &body, "config");
     assert_eq!(body["authType"], "localhost");
     assert_eq!(body["theme"], "dark");
-    assert_eq!(body["defaultModel"], "qwen3.8-max-0902");
+    assert_eq!(body["defaultModel"], "deepseek-v4.1-flash");
     assert_eq!(body["autoCompactThreshold"], 80);
 }
 

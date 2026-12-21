@@ -5,6 +5,9 @@ import { McpCapabilityPanel } from './McpCapabilityPanel';
 import { PromptsTab } from './PromptsTab';
 import { ThemePicker } from '@/components/theme/ThemePicker';
 import { useSessionPermissionSelection } from '@/hooks/useSessionPermissionSelection';
+import { useSessionModelSelection } from '@/hooks/useSessionModelSelection';
+import { useModelStore } from '@/store/modelStore';
+import { useSessionStore } from '@/store/sessionStore';
 import { PERMISSION_MODES } from '@/types';
 
 /** 设置面板 Tab 类型 */
@@ -74,43 +77,33 @@ export function SettingsPanel() {
 
 /** 模型选择下拉框 */
 function ModelPicker() {
-  const [model, setModel] = useState('deepseek-v4.1-flash');
-  const models = [
-    { id: 'qwen3.8-max-0902', name: 'Qwen 3.8 Max 0902', description: '最强推理' },
-    { id: 'qwen3.8-max', name: 'Qwen 3.8 Max（百炼）', description: '百炼订阅' },
-    { id: 'qwen3.8-flash', name: 'Qwen 3.8 Flash（百炼）', description: '百炼订阅 · 快速多模态' },
-    { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash（百炼）', description: '默认模型 · 百炼订阅 · 多模态' },
-    { id: 'deepseek-flash', name: 'DeepSeek V4.1 Flash', description: '高性能 · 快速 · 原生多模态' },
-    { id: 'deepseek-v4-pro-0813', name: 'DeepSeek V4 Pro 0813（百炼）', description: '百炼深度推理' },
-    { id: 'deepseek-v4-flash-0731', name: 'DeepSeek V4 Flash 0731（百炼）', description: '百炼快速响应' },
-    { id: 'kimi-k3.1-pro-highspeed', name: 'Kimi K3.1 Pro Highspeed', description: '1M 上下文 · 最强推理' },
-    { id: 'k3.1-pro-highspeed', name: 'Kimi K3.1 Pro Highspeed（订阅）', description: '1M 上下文 · 最强推理' },
-    { id: 'kimi-for-coding', name: 'Kimi K2.8 Preview（订阅）', description: '1M 上下文 · 最强推理' },
-    { id: 'glm-5.3', name: 'GLM-5.3', description: '智谱最新' },
-    { id: 'bailian/glm-5.3', name: 'GLM-5.3（百炼）', description: '1M 上下文 · 最强推理' },
-    { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', description: '智谱多模态编程模型' },
-    { id: 'MiniMax-M3', name: 'MiniMax M3', description: '百万上下文' },
-    { id: 'anthropic/claude-fable-5.1', name: 'claude-fable-5.1', description: '1M上下文 · Mythos级' },
-    { id: 'openai/gpt-5.6-sol', name: 'OpenAI GPT-5.6 Sol', description: 'OpenAI 旗舰模型' },
-  ];
+  const { models, loading, error, fetchModels } = useModelStore();
+  const model = useSessionStore(state => state.model);
+  const { disabled, disabledReason, selectModel } = useSessionModelSelection();
 
   return (
     <div className="space-y-4">
       <h3 className=" text-base font-semibold">Model Selection</h3>
       <select
         aria-label="Model Selection"
-        value={model}
-        onChange={(e) => setModel(e.target.value)}
+        value={model ?? ''}
+        disabled={disabled}
+        title={disabledReason}
+        onChange={(e) => selectModel(e.target.value)}
         className="panel-control w-full p-2 border border-hairline rounded-xl bg-sunken2 shadow-well text-t1
                    transition-surface duration-fast
                    focus-visible:outline-hidden focus-visible:ring-[3px] focus-visible:ring-accent2-ring"
       >
+        {!models.some(m => m.id === model) && (
+          <option value={model ?? ''} disabled>{model || (loading ? '模型加载中…' : '请选择模型')}</option>
+        )}
         {models.map((m) => (
           <option key={m.id} value={m.id}>
-            {m.name} — {m.description}
+            {m.displayName}
           </option>
         ))}
       </select>
+      {error && !loading && <button type="button" onClick={() => void fetchModels()}>重新加载模型</button>}
     </div>
   );
 }

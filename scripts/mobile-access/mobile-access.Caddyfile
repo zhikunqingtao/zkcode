@@ -1,0 +1,87 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1
+	}
+	log default {
+		output discard
+	}
+}
+
+# The launcher supplies only validated decimal ports and a one-run hash.
+# The phone's localhost socket is forwarded over a user-managed encrypted link.
+http://:__ENTRY_PORT__ {
+	bind 127.0.0.1
+	route {
+		header {
+			X-Frame-Options DENY
+			Content-Security-Policy "frame-ancestors 'none'"
+			Referrer-Policy no-referrer
+			Cache-Control no-store
+			X-Content-Type-Options nosniff
+		}
+		@wrongHost expression `{http.request.hostport} != "127.0.0.1:5273"`
+		respond @wrongHost 403
+		@wrongOrigin {
+			header Origin *
+			expression `{http.request.header.Origin} != "http://127.0.0.1:5273"`
+		}
+		respond @wrongOrigin 403
+		@crossSite expression `{http.request.header.Sec-Fetch-Site} != "" && !({http.request.header.Sec-Fetch-Site} in ["same-origin", "none"])`
+		respond @crossSite 403
+
+		basic_auth argon2id zkcode-mobile {
+			mobile __HASH__
+		}
+
+		# GET navigations can omit Origin. Mutations and upgrades must match.
+		@missingOrigin expression `({http.request.method} != "GET" && {http.request.method} != "HEAD" || {http.request.uri.path} == "/ws" || {http.request.header.Upgrade} != "") && {http.request.header.Origin} != "http://127.0.0.1:5273"`
+		respond @missingOrigin 403
+		@badUpgrade expression `{http.request.header.Upgrade} != "" && {http.request.uri.path} != "/ws"`
+		respond @badUpgrade 403
+		@badWs expression `{http.request.uri.path} == "/ws" && ({http.request.uri.query} != "" || {http.request.method} != "GET" || !{http.request.header.Upgrade}.matches("(?i)^websocket$"))`
+		respond @badWs 403
+		@token query token=*
+		respond @token 403
+		@legacy query access_token=*
+		respond @legacy 403
+		@context header X-Mcp-Context-Token *
+		respond @context 403
+
+		# Restrict the proxy to chat and existing projects. Deny local secrets,
+		# pickers, admin and unrecognized API routes, including new families.
+		@desktop path /api/sessions/*/files/reveal /api/sessions/*/repl-service
+		respond @desktop 403
+		@readOnly {
+			path /api/config /api/config/project /api/projects /api/models /api/health /api/commands /api/skills /api/skills/detail/* /api/files/search /api/mcp/services /api/plugins /api/sessions/*/hooks /api/workbench/*
+			not method GET HEAD
+		}
+		respond @readOnly 403
+		@allowed path /ws /api/config /api/config/project /api/projects /api/models /api/health /api/commands /api/skills /api/skills/detail/* /api/files/search /api/mcp/services /api/plugins /api/sessions /api/sessions/* /api/session-merges/* /api/runs/* /api/usage/summary /api/interactions/* /api/attachments/* /api/workbench/* /api/memory/* /api/query /api/query/* /api/asr/* /api/tts/*
+		reverse_proxy @allowed http://127.0.0.1:__BACKEND_PORT__ {
+			# Never impersonate a local desktop request. Keep original Host and
+			# Origin and Caddy's own X-Forwarded-* headers. Never forward Basic.
+			header_up -Authorization
+			header_up -Proxy-Authorization
+			header_up -Cookie
+			header_up -Forwarded
+			header_up -X-Real-IP
+			header_down -Set-Cookie
+			header_down -WWW-Authenticate
+			flush_interval -1
+		}
+		@unsupported path /api /api/* /ws* /mcp* /metrics*
+		respond @unsupported 403
+		@notRead not method GET HEAD
+		respond @notRead 405
+
+		# Serve the production bundle only. No dev server or Python listener.
+		root * .
+		@asset path /assets/* /favicon.svg
+		file_server @asset
+		rewrite * /index.html
+		file_server
+	}
+}

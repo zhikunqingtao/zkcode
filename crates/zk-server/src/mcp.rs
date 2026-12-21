@@ -6,7 +6,7 @@
 //! | 端口 | 实现 | 语义来源（Java，只读对照） |
 //! |---|---|---|
 //! | [`zk_mcp::ApprovalPort`] | [`TrustFileApproval`] | `mcp/McpApprovalService.java`（144 行） |
-//! | [`zk_mcp::McpToolSink`] | [`RegistryToolSink`] | `tool/ToolRegistry` 的运行时 `registerTool` / 前缀摘除 |
+//! | [`zk_mcp::McpToolSink`] | [`RegistryToolSink`] | `tool/ToolRegistry` 按服务器原子更新目录 |
 //! | [`zk_mcp::McpHealthObserver`] | [`HubHealthObserver`] | `mcp/McpClientManager.broadcastHealthStatus` L738-764 |
 //! | [`zk_mcp::ProgressTracker`] | [`HubProgressTracker`] | `mcp/progress/McpProgressTracker.java`（110 行） |
 //!
@@ -313,14 +313,15 @@ impl RegistryToolSink {
 }
 
 impl McpToolSink for RegistryToolSink {
-    fn register_dynamic(&self, tool: Arc<dyn Tool>) {
-        self.tools.register_dynamic(tool);
-        crate::engine_bridge::refresh_tool_search_catalog(&self.tools);
-    }
-
-    fn unregister_by_prefix(&self, prefix: &str) {
-        self.tools.unregister_by_prefix(prefix);
-        crate::engine_bridge::refresh_tool_search_catalog(&self.tools);
+    fn replace_server_tools(&self, server_id: &str, tools: Vec<Arc<dyn Tool>>) -> bool {
+        let before = self.tools.generation();
+        if !self.tools.replace_mcp_server_tools(server_id, tools) {
+            return false;
+        }
+        if self.tools.generation() != before {
+            crate::engine_bridge::refresh_tool_search_catalog(&self.tools);
+        }
+        true
     }
 
     fn publish_server_tools(&self, server_id: &str, tools: Vec<zk_mcp::ToolDefinition>) {
@@ -829,7 +830,15 @@ mod tests {
             WsHub::new(crate::ws::WsConfig::default()),
         );
         let initial_generation = registry.generation();
-        sink.register_dynamic(Arc::new(crate::mcp::tests::support::NoopTool));
+        let connection = zk_mcp::McpServerConnection::new(stdio_config("weather", "unused"));
+        let tool = zk_mcp::McpToolAdapter::new(
+            "mcp__weather__forecast",
+            None,
+            None,
+            connection,
+            "forecast",
+        );
+        assert!(sink.replace_server_tools("weather", vec![Arc::new(tool)]));
         assert!(registry.generation() > initial_generation);
         assert!(registry.get("mcp__weather__forecast").is_some());
         assert!(registry.get("ToolSearch").is_some());
@@ -849,7 +858,7 @@ mod tests {
         assert!(!found.is_error, "{}", found.content);
         assert!(found.content.contains("mcp__weather__forecast"));
 
-        sink.unregister_by_prefix("mcp__weather__");
+        assert!(sink.replace_server_tools("weather", Vec::new()));
         assert!(registry.get("mcp__weather__forecast").is_none());
         assert!(!registry.is_binding_current(&binding));
         assert!(registry.get("ToolSearch").is_some());
@@ -981,36 +990,5 @@ mod tests {
         assert!(stamp.ends_with('Z'), "{stamp}");
         assert_eq!(stamp.len(), "2026-08-19T00:00:00.000000Z".len(), "{stamp}");
         let _ = std::fs::remove_file(approval.trust_file());
-    }
-
-    pub(super) mod support {
-        use futures::future::BoxFuture;
-        use zk_tools::{Tool, ToolContext, ToolOutput};
-
-        /// 名字带 MCP 前缀的桩工具（只为验证 sink 的写穿与前缀摘除）。
-        pub struct NoopTool;
-
-        #[allow(clippy::unnecessary_literal_bound)] // trait 签名固定为 &str，不能收窄成 &'static str
-        impl Tool for NoopTool {
-            fn name(&self) -> &str {
-                "mcp__weather__forecast"
-            }
-
-            fn description(&self) -> &str {
-                "stub"
-            }
-
-            fn parameters(&self) -> serde_json::Value {
-                serde_json::json!({ "type": "object", "properties": {} })
-            }
-
-            fn execute(
-                &self,
-                _input: serde_json::Value,
-                _ctx: ToolContext,
-            ) -> BoxFuture<'_, ToolOutput> {
-                Box::pin(futures::future::ready(ToolOutput::ok("stub")))
-            }
-        }
     }
 }

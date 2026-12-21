@@ -23,7 +23,7 @@ const MobilePromptBar: React.FC<MobilePromptBarProps> = ({ state: s, runActive, 
     const imageInputRef = useRef<HTMLInputElement>(null);
     const cameraInputRef = useRef<HTMLInputElement>(null);
     const hasAttachments = a.attachments.length > 0 || f.localFiles.length > 0;
-    const busy = disabled || compacting || s.isSubmitting || a.isUploadingPaste || f.fileReferenceBusy;
+    const busy = disabled || compacting || s.isSubmitting || a.isUploadingPaste || f.isPickingLocalFile;
     const attachmentDisabled = busy || runActive;
     const sendDisabled = busy || (!s.input.trim() && !hasAttachments);
     const pickImages = () => { imageInputRef.current?.click(); };
@@ -54,7 +54,7 @@ const MobilePromptBar: React.FC<MobilePromptBarProps> = ({ state: s, runActive, 
                     setLocalFiles={f.setLocalFiles} />}
             </div>
             <div data-testid="mobile-persistent-actions" className={`flex shrink-0 flex-wrap min-w-0 items-center px-2 py-1.5 ${runActive ? 'gap-0' : 'gap-1'}`}>
-                <button type="button" aria-label="文件引用" title="文件" disabled={attachmentDisabled} className={iconClass} onClick={pickFile}><Paperclip size={20} /></button>
+                <button type="button" aria-label="文件引用" title={f.fileReferenceTitle} disabled={attachmentDisabled || f.fileReferenceBusy} className={iconClass} onClick={pickFile}><Paperclip size={20} /></button>
                 <button type="button" aria-label="图片附件" title={a.imageCapabilityMessage} disabled={attachmentDisabled || a.imageCapability !== 'ready'} className={iconClass} onClick={pickImages}><ImagePlus size={20} /></button>
                 <button type="button" aria-label="拍照" title={a.imageCapabilityMessage} disabled={attachmentDisabled || a.imageCapability !== 'ready'} className={iconClass} onClick={() => cameraInputRef.current?.click()}><Camera size={20} /></button>
                 <button type="button" aria-label="命令" title="命令" disabled={busy} className="flex h-11 shrink-0 items-center gap-1 rounded-[10px] px-2 text-sm text-t2 hover:bg-hover2 focus-visible:ring-2 focus-visible:ring-accent2 disabled:opacity-50"

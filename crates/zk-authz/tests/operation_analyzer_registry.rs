@@ -273,6 +273,13 @@ fn bash_exact_identity_includes_background_execution_mode() {
     let first = analyze(&registry, &tool, &foreground, &context, &subject).expect("foreground");
     let second = analyze(&registry, &tool, &background, &context, &subject).expect("background");
     assert_ne!(first.operation_hash, second.operation_hash);
+    let mut service = background;
+    service["temporary_service"] = true.into();
+    let third = analyze(&registry, &tool, &service, &context, &subject).unwrap();
+    assert_ne!(second.operation_hash, third.operation_hash);
+    service["temporary_service"] = false.into();
+    let ordinary = analyze(&registry, &tool, &service, &context, &subject).unwrap();
+    assert_eq!(second.operation_hash, ordinary.operation_hash);
 }
 
 /// 旧源 `OperationAnalyzerRegistryTest.java:152-175`

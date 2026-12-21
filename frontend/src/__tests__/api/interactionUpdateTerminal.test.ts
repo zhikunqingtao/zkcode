@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { runtimeEnvelope } from '@/test/runtimeEnvelope';
+import { resolveToolCallState } from '@/components/message/toolCallState';
 import { bindSessionAndWait, dispatch, resetBoundSession } from '@/api/dispatch';
 import { useAppUiStore } from '@/store/appUiStore';
 import { useCostStore } from '@/store/costStore';
@@ -226,6 +227,36 @@ describe('interaction_updated / interaction_terminal dispatch', () => {
         expect(restored).toHaveLength(1);
         expect(restored[0]?.toolUseId).toBe('root-agent');
         expect(restored[0]?.runtimePartitionKey).toBe('sourceRun:root-run');
+    });
+
+    it('binds the persisted assistant segment when the invocation batch starts just after restore', async () => {
+        const sessionId = 'session-tools';
+        let payload!: BindPayload;
+        const bound = bindSessionAndWait(sessionId, value => { payload = value; });
+        const pair = (run: string) => [
+            { type: 'system', uuid: run + '-boundary', subtype: 'task_boundary', content: '',
+                metadata: { boundary_kind: 'run', task_id: run }, timestamp: 1 },
+            { type: 'assistant', uuid: run + '-call', timestamp: 1, stopReason: 'tool_use',
+                content: [{ type: 'tool_use', toolUseId: 'shared', toolName: 'Read', input: { path: run } }] },
+        ];
+        dispatch({
+            ...runtimeEnvelope(), type: 'session_restored', bindRequestId: payload.bindRequestId, protocolVersion: 4,
+            bindingEpoch: payload.bindingEpoch, messages: [...pair('old'), ...pair('live')],
+            metadata: { sessionId, model: 'model', permissionMode: 'DEFAULT', status: 'idle' },
+            runSnapshot: { id: 'live', status: 'running', verificationStatus: 'notRequested' },
+            snapshotEventSeq: 7, activeToolCalls: [],
+        } as never);
+        await expect(bound).resolves.toBe(true);
+        const actor = { sessionId, runId: 'live', sourceRunId: 'live', toolUseId: 'shared' };
+        dispatch({ ...runtimeEnvelope(actor), type: 'tool_use_start', toolUseId: 'shared', toolName: 'Read', input: {} });
+        dispatch({ ...runtimeEnvelope(actor), type: 'tool_result', toolUseId: 'shared', content: 'done', isError: false });
+        const messages = useMessageStore.getState().messages;
+        expect(messages).toHaveLength(4);
+        const old = messages[1];
+        if (old.type !== 'assistant' || old.content[0].type !== 'tool_use') throw new Error('expected tool');
+        expect(resolveToolCallState(old.content[0])).toMatchObject({ status: 'interrupted', result: undefined });
+        expect(messages[3]).toMatchObject({ uuid: 'live-call', content: [{ result: { content: 'done' } }] });
+        expect(useMessageStore.getState().streamingMessageId).toBeNull();
     });
 
     it('does not restore activeToolCalls when the run snapshot status is terminal', async () => {

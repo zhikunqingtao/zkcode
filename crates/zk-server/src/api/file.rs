@@ -1,4 +1,4 @@
-//! File 域 handler（旧 `FileController.java` 三端点 + 本地文件选择器；路由
+//! File 域 handler（旧 `FileController.java` 本地文件相关端点；路由
 //! 注册见 `routes`，服务层见 [`crate::file_access`] 与 [`crate::workspace`]）。
 //!
 //! # 端点对照
@@ -6,7 +6,8 @@
 //! | 方法 + 路径 | 旧 handler | 命中 |
 //! |---|---|---|
 //! | `GET /api/files/search` | `searchFiles` | 200 `[FileSearchResult]` |
-//! | `POST /api/files/pick` | 本地扩展 | 200 `{files:[{path,name,size}]}` / 204 |
+//! | `GET /api/files/reference-capability` | `referenceCapability` | 200 `native_path` 或 `unavailable` |
+//! | `POST /api/files/pick` | `pickLocalFile` | 200 `{files:[{path,name,size}]}` / 204 |
 //! | `GET /api/sessions/{sessionId}/files/preview` | `preview` | 200 文件流 |
 //! | `POST /api/sessions/{sessionId}/files/reveal` | `reveal` | 200 `RevealResult` / 403 空体 |
 //!
@@ -81,6 +82,42 @@ pub(crate) struct PickedLocalFile {
 pub(crate) struct PickLocalFilesResponse {
     /// 本次选中的文件（当前恒为一项）。
     files: Vec<PickedLocalFile>,
+}
+
+/// A hint for this caller. Picking still requires a separate explicit gesture.
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub(crate) enum FileReferenceCapability {
+    NativePath,
+    Unavailable { error: &'static str },
+}
+
+/// Reports local path availability without opening the chooser or listing any files.
+#[utoipa::path(
+    get,
+    path = "/api/files/reference-capability",
+    tag = "files",
+    responses((status = 200, body = FileReferenceCapability, description = "当前请求的本地文件引用能力"))
+)]
+pub(crate) async fn reference_capability(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let direct = peer.ip().is_loopback() && !crate::api::project::has_forwarding_headers(&headers);
+    let capability = if crate::workspace::native_picker_available(&state.config, direct) {
+        FileReferenceCapability::NativePath
+    } else {
+        let error = if !direct {
+            "引用本地文件路径需要在运行 zkcode 的电脑上直接访问，不能通过代理或远程连接。"
+        } else if !crate::workspace::local_desktop_access_allowed(&state.config, direct) {
+            "当前工作区策略未开放本地文件选择器，可用 @ 引用工作区内的文件。"
+        } else {
+            "当前系统不支持本地文件选择器，可用 @ 引用工作区内的文件。"
+        };
+        FileReferenceCapability::Unavailable { error }
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(capability))
 }
 
 /// `spawn_blocking` join 失败归一（对齐 `project` handler 的 500 语义）。

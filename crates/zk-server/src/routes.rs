@@ -243,6 +243,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/commands/{name}", get(command::get))
         // ── Run 域（Batch 2 Step 2-5，旧 RunController 3 读端点，不含 /cancel）──
         .route("/api/runs/session/{sessionId}", get(run::list_runs))
+        .route(
+            "/api/runs/session/{sessionId}/usage",
+            get(run::session_usage),
+        )
+        .route("/api/usage/summary", get(run::usage_summary))
         .route("/api/runs/{runId}", get(run::get_run))
         .route("/api/runs/{runId}/events", get(run::get_events))
         .route("/api/runs/{runId}/cancel", post(run::cancel_run))
@@ -288,7 +293,11 @@ pub fn build_router(state: AppState) -> Router {
             get(workbench::get_current_workbench),
         )
         .route("/api/verify/run-checks", post(verify::run_checks))
-        // ── File 域（旧 FileController 3 端点 + 本地文件选择器）──
+        // ── File 域（文件引用能力、原生选择器与会话文件）──
+        .route(
+            "/api/files/reference-capability",
+            get(file::reference_capability),
+        )
         .route("/api/files/pick", post(file::pick_local_file))
         .route("/api/files/search", get(file::search_files))
         .route("/api/sessions/{id}/files/preview", get(file::preview))
@@ -409,6 +418,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/analysis/cancel", post(code_analysis::cancel_analysis))
         .route("/api/admin/login", post(admin::login))
         .route("/api/admin/status", get(admin::status))
+        .route("/api/admin/usage/summary", get(run::admin_usage_summary))
         .route("/api/admin/logout", post(admin::logout))
         // ── Dialog 决策域（Batch 8B Step 8，旧 DialogController 2 端点）──
         .route(

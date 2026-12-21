@@ -16,6 +16,7 @@ pub(crate) struct ExecutionPreferencesPatch {
     pub revision: u64,
     pub effort: Option<String>,
     pub fast: Option<bool>,
+    pub timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -24,6 +25,7 @@ pub(crate) struct ExecutionPreferencesResponse {
     pub revision: u64,
     pub effort: String,
     pub fast: bool,
+    pub timeout_seconds: Option<u64>,
     pub effective_model: String,
     pub fast_available: bool,
     pub supported_efforts: Vec<String>,
@@ -115,12 +117,16 @@ fn resolve_with_fast(
         ConversationRunOptions {
             model_override: preferences.fast.then(|| effective_model.clone()),
             reasoning_effort: selected_effort,
+            deadline: preferences
+                .timeout_seconds
+                .map(std::time::Duration::from_secs),
             ..ConversationRunOptions::default()
         },
         ExecutionPreferencesResponse {
             revision: preferences.revision,
             effort: preferences.effort.clone().unwrap_or_else(|| "auto".into()),
             fast: preferences.fast,
+            timeout_seconds: preferences.timeout_seconds,
             effective_model,
             fast_available: fast_model.is_some(),
             supported_efforts,
@@ -148,6 +154,7 @@ pub(crate) async fn load_execution_preferences(
             revision: preferences.revision,
             effort: preferences.effort.unwrap_or_else(|| "auto".into()),
             fast: preferences.fast,
+            timeout_seconds: preferences.timeout_seconds,
             effective_model: session.model,
             fast_available: configured_fast(&providers).is_some(),
             supported_efforts: Vec::new(),
@@ -167,6 +174,16 @@ pub(crate) async fn update_execution_preferences(
         .await?
         .ok_or_else(|| ApiError::session_not_found(session_id))?;
     let mut preferences = state.db.session_execution_preferences(session_id).await?;
+    if let Some(seconds) = patch.timeout_seconds {
+        let ceiling = state.config.root_task_budget_policy.deadline.as_secs();
+        if seconds == 0 || seconds > ceiling {
+            return Err(ApiError::validation_with_code(
+                "SESSION_TIMEOUT_INVALID",
+                &format!("任务时限须在 1 到 {ceiling} 秒之间"),
+            ));
+        }
+        preferences.timeout_seconds = Some(seconds);
+    }
     if let Some(value) = patch.effort {
         preferences.effort = effort(&value)?.map(|level| level.as_str().to_owned());
     }
@@ -248,6 +265,7 @@ mod tests {
             revision: 0,
             effort: Some("low".into()),
             fast: true,
+            timeout_seconds: Some(60),
         };
         assert!(resolve_with_fast(&providers, "deepseek-v4-pro", &preferences, None).is_err());
         assert!(
@@ -269,6 +287,8 @@ mod tests {
         assert_eq!(options.model_override.as_deref(), Some("deepseek-flash"));
         assert_eq!(options.reasoning_effort, Some(ReasoningEffort::Low));
         assert_eq!(response.effective_model, "deepseek-flash");
+        assert_eq!(response.timeout_seconds, Some(60));
+        assert_eq!(options.deadline, Some(std::time::Duration::from_mins(1)));
         assert_eq!(providers.default_model(), "deepseek-v4-pro");
         let (options, _) = resolve_with_fast(
             &providers,

@@ -53,6 +53,48 @@ impl EvidenceOrigin {
     }
 }
 
+/// Checks with a known execution mechanism. Other evidence (including
+/// assertions and human notes) can still be reviewed as business evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerificationKind {
+    /// Controlled HTTP request.
+    Http,
+    /// Controlled browser action.
+    Browser,
+    /// Explicit engineering check in the authorized workspace.
+    Engineering,
+}
+
+impl VerificationKind {
+    /// Immutable bundle category used by producers.
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Http => "http_journey",
+            Self::Browser => "browser_journey",
+            Self::Engineering => "engineering_verification",
+        }
+    }
+
+    /// Only actual steps count. Screenshots and recordings are supplementary.
+    #[must_use]
+    pub const fn step(self) -> &'static str {
+        match self {
+            Self::Http => "http_journey_step",
+            Self::Browser => "browser_journey_step",
+            Self::Engineering => "engineering_check",
+        }
+    }
+
+    /// Look up the contract of a known verifier.
+    #[must_use]
+    pub fn from_kind(kind: &str) -> Option<Self> {
+        [Self::Http, Self::Browser, Self::Engineering]
+            .into_iter()
+            .find(|k| k.kind() == kind)
+    }
+}
+
 /// One ordered evidence item.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,6 +144,23 @@ pub struct EvidenceBundleRecord {
     pub items: Vec<EvidenceItemRecord>,
 }
 
+impl EvidenceBundleRecord {
+    /// Which explicit acceptance decision this effective verdict can support.
+    #[must_use]
+    pub fn supports_decision(&self, status: &str) -> bool {
+        match status {
+            "passed" => self.origin.can_verify() && self.verdict == "verified",
+            "failed" => self.origin.can_verify() && self.verdict == "failed",
+            "partial" => {
+                self.origin.can_verify()
+                    && matches!(self.verdict.as_str(), "inconclusive" | "unavailable")
+            }
+            "not_verified" => true,
+            _ => false,
+        }
+    }
+}
+
 /// One append-only change to the effective verdict of an immutable bundle.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,6 +186,41 @@ pub struct EvidenceVerdictEventRecord {
 }
 
 impl Db {
+    /// Resolve the sole failed journey for this invocation after its durable
+    /// projections have committed. Returns the bundle ID and commit timestamp
+    /// without materializing any tool output, step text, or attachment.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] for a failed database read.
+    pub async fn failed_journey_attention(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        invocation_id: &str,
+    ) -> Result<Option<(String, String)>, DbError> {
+        let session = session_id.to_owned();
+        let run = run_id.to_owned();
+        let invocation = invocation_id.to_owned();
+        self.with_reader(move |conn| {
+            let tx = conn.transaction()?;
+            let bundle: Option<String> = tx
+                .query_row(
+                    "SELECT MIN(bundle_id) FROM evidence_bundles
+                 WHERE run_id=?1 AND producer_invocation_id=?2 AND session_id=?3
+                 HAVING count(*)=1",
+                    [&run, &invocation, &session],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(bundle) = bundle else {
+                return Ok(None);
+            };
+            Ok(failed_journey_owner(&tx, &session, &bundle)?
+                .map(|(_, _, timestamp)| (bundle, timestamp)))
+        })
+        .await
+    }
+
     /// Insert one immutable bundle in a transaction.
     ///
     /// Retrying the exact same request is idempotent. Reusing a bundle id with
@@ -289,6 +383,38 @@ impl Db {
     }
 }
 
+/// Bind both the producer and the WS write to the same persistent root
+/// (Run, Task, postprocessing commit time). A newer verdict supersedes the
+/// original failure, and child evidence belongs to the internal transcript.
+pub(crate) fn failed_journey_owner(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    bundle_id: &str,
+) -> Result<Option<(String, String, String)>, DbError> {
+    conn.query_row(
+        "SELECT r.id,t.id,p.completed_at FROM evidence_bundles b
+         JOIN sessions s ON s.id=b.session_id
+         JOIN run_envelopes r ON r.id=b.run_id AND r.session_id=s.id
+         JOIN tasks t ON t.id=r.task_id AND t.session_id=s.id AND t.current_run_id=r.id
+         JOIN tool_invocations i ON i.invocation_id=b.producer_invocation_id
+              AND i.run_id=r.id AND i.task_id=t.id
+         JOIN tool_result_postprocessing p ON p.invocation_id=i.invocation_id
+              AND p.run_id=r.id AND p.task_id=t.id
+         WHERE b.bundle_id=?1 AND s.id=?2 AND s.kind='root' AND s.content_retention='persistent'
+           AND t.parent_task_id IS NULL AND t.root_task_id=t.id AND r.parent_run_id IS NULL
+           AND i.tool_name='VerifyJourney' AND i.status='succeeded' AND p.status='completed'
+           AND b.agent_id IS NULL AND b.origin='machine' AND b.verdict='failed'
+           AND b.kind IN ('browser_journey','http_journey')
+           AND json_extract(p.payload_json,'$.metadata.structuredResult.evidence.verdict')='failed'
+           AND json_extract(p.payload_json,'$.metadata.structuredResult.evidence.kind')=b.kind
+           AND NOT EXISTS(SELECT 1 FROM evidence_verdict_events WHERE bundle_id=b.bundle_id)",
+        [bundle_id, session_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub(crate) fn load_bundle(
     conn: &rusqlite::Connection,
     bundle_id: &str,
@@ -349,7 +475,7 @@ pub(crate) fn save_evidence_bundle_in_current_write(
             ],
         )?;
     }
-    project_machine_verification_in_current_write(conn, bundle)?;
+    project_machine_verification_in_current_write(conn, bundle, None)?;
     Ok(())
 }
 
@@ -530,12 +656,32 @@ pub(crate) fn append_evidence_verdict_event_in_current_write(
             &event.created_at,
         ],
     )?;
+    // A review supersedes the verdict only for criteria already explicitly bound.
+    // Unreviewed candidate matches must not gain acceptance by association.
+    conn.execute(
+        "UPDATE run_acceptance_criteria SET status=?1, updated_at=?2 \
+         WHERE evidence_bundle_id=?3 AND status<>'not_verified'",
+        rusqlite::params![
+            match verdict {
+                "verified" => "passed",
+                "failed" => "failed",
+                "stale" | "pending" => "not_verified",
+                _ => "partial",
+            },
+            created_at,
+            bundle_id
+        ],
+    )?;
+    if let Some(original) = load_bundle_base(conn, bundle_id)? {
+        project_machine_verification_in_current_write(conn, &original, Some(&event))?;
+    }
     Ok(event)
 }
 
 fn project_machine_verification_in_current_write(
     conn: &rusqlite::Connection,
     bundle: &EvidenceBundleRecord,
+    review: Option<&EvidenceVerdictEventRecord>,
 ) -> Result<(), DbError> {
     if bundle.origin != EvidenceOrigin::Machine
         || !matches!(bundle.verdict.as_str(), "verified" | "failed")
@@ -561,10 +707,11 @@ fn project_machine_verification_in_current_write(
         .ok_or_else(|| {
             DbError::Invalid("MACHINE_EVIDENCE_REQUIRES_SUCCEEDED_INVOCATION".to_owned())
         })?;
-    let (machine_count, failed_count, verified_count) = conn.query_row(
+    let (machine_count, failed_count, verified_count, stale_count) = conn.query_row(
         "SELECT COUNT(*), \
                 COALESCE(SUM(CASE WHEN effective_verdict='failed' THEN 1 ELSE 0 END),0), \
-                COALESCE(SUM(CASE WHEN effective_verdict='verified' THEN 1 ELSE 0 END),0) \
+                COALESCE(SUM(CASE WHEN effective_verdict='verified' THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN effective_verdict='stale' THEN 1 ELSE 0 END),0) \
          FROM ( \
              SELECT COALESCE((SELECT event.verdict FROM evidence_verdict_events event \
                               WHERE event.bundle_id=bundle.bundle_id \
@@ -578,11 +725,14 @@ fn project_machine_verification_in_current_write(
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         },
     )?;
     let status = if failed_count > 0 {
         "failed"
+    } else if stale_count > 0 {
+        "stale"
     } else if machine_count > 0 && verified_count == machine_count {
         "passed"
     } else {
@@ -596,8 +746,8 @@ fn project_machine_verification_in_current_write(
     )?;
     let task_count = conn.execute(
         "UPDATE tasks SET verification_status=?1,updated_at=?2,version=version+1 \
-         WHERE id=?3 AND verification_status<>?1",
-        rusqlite::params![status, &now, &task_id],
+         WHERE id=?3 AND current_run_id=?4 AND verification_status<>?1",
+        rusqlite::params![status, &now, &task_id, run_id],
     )?;
     if task_count == 0 {
         let task_exists = conn.query_row(
@@ -618,8 +768,8 @@ fn project_machine_verification_in_current_write(
         None,
         &serde_json::json!({
             "bundleId": bundle.bundle_id,
-            "origin": "machine",
-            "verdict": bundle.verdict,
+            "origin": review.map_or("machine", |r| r.origin.as_str()),
+            "verdict": review.map_or(&bundle.verdict, |r| &r.verdict),
             "verificationStatus": status,
         }),
     )?;
@@ -1299,73 +1449,42 @@ mod tests {
         .await
         .expect("run");
 
-        let passed_invocation =
-            seed_succeeded_verifier(&db, "evidence-projection-run", "verify-pass").await;
-        db.save_evidence_bundle(&machine_bundle(
-            &session.id,
-            "evidence-projection-run",
-            &passed_invocation,
-            "pass",
-            "verified",
-        ))
-        .await
-        .expect("passing evidence");
+        let run_id = "evidence-projection-run";
+        let assert_projection = async |expected: VerificationStatus| {
+            let task = db.find_runtime_task_by_id(run_id).await.unwrap().unwrap();
+            let run = db.find_run_by_id(run_id).await.unwrap().unwrap();
+            assert_eq!(task.verification_status, expected);
+            assert_eq!(run.verification_status, expected.as_db());
+        };
+        for (suffix, verdict, expected) in [
+            ("pass", "verified", VerificationStatus::Passed),
+            ("fail", "failed", VerificationStatus::Failed),
+            // A later pass cannot erase a different check's failure.
+            ("later-pass", "verified", VerificationStatus::Failed),
+        ] {
+            let invocation =
+                seed_succeeded_verifier(&db, run_id, &format!("verify-{suffix}")).await;
+            db.save_evidence_bundle(&machine_bundle(
+                &session.id,
+                run_id,
+                &invocation,
+                suffix,
+                verdict,
+            ))
+            .await
+            .unwrap();
+            assert_projection(expected).await;
+        }
+        db.update_evidence_verdict("machine-fail", "verified")
+            .await
+            .unwrap();
+        assert_projection(VerificationStatus::Passed).await;
         assert_eq!(
-            db.find_run_by_id("evidence-projection-run")
+            db.find_evidence_verdict_events("machine-fail")
                 .await
-                .expect("run query")
-                .expect("run")
-                .verification_status,
-            "passed"
-        );
-        assert_eq!(
-            db.find_runtime_task_by_id("evidence-projection-run")
-                .await
-                .expect("task query")
-                .expect("task")
-                .verification_status,
-            VerificationStatus::Passed
-        );
-
-        let failed_invocation =
-            seed_succeeded_verifier(&db, "evidence-projection-run", "verify-fail").await;
-        db.save_evidence_bundle(&machine_bundle(
-            &session.id,
-            "evidence-projection-run",
-            &failed_invocation,
-            "fail",
-            "failed",
-        ))
-        .await
-        .expect("failing evidence");
-        let later_pass =
-            seed_succeeded_verifier(&db, "evidence-projection-run", "verify-later-pass").await;
-        db.save_evidence_bundle(&machine_bundle(
-            &session.id,
-            "evidence-projection-run",
-            &later_pass,
-            "later-pass",
-            "verified",
-        ))
-        .await
-        .expect("later passing evidence");
-
-        assert_eq!(
-            db.find_run_by_id("evidence-projection-run")
-                .await
-                .expect("run query")
-                .expect("run")
-                .verification_status,
-            "failed",
-            "a later pass cannot erase an earlier effective machine failure"
-        );
-        assert_eq!(
-            db.find_runtime_task_by_id("evidence-projection-run")
-                .await
-                .expect("task query")
-                .expect("task")
-                .verification_status,
-            VerificationStatus::Failed
+                .unwrap()[0]
+                .version,
+            1
         );
     }
 

@@ -30,28 +30,31 @@
 //!
 //! 旧 `enabled = tool.isEnabled()`，再被会话级覆盖顶掉。Rust 侧 feature flag
 //! 门控发生在**注册期**（`build_tool_registry`：flag 关 → 工具不注册 → 目录
-//! 不可见），故凡出现在注册表里的工具全局启用位恒 `true`；会话级覆盖语义与
-//! 旧端完全一致。
+//! 不可见），故凡出现在注册表里的工具全局启用位恒 `true`。每次查询都读取
+//! 同会话禁用名单的一个快照，与引擎使用同一份策略。启用不会额外授予权限。
 
 use std::collections::HashMap;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
+use zk_engine::run_tool_scopes::SessionToolPolicy as _;
 
 use crate::error::ApiError;
+use crate::session_access::check_session_assertion;
 use crate::state::AppState;
 use crate::tool_catalog::{group_of, permission_level_of};
 
-/// 工具全局启用位——Rust 侧「注册即启用」（见模块文档 `enabled` 两级语义）。
-const REGISTERED_TOOL_ENABLED: bool = true;
-
 /// 列表响应体（旧 `record ToolListResponse(List<ToolInfo> tools)`）。
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ToolListResponse {
     /// 工具清单（注册表 `BTreeMap` 故恒为工具名字典序）。
     tools: Vec<ToolInfo>,
+    /// Deployment readiness only. Session toggles and permissions can narrow it.
+    shared_workspace: &'static str,
 }
 
 /// 列表项（旧 `record ToolInfo(name, description, category, permissionLevel,
@@ -137,6 +140,23 @@ async fn contextual_catalog(
     Ok(view.filter_tools(state.tools()))
 }
 
+/// A slash command always has a bound session. Unlike the pre-session settings
+/// API, never fall back to the global catalog if that session disappeared.
+pub(crate) async fn enabled_tool_descriptions(
+    state: &AppState,
+    session: &str,
+) -> Result<Vec<(String, String)>, ApiError> {
+    let view = state.skill_catalog.view(Some(session), None).await?;
+    let registry = view.filter_tools(state.tools());
+    let disabled = state.tool_session_state.disabled_tools(session);
+    Ok(registry
+        .specs()
+        .into_iter()
+        .filter(|spec| !disabled.contains(&spec.name))
+        .map(|spec| (spec.name, spec.description))
+        .collect())
+}
+
 /// `GET /api/tools`——全部已注册工具（含会话级启用位覆盖）。
 ///
 /// `toolName` 参数只做存在性校验、**不筛选**返回列表（旧 L34-39 语义，见
@@ -155,10 +175,12 @@ async fn contextual_catalog(
     )
 )]
 pub(crate) async fn list_tools(
+    headers: HeaderMap,
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<ToolListResponse>, ApiError> {
     let session_id = non_blank(query.get("sessionId").map(String::as_str));
+    check_session_assertion(&state, &headers, session_id).await?;
     let registry = contextual_catalog(&state, session_id).await?;
     // 旧 L34-39：单个工具查询时先验证存在性（校验完毕仍返回全量列表）。
     if let Some(tool_name) = non_blank(query.get("toolName").map(String::as_str))
@@ -166,14 +188,15 @@ pub(crate) async fn list_tools(
     {
         return Err(tool_not_found(tool_name));
     }
+    let disabled = session_id
+        .map(|session| state.tool_session_state.disabled_tools(session))
+        .unwrap_or_default();
     let tools = registry
         .specs()
         .into_iter()
         .map(|spec| {
             // 旧 L42-47：全局启用位 → 会话级覆盖顶掉。
-            let enabled = session_id
-                .and_then(|session| state.tool_session_state.tool_state(session, &spec.name))
-                .unwrap_or(REGISTERED_TOOL_ENABLED);
+            let enabled = !disabled.contains(&spec.name);
             ToolInfo {
                 category: group_of(&spec.name),
                 permission_level: permission_level_of(&spec.name),
@@ -183,7 +206,17 @@ pub(crate) async fn list_tools(
             }
         })
         .collect();
-    Ok(Json(ToolListResponse { tools }))
+    let shared_workspace = state.shared_workspace_blocker().unwrap_or_else(|| {
+        if state.startup_epoch() > 0 && state.task_runtime.accepts_new_execution() {
+            "READY"
+        } else {
+            "TASK_RUNTIME_UNAVAILABLE"
+        }
+    });
+    Ok(Json(ToolListResponse {
+        tools,
+        shared_workspace,
+    }))
 }
 
 /// `GET /api/tools/{toolName}`——工具详情（含入参 Schema）。
@@ -202,15 +235,14 @@ pub(crate) async fn list_tools(
     )
 )]
 pub(crate) async fn get_tool_detail(
+    headers: HeaderMap,
     State(state): State<AppState>,
     AxumPath(tool_name): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<ToolDetail>, ApiError> {
-    let registry = contextual_catalog(
-        &state,
-        non_blank(query.get("sessionId").map(String::as_str)),
-    )
-    .await?;
+    let session_id = non_blank(query.get("sessionId").map(String::as_str));
+    check_session_assertion(&state, &headers, session_id).await?;
+    let registry = contextual_catalog(&state, session_id).await?;
     let tool = registry
         .get(&tool_name)
         .ok_or_else(|| ApiError::validation(format!("Unknown tool: {tool_name}")))?;
@@ -228,6 +260,8 @@ pub(crate) async fn get_tool_detail(
 ///
 /// 存在性校验走 `findByNameOptional` → 404 `TOOL_NOT_FOUND`；`sessionId`
 /// 空白时**不落状态**但仍回 200（旧 L82-84 语义）。
+/// 会话开关用于后续新建的根 Run 及继承其工具范围的子任务，不撤销在途运行。
+/// 打开开关仅解除这一项禁用，仍受其他工具范围和执行授权限制。
 #[utoipa::path(
     patch,
     path = "/api/tools/{toolName}",
@@ -240,6 +274,7 @@ pub(crate) async fn get_tool_detail(
     )
 )]
 pub(crate) async fn toggle_tool(
+    headers: HeaderMap,
     State(state): State<AppState>,
     AxumPath(tool_name): AxumPath<String>,
     body: Bytes,
@@ -251,6 +286,7 @@ pub(crate) async fn toggle_tool(
     }
     let request = serde_json::from_slice::<ToggleToolRequest>(&body)
         .map_err(|_| ApiError::invalid_request_body())?;
+    check_session_assertion(&state, &headers, non_blank(request.session_id.as_deref())).await?;
     // 旧 L76-79：先验证工具存在性（先于状态写入）。
     let registry = contextual_catalog(&state, non_blank(request.session_id.as_deref())).await?;
     if registry.get(&tool_name).is_none() {

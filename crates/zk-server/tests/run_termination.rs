@@ -463,3 +463,93 @@ async fn cancellation_write_failure_still_stops_run_and_reconciles_interactions(
         "only the execution owner may confirm cleanup and publish its immutable result"
     );
 }
+
+#[tokio::test]
+async fn ephemeral_cancellation_closes_permission_and_question_before_terminal_commit() {
+    for (cause, detail, result, code) in [
+        ("timeout", "TASK_DEADLINE", ResultStatus::Error, "TIMEOUT"),
+        (
+            "userCancelled",
+            "stop now",
+            ResultStatus::Cancelled,
+            "USER_CANCELLED",
+        ),
+    ] {
+        let db = Db::open_in_memory().unwrap();
+        let (session, _lease) = db
+            .create_ephemeral_session("known", "/tmp", "DEFAULT")
+            .await
+            .unwrap();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        db.start_run(&run_id, &session, None, Some("main"), "known")
+            .await
+            .unwrap();
+        let tasks = Arc::new(TaskRuntime::new(db.clone(), Arc::new(NoopMessageSink)));
+        let cancel = CancellationToken::new();
+        let execution = tasks
+            .attach_existing_execution(&session, &run_id, &run_id, cancel.clone())
+            .await
+            .unwrap();
+        let (interactions, terminations) =
+            assemble_with_runtime(db.clone(), Arc::new(NoopInteractionPublisher), &tasks);
+        let fixture = Fixture {
+            db,
+            tasks,
+            interactions,
+            terminations,
+            run_id,
+            cancel,
+            _execution: execution,
+        };
+        let mut requests = Vec::new();
+        for (key, kind) in [
+            ("permission", InteractionType::Permission),
+            ("question", InteractionType::Elicitation),
+        ] {
+            let mut spec = elicitation(&fixture.run_id, key);
+            spec.session_id = session.clone();
+            spec.kind = kind;
+            requests.push(fixture.interactions.create(spec).await.unwrap());
+        }
+        fixture
+            .terminations
+            .terminate(&fixture.run_id, cause, Some(detail))
+            .await
+            .unwrap();
+        assert_cancelling(&fixture, cause).await;
+        for request in requests {
+            assert_eq!(
+                find(&fixture.interactions, &request.interaction_id)
+                    .await
+                    .status,
+                InteractionStatus::Cancelled
+            );
+        }
+        assert_eq!(fixture.interactions.available_permits(), MAX_WAITING);
+        commit_execution_result(
+            &fixture,
+            result,
+            "ephemeral cancellation summary",
+            Some(code),
+            CleanupStatus::Confirmed,
+        )
+        .await;
+        let run = fixture
+            .db
+            .find_run_by_id(&fixture.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.exit_reason.as_deref(), Some(cause));
+        assert!(
+            fixture
+                .db
+                .find_runtime_task_by_id(&fixture.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+    }
+}

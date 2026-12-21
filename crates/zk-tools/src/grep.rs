@@ -11,19 +11,20 @@
 //!   `regex` + [`ignore`] 遍历——去掉对外部二进制的运行时依赖，也免去 shell
 //!   注入面；`--hidden` 语义保留（隐藏文件参与搜索）、`.gitignore` 语义
 //!   保留（rg 默认行为），VCS 元目录排除；
-//! - 旧 `type` 直接透传 rg 的类型库，本实现内置常用类型 → 扩展名映射表，
+//! - 沿用 `ignore` 的文件类型定义和 glob 规则，保留目录忽略与受保护路径过滤。
 //!   未识别的 `type` 退化为「按该扩展名过滤」；
 //! - `content` 模式输出格式对齐 rg：命中行 `path:line:text`、上下文行
 //!   `path-line-text`。
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use futures::future::BoxFuture;
+use ignore::overrides::{Override, OverrideBuilder};
+use ignore::types::{Types, TypesBuilder};
 use serde_json::json;
 
-use crate::input::{
-    RESULTS_TRUNCATED, bool_or, failure, optional_str, required_str, resolve_path, truncate_chars,
-};
+use crate::input::{RESULTS_TRUNCATED, bool_or, failure, optional_str, required_str, resolve_path};
 use crate::tool::{Tool, ToolContext, ToolOutput};
 
 /// 默认输出行上限（旧 `DEFAULT_HEAD_LIMIT = 250` 逐字对照）。
@@ -37,23 +38,6 @@ pub const MAX_GREP_OUTPUT_LINES: usize = 10_000;
 
 /// 单文件读取上限（超限跳过，避免把巨型文件读进内存）。
 const MAX_GREP_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
-/// VCS 元目录（同 `Glob` 的 `VCS_EXCLUDE`）。
-const VCS_EXCLUDE: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
-
-/// 内置 `type` → 扩展名映射（未命中时退化为按 `type` 自身当扩展名）。
-const TYPE_EXTENSIONS: [(&str, &[&str]); 10] = [
-    ("rust", &["rs"]),
-    ("js", &["js", "jsx", "mjs", "cjs"]),
-    ("ts", &["ts", "tsx"]),
-    ("py", &["py", "pyi"]),
-    ("java", &["java"]),
-    ("go", &["go"]),
-    ("md", &["md", "markdown"]),
-    ("json", &["json"]),
-    ("toml", &["toml"]),
-    ("yaml", &["yaml", "yml"]),
-];
 
 /// 输出模式（旧 `output_mode` 三态）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,12 +62,9 @@ struct Options {
     before: usize,
     /// 命中行后置上下文行数（旧 `-A` / `-C`）。
     after: usize,
-    /// 文件名包含模式（旧 `glob` / `include` 同义）。
-    include: Option<globset::GlobMatcher>,
-    /// 文件名排除模式（旧 `exclude`）。
-    exclude: Option<globset::GlobMatcher>,
-    /// 扩展名白名单（旧 `type`）。
-    extensions: Option<Vec<String>>,
+    /// Match globs relative to the search root, independent of the display path.
+    globs: Override,
+    types: Types,
 }
 
 /// 内容正则搜索工具（名 `Grep`）。
@@ -91,6 +72,10 @@ struct Options {
 pub struct GrepTool;
 
 impl Tool for GrepTool {
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Independent
+    }
+
     fn name(&self) -> &'static str {
         "Grep"
     }
@@ -139,37 +124,52 @@ impl Tool for GrepTool {
 
 /// 执行主体（选项解析 → 目标体检 → `spawn_blocking` 搜索 → 结果组装）。
 async fn run(input: serde_json::Value, ctx: ToolContext) -> ToolOutput {
-    let options = match parse(&input) {
-        Ok(options) => options,
-        Err(output) => return output,
-    };
     let root = match optional_str(&input, "path") {
         Some(raw) => resolve_path(raw, &ctx),
         None => ctx.working_dir().to_path_buf(),
     };
+    let options = match parse(&input, &root) {
+        Ok(options) => options,
+        Err(output) => return output,
+    };
+    let workspace = ctx.working_dir().to_path_buf();
     let display = root.display().to_string();
-    if tokio::fs::metadata(&root).await.is_err() {
+    let Ok(meta) = tokio::fs::metadata(&root).await else {
         return failure(
             "GREP_PATH_NOT_FOUND",
             format!("Path does not exist: {display}"),
         );
-    }
-    let (head_limit, offset) = match paging(&input) {
+    };
+    let (head_limit, offset, paging_enabled) = match paging(&input) {
         Ok(paging) => paging,
         Err(output) => return output,
     };
-    let target = root.clone();
-    let Ok(found) = tokio::task::spawn_blocking(move || search(&target, &options)).await else {
+    let Ok(found) = tokio::task::spawn_blocking(move || {
+        search(&root, &workspace, &options, offset, head_limit)
+    })
+    .await
+    else {
         return failure(
             "GREP_SEARCH_FAILED",
             format!("{display}: search task failed"),
         );
     };
-    finish(found, offset, head_limit)
+    if found.lines == 0 && meta.is_file() {
+        if found.skipped_large > 0 {
+            return failure(
+                "GREP_FILE_TOO_LARGE",
+                "File exceeds the Grep limit of 8 MiB. Use Read with offset and limit.",
+            );
+        }
+        if found.unreadable > 0 {
+            return failure("GREP_SEARCH_FAILED", "Could not read the requested file.");
+        }
+    }
+    finish(found, offset, paging_enabled)
 }
 
 /// 入参 → [`Options`]（正则编译失败 → `GREP_PATTERN_INVALID`）。
-fn parse(input: &serde_json::Value) -> Result<Options, ToolOutput> {
+fn parse(input: &serde_json::Value, root: &Path) -> Result<Options, ToolOutput> {
     let pattern = required_str(input, "pattern")?;
     let multiline = bool_or(input, "multiline", false);
     let regex = regex::RegexBuilder::new(pattern)
@@ -210,11 +210,10 @@ fn parse(input: &serde_json::Value) -> Result<Options, ToolOutput> {
         mode,
         before,
         after,
-        include: compile_glob(
-            optional_str(input, "glob").or_else(|| optional_str(input, "include")),
-        )?,
-        exclude: compile_glob(optional_str(input, "exclude"))?,
-        extensions: optional_str(input, "type").map(extensions_for),
+        globs: compile_globs(input, root)
+            .map_err(|e| failure("GREP_GLOB_INVALID", e.to_string()))?,
+        types: file_types(optional_str(input, "type"))
+            .map_err(|e| failure("GREP_TYPE_INVALID", e.to_string()))?,
     })
 }
 
@@ -253,14 +252,14 @@ fn context_lines(
     })
 }
 
-fn paging(input: &serde_json::Value) -> Result<(usize, usize), ToolOutput> {
+fn paging(input: &serde_json::Value) -> Result<(usize, usize, bool), ToolOutput> {
     let head = exact_i32(
         input,
         "head_limit",
         i32::try_from(DEFAULT_GREP_HEAD_LIMIT).unwrap_or(250),
     )?;
     if head <= 0 {
-        return Ok((MAX_GREP_OUTPUT_LINES, 0));
+        return Ok((MAX_GREP_OUTPUT_LINES, 0, false));
     }
     let offset = exact_i32(input, "offset", 0)?;
     if offset < 0 || i64::from(offset) + i64::from(head) + 1 > i64::from(i32::MAX) {
@@ -274,249 +273,292 @@ fn paging(input: &serde_json::Value) -> Result<(usize, usize), ToolOutput> {
             .unwrap_or(MAX_GREP_OUTPUT_LINES)
             .min(MAX_GREP_OUTPUT_LINES),
         usize::try_from(offset).unwrap_or(0),
+        true,
     ))
 }
 
-fn protected_descendant(name: &str, directory: bool) -> bool {
-    use zk_core::protected_paths::{DANGEROUS_DIRECTORIES, DANGEROUS_FILES};
-    if directory {
-        DANGEROUS_DIRECTORIES
-            .iter()
-            .any(|entry| name.eq_ignore_ascii_case(entry))
-    } else {
-        name.to_ascii_lowercase().starts_with(".env")
-            || DANGEROUS_FILES
-                .iter()
-                .any(|entry| name.eq_ignore_ascii_case(entry))
+/// Preserve the source tool's ordered rg --glob arguments, including !pattern.
+fn compile_globs(input: &serde_json::Value, root: &Path) -> Result<Override, ignore::Error> {
+    let mut builder = OverrideBuilder::new(root);
+    for key in ["glob", "include"] {
+        if let Some(pattern) = optional_str(input, key) {
+            builder.add(pattern)?;
+        }
     }
+    if let Some(exclude) = optional_str(input, "exclude") {
+        builder.add(&format!("!{exclude}"))?;
+    }
+    builder.build()
 }
 
-/// 编译可选 glob（失败 → `GREP_GLOB_INVALID`）。
-fn compile_glob(pattern: Option<&str>) -> Result<Option<globset::GlobMatcher>, ToolOutput> {
-    let Some(pattern) = pattern else {
-        return Ok(None);
+fn file_types(name: Option<&str>) -> Result<Types, ignore::Error> {
+    let Some(name) = name else {
+        return Ok(Types::empty());
     };
-    globset::Glob::new(pattern)
-        .map(|glob| Some(glob.compile_matcher()))
-        .map_err(|error| failure("GREP_GLOB_INVALID", format!("{pattern}: {error}")))
-}
-
-/// `type` → 扩展名集合（未识别时以 `type` 自身当扩展名）。
-fn extensions_for(name: &str) -> Vec<String> {
-    TYPE_EXTENSIONS
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map_or_else(
-            || vec![name.to_owned()],
-            |(_, extensions)| extensions.iter().map(|ext| (*ext).to_owned()).collect(),
-        )
-}
-
-/// 结果组装（offset / `head_limit` 裁剪 + 字符上限截断 + 元数据）。
-fn finish(found: Found, offset: usize, head_limit: usize) -> ToolOutput {
-    if found.lines.is_empty() {
-        let mut output = ToolOutput::ok("No matches found".to_owned());
-        output.metadata = Some(json!({
-            "structuredResult": { "numLines": 0, "numFiles": 0, "truncated": false }
-        }));
-        return output;
+    match TypesBuilder::new().add_defaults().select(name).build() {
+        Err(ignore::Error::UnrecognizedFileType(_)) => {
+            let mut fallback = TypesBuilder::new();
+            fallback.add("extension", &format!("*.{}", globset::escape(name)))?;
+            fallback.select("extension").build()
+        }
+        result => result,
     }
-    let total = found.lines.len();
-    let window: Vec<String> = found
-        .lines
-        .into_iter()
-        .skip(offset)
-        .take(head_limit)
-        .collect();
-    let line_truncated = offset + window.len() < total;
-    let (body, char_truncated) = truncate_chars(window.join("\n"), MAX_GREP_RESULT_CHARS);
-    let truncated = found.truncated || line_truncated || char_truncated;
-    let mut content = body;
-    if truncated {
-        content.push_str(RESULTS_TRUNCATED);
+}
+
+/// Only the requested page occupies the output budget or contributes file
+/// references to a later context reload. Skip before rendering, even past 10k.
+#[derive(Default)]
+struct Found {
+    skip: usize,
+    limit: usize,
+    lines: usize,
+    files: usize,
+    key_files: Vec<String>,
+    body: String,
+    chars: usize,
+    truncated: bool,
+    skipped_large: usize,
+    unreadable: usize,
+}
+
+impl Found {
+    fn push(&mut self, line: impl FnOnce() -> String) {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return;
+        }
+        if self.lines >= self.limit {
+            self.truncated = true;
+            return;
+        }
+        let line = line();
+        let needed = line.chars().count() + usize::from(self.lines > 0);
+        if self.chars + needed > MAX_GREP_RESULT_CHARS {
+            self.truncated = true;
+            // Keep the next page aligned to whole lines. A single oversized
+            // record still needs a bounded preview that advances the cursor.
+            if self.lines == 0 {
+                self.body.extend(line.chars().take(MAX_GREP_RESULT_CHARS));
+                self.lines = 1;
+            }
+            return;
+        }
+        if self.lines > 0 {
+            self.body.push('\n');
+        }
+        self.body.push_str(&line);
+        self.lines += 1;
+        self.chars += needed;
+    }
+}
+
+fn finish(found: Found, offset: usize, paging_enabled: bool) -> ToolOutput {
+    let mut content = found.body;
+    if found.lines == 0 && found.skipped_large + found.unreadable == 0 {
+        content.push_str(if offset > 0 {
+            "No more results"
+        } else {
+            "No matches found"
+        });
+    }
+    if found.truncated {
+        if !paging_enabled {
+            content.push_str("\n[To continue set head_limit=250 and offset to nextOffset]");
+        }
+        let _ = write!(
+            content,
+            "\n[nextOffset={}]{RESULTS_TRUNCATED}",
+            offset + found.lines
+        );
+    }
+    if found.skipped_large + found.unreadable > 0 {
+        let _ = write!(
+            content,
+            "\n[Incomplete search: {} files over 8 MiB, {} unreadable entries]",
+            found.skipped_large, found.unreadable
+        );
     }
     let mut output = ToolOutput::ok(content);
     output.metadata = Some(json!({
         "structuredResult": {
-            "numLines": window.len(),
+            "numLines": found.lines,
             "numFiles": found.files,
             "keyFileReferences": found.key_files,
-            "truncated": truncated,
+            "truncated": found.truncated,
+            "nextOffset": found.truncated.then_some(offset + found.lines),
+            "skippedLargeFiles": found.skipped_large,
+            "unreadableEntries": found.unreadable,
         }
     }));
     output
 }
 
-/// 搜索产出（输出行 + 命中文件数）。
-struct Found {
-    /// 已渲染输出行（模式相关）。
-    lines: Vec<String>,
-    /// 命中文件数。
-    files: usize,
-    /// Bounded successful file matches for authorized context reload selection.
-    key_files: Vec<String>,
-    /// The global line cap stopped discovery before the search was exhausted.
-    truncated: bool,
-}
-
-/// 遍历候选文件并逐文件搜索（目录 → 递归遍历；单文件 → 直接搜）。
-fn search(root: &Path, options: &Options) -> Found {
+fn search(root: &Path, workspace: &Path, options: &Options, offset: usize, limit: usize) -> Found {
     let mut found = Found {
-        lines: Vec::new(),
-        files: 0,
-        key_files: Vec::new(),
-        truncated: false,
+        skip: offset,
+        limit,
+        ..Found::default()
     };
     if root.is_file() {
-        scan_file(root, root, options, &mut found);
-        apply_global_line_cap(&mut found);
+        scan_file(workspace, root, options, &mut found);
         return found;
     }
+    // Apply caller globs *after* the standard ignore rules. WalkBuilder::overrides
+    // would allow a positive glob to include files ignored by the project.
+    let globs = options.globs.clone();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
         .follow_links(false)
         .sort_by_file_path(std::cmp::Ord::cmp)
-        .filter_entry(|entry| {
-            // The explicit root has already passed the authorization gateway.
-            // Exclusions apply only below it, including nested names matching it.
-            entry.depth() == 0
-                || entry.file_name().to_str().is_none_or(|name| {
-                    !VCS_EXCLUDE.contains(&name)
-                        && !protected_descendant(
-                            name,
-                            entry.file_type().is_some_and(|kind| kind.is_dir()),
-                        )
-                })
+        .types(options.types.clone())
+        .filter_entry(move |entry| {
+            let directory = entry.file_type().is_some_and(|kind| kind.is_dir());
+            crate::safe_file::search_entry(entry)
+                && (entry.depth() == 0 || !globs.matched(entry.path(), directory).is_ignore())
         });
-    for entry in builder.build().flatten() {
-        if found.lines.len() > MAX_GREP_OUTPUT_LINES {
+    for entry in builder.build() {
+        if found.truncated {
             break;
         }
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+        let Ok(entry) = entry else {
+            found.unreadable += 1;
             continue;
-        }
-        if accepts(root, entry.path(), options) {
-            scan_file(root, entry.path(), options, &mut found);
+        };
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            scan_file(workspace, entry.path(), options, &mut found);
         }
     }
-    apply_global_line_cap(&mut found);
     found
 }
 
-fn apply_global_line_cap(found: &mut Found) {
-    if found.lines.len() > MAX_GREP_OUTPUT_LINES {
-        found.lines.truncate(MAX_GREP_OUTPUT_LINES);
-        found.truncated = true;
-    }
-}
-
-/// 路径过滤（glob 包含 / 排除 / 扩展名白名单）。
-fn accepts(root: &Path, path: &Path, options: &Options) -> bool {
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    if options
-        .include
-        .as_ref()
-        .is_some_and(|matcher| !matcher.is_match(relative))
-    {
-        return false;
-    }
-    if options
-        .exclude
-        .as_ref()
-        .is_some_and(|matcher| matcher.is_match(relative))
-    {
-        return false;
-    }
-    options.extensions.as_ref().is_none_or(|allowed| {
-        path.extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|ext| allowed.iter().any(|candidate| candidate == ext))
-    })
-}
-
 /// 单文件搜索（二进制 / 超大文件跳过；按模式渲染输出行）。
-fn scan_file(root: &Path, path: &Path, options: &Options, found: &mut Found) {
-    let Ok(metadata) = std::fs::metadata(path) else {
+fn scan_file(workspace: &Path, path: &Path, options: &Options, found: &mut Found) {
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits());
+    }
+    let Ok(file) = open.open(path) else {
+        found.unreadable += 1;
         return;
     };
+    let Ok(metadata) = file.metadata() else {
+        found.unreadable += 1;
+        return;
+    };
+    if !metadata.is_file() {
+        found.unreadable += 1;
+        return;
+    }
     if metadata.len() > MAX_GREP_FILE_BYTES {
+        found.skipped_large += 1;
         return;
     }
-    let Ok(bytes) = std::fs::read(path) else {
-        return;
-    };
-    if bytes.iter().take(8 * 1024).any(|byte| *byte == 0) {
-        return;
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    let label = if relative.as_os_str().is_empty() {
-        path
-    } else {
-        relative
-    }
-    .to_string_lossy()
-    .into_owned();
-    let hits = hit_lines(&text, options);
-    if hits.is_empty() {
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_GREP_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        found.unreadable += 1;
         return;
     }
-    found.files += 1;
-    if found.key_files.len() < 20 {
-        found.key_files.push(path.to_string_lossy().into_owned());
+    if bytes.len() as u64 > MAX_GREP_FILE_BYTES {
+        found.skipped_large += 1;
+        return;
+    }
+    // A BOM identifies UTF-16 text even when ASCII code units contain NUL bytes.
+    let bom = encoding_rs::Encoding::for_bom(&bytes).is_some();
+    if !bom && bytes.iter().take(8 * 1024).any(|byte| *byte == 0) {
+        return;
+    }
+    let (text, _, malformed) = encoding_rs::UTF_8.decode(&bytes);
+    if bom && malformed {
+        found.unreadable += 1;
+        return;
+    }
+    if bom && text.as_bytes().iter().take(8 * 1024).any(|byte| *byte == 0) {
+        return;
+    }
+    // A result must resolve to the same file when passed to Read or Edit.
+    let label = path
+        .strip_prefix(workspace)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned();
+    let previous = found.lines;
+    let mut hits = hit_lines(&text, options).peekable();
+    if hits.peek().is_none() {
+        return;
     }
     match options.mode {
-        Mode::FilesWithMatches => found.lines.push(label),
-        Mode::Count => found.lines.push(format!("{label}:{}", hits.len())),
-        Mode::Content => render_content(&text, &label, &hits, options, &mut found.lines),
-    }
-}
-
-/// 命中行号集合（1-based；`multiline` 模式按匹配起点所在行归位）。
-fn hit_lines(text: &str, options: &Options) -> Vec<usize> {
-    if options.multiline {
-        let mut lines: Vec<usize> = options
-            .regex
-            .find_iter(text)
-            .map(|found| text[..found.start()].lines().count().max(1))
-            .collect();
-        lines.dedup();
-        return lines;
-    }
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| options.regex.is_match(line))
-        .map(|(index, _)| index + 1)
-        .collect()
-}
-
-/// `content` 模式渲染（命中行 `path:line:text`、上下文行 `path-line-text`）。
-fn render_content(
-    text: &str,
-    label: &str,
-    hits: &[usize],
-    options: &Options,
-    out: &mut Vec<String>,
-) {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut emitted: Vec<usize> = Vec::new();
-    for hit in hits {
-        let from = hit.saturating_sub(options.before).max(1);
-        let to = hit.saturating_add(options.after).min(lines.len());
-        for number in from..=to {
-            if emitted.contains(&number) {
-                continue;
-            }
-            emitted.push(number);
-            let separator = if hits.contains(&number) { ':' } else { '-' };
-            let body = lines.get(number - 1).copied().unwrap_or_default();
-            out.push(format!("{label}{separator}{number}{separator}{body}"));
-            if out.len() > MAX_GREP_OUTPUT_LINES {
-                return;
+        Mode::FilesWithMatches => found.push(|| label),
+        Mode::Count => found.push(|| format!("{label}:{}", hits.count())),
+        Mode::Content => {
+            let mut after_until = 0;
+            for (index, body) in text.lines().enumerate() {
+                let number = index + 1;
+                let hit = hits.peek().copied();
+                let separator = if hit == Some(number) {
+                    hits.next();
+                    after_until = number.saturating_add(options.after);
+                    ':'
+                } else if number <= after_until || hit.is_some_and(|n| n - number <= options.before)
+                {
+                    '-'
+                } else if hit.is_none() {
+                    break;
+                } else {
+                    continue;
+                };
+                found.push(|| format!("{label}{separator}{number}{separator}{body}"));
+                if found.truncated {
+                    break;
+                }
             }
         }
     }
+    if found.lines > previous {
+        found.files += 1;
+        if found.key_files.len() < 20 {
+            found.key_files.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// Content includes all touched lines. Count counts match-start lines once.
+/// Advance the regex and line cursors together
+/// using byte offsets including CRLF, without rescanning earlier prefixes.
+fn hit_lines<'a>(text: &'a str, options: &'a Options) -> impl Iterator<Item = usize> + 'a {
+    let mut matches = options.regex.find_iter(text).peekable();
+    let mut end = 0;
+    text.split_inclusive('\n')
+        .enumerate()
+        .filter_map(move |(i, raw)| {
+            let hit = if options.multiline {
+                let start = end;
+                end += raw.len();
+                while matches.peek().is_some_and(|m| {
+                    m.start() < start && (options.mode == Mode::Count || m.end() <= start)
+                }) {
+                    matches.next();
+                }
+                matches
+                    .peek()
+                    .is_some_and(|m| m.start() < end || (m.start() == end && !raw.ends_with('\n')))
+            } else {
+                let line = raw
+                    .strip_suffix('\n')
+                    .map_or(raw, |s| s.strip_suffix('\r').unwrap_or(s));
+                options.regex.is_match(line)
+            };
+            hit.then_some(i + 1)
+        })
 }
 
 #[cfg(test)]
@@ -548,19 +590,196 @@ mod tests {
         root
     }
 
+    #[tokio::test]
+    async fn scoped_matches_can_be_read_without_resolving_to_a_different_file() {
+        let root = fixture("scoped-results");
+        let nested = root.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("a.rs"), "fn target() {}\n").unwrap();
+        for path in [Path::new("src"), nested.as_path()] {
+            let output = GrepTool
+                .execute(json!({"pattern": "target", "path": path}), ctx(&root))
+                .await;
+            let read = crate::ReadFileTool
+                .execute(json!({"file_path": output.content}), ctx(&root))
+                .await;
+            assert!(read.content.contains("fn target() {}"), "{}", read.content);
+            assert_eq!(
+                output.metadata.unwrap()["structuredResult"]["keyFileReferences"],
+                json!([nested.join("a.rs")])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn glob_overrides_follow_ripgrep_basename_directory_and_negation_rules() {
+        let root = fixture("glob-rules");
+        std::fs::create_dir_all(root.join("src/vendor")).unwrap();
+        std::fs::write(root.join(".ignore"), "ignored.rs\n").unwrap();
+        for file in [
+            "src/a.rs",
+            "src/ignored.rs",
+            "src/vendor/a.rs",
+            "src/b.ts",
+            "src/x.min.ts",
+            "src/.env",
+        ] {
+            std::fs::write(root.join(file), "target\n").unwrap();
+        }
+        for (filter, expected) in [
+            (json!({"glob":"!*.ts"}), "src/a.rs\nsrc/vendor/a.rs"),
+            (json!({"glob":"a.rs"}), "src/a.rs\nsrc/vendor/a.rs"),
+            (json!({"glob":"src/*.rs"}), "src/a.rs"),
+            (
+                json!({"glob":"*.rs", "include":"*.ts", "exclude":"vendor"}),
+                "src/a.rs\nsrc/b.ts\nsrc/x.min.ts",
+            ),
+            (json!({"include":"*.ts", "exclude":"*.min.ts"}), "src/b.ts"),
+        ] {
+            let mut input = filter;
+            input["pattern"] = json!("target");
+            let result = GrepTool.execute(input.clone(), ctx(&root)).await;
+            assert_eq!(result.content, expected, "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn type_filter_uses_language_definitions_and_keeps_literal_extension_fallback() {
+        let root = fixture("language-types");
+        for file in ["example.mts", "example.tsx", "example.py", "sample.myext"] {
+            std::fs::write(root.join(file), "target").unwrap();
+        }
+        for (name, expected) in [
+            ("ts", "example.mts\nexample.tsx"),
+            ("python", "example.py"),
+            ("myext", "sample.myext"),
+        ] {
+            let result = GrepTool
+                .execute(json!({"pattern":"target", "type":name}), ctx(&root))
+                .await;
+            assert_eq!(result.content, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bom_text_is_searchable_with_the_same_line_numbers_as_read() {
+        let root = fixture("bom-search");
+        for (name, bytes) in [
+            ("one", b"\xef\xbb\xbfhit\n".as_slice()),
+            ("two", b"\xff\xfeh\0i\0t\0\r\0\n\0"),
+            ("three", b"\xfe\xff\0h\0i\0t\0\n"),
+        ] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let result = GrepTool
+            .execute(
+                json!({"pattern":"^hit$", "output_mode":"content"}),
+                ctx(&root),
+            )
+            .await;
+        assert_eq!(result.content, "one:1:hit\nthree:1:hit\ntwo:1:hit");
+        let malformed = root.join("incomplete");
+        std::fs::write(&malformed, b"\xff\xfeh").unwrap();
+        let result = GrepTool
+            .execute(json!({"path":malformed,"pattern":"hit"}), ctx(&root))
+            .await;
+        assert!(result.is_error && result.content.starts_with("GREP_SEARCH_FAILED"));
+    }
+
+    #[tokio::test]
+    async fn multiline_offsets_span_utf8_crlf_and_merge_overlapping_context() {
+        let root = fixture("multiline-span");
+        std::fs::write(
+            root.join("d.rs"),
+            "前言\r\n头\r\n尾\r\n正文\r\n头\r\n尾\r\n",
+        )
+        .unwrap();
+        let mut query = json!({"pattern":r"^头\r?\n尾", "multiline":true, "glob":"d.rs", "output_mode":"content", "-C": 1});
+        let result = GrepTool.execute(query.clone(), ctx(&root)).await;
+        assert_eq!(
+            result.content,
+            "d.rs-1-前言\nd.rs:2:头\nd.rs:3:尾\nd.rs-4-正文\nd.rs:5:头\nd.rs:6:尾"
+        );
+        query["output_mode"] = json!("count");
+        assert_eq!(GrepTool.execute(query, ctx(&root)).await.content, "d.rs:2");
+    }
+
+    #[tokio::test]
+    async fn paging_skips_before_output_limits_and_indexes_only_returned_files() {
+        let root = fixture("deep-offset");
+        std::fs::write(root.join("a.rs"), "match\n".repeat(MAX_GREP_OUTPUT_LINES)).unwrap();
+        std::fs::write(root.join("b.txt"), "match two\nmatch three\n").unwrap();
+        std::fs::write(root.join("c.rs"), "match hidden\n").unwrap();
+        let result = GrepTool
+            .execute(
+                json!({"pattern":"match", "output_mode":"content", "head_limit":1,"offset":10000}),
+                ctx(&root),
+            )
+            .await;
+        assert_eq!(
+            result.content,
+            format!("b.txt:1:match two\n[nextOffset=10001]{RESULTS_TRUNCATED}")
+        );
+        let meta = result.metadata.unwrap()["structuredResult"].clone();
+        assert_eq!(meta["numFiles"], 1);
+        assert_eq!(meta["keyFileReferences"], json!([root.join("b.txt")]));
+        assert_eq!(meta["nextOffset"], 10001);
+    }
+
+    #[tokio::test]
+    async fn char_limit_preserves_complete_lines_and_next_page() {
+        let root = fixture("char-window");
+        let line = "字".repeat(12000);
+        std::fs::write(root.join("a.rs"), format!("{line}\n{line}\n")).unwrap();
+        let mut query = json!({"pattern":"字","output_mode":"content"});
+        let first = GrepTool.execute(query.clone(), ctx(&root)).await;
+        assert_eq!(
+            first.content,
+            format!("a.rs:1:{line}\n[nextOffset=1]{RESULTS_TRUNCATED}")
+        );
+        query["head_limit"] = json!(0);
+        let disabled = GrepTool.execute(query.clone(), ctx(&root)).await;
+        assert!(disabled.content.contains("head_limit=250"));
+        assert!(disabled.content.contains("nextOffset=1"));
+        query["head_limit"] = json!(250);
+        query["offset"] = first.metadata.unwrap()["structuredResult"]["nextOffset"].clone();
+        let second = GrepTool.execute(query, ctx(&root)).await;
+        assert_eq!(second.content, format!("a.rs:2:{line}"));
+    }
+
+    #[tokio::test]
+    async fn oversized_input_does_not_report_a_complete_negative_search() {
+        let root = fixture("large-file");
+        let file = root.join("big.log");
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_GREP_FILE_BYTES + 1)
+            .unwrap();
+        let single = GrepTool
+            .execute(json!({"pattern":"fn","path":file}), ctx(&root))
+            .await;
+        assert!(single.is_error && single.content.contains("GREP_FILE_TOO_LARGE"));
+        let directory = GrepTool.execute(json!({"pattern":"fn"}), ctx(&root)).await;
+        assert!(directory.content.contains("Incomplete search"));
+        assert_eq!(
+            directory.metadata.unwrap()["structuredResult"]["skippedLargeFiles"],
+            1
+        );
+    }
+
     #[test]
     fn exact_paging_context_validation_and_disabled_offset() {
         assert_eq!(
             paging(&json!({"head_limit":0,"offset":"ignored"})).unwrap(),
-            (MAX_GREP_OUTPUT_LINES, 0)
+            (MAX_GREP_OUTPUT_LINES, 0, false)
         );
         assert_eq!(
             paging(&json!({"head_limit":-1,"offset":-9})).unwrap(),
-            (MAX_GREP_OUTPUT_LINES, 0)
+            (MAX_GREP_OUTPUT_LINES, 0, false)
         );
         assert_eq!(
             paging(&json!({"head_limit":"2","offset":1})).unwrap(),
-            (2, 1)
+            (2, 1, true)
         );
         for value in [
             json!({"head_limit":1.5}),
@@ -575,8 +794,20 @@ mod tests {
                     .starts_with("GREP_ARGUMENT_INVALID")
             );
         }
-        assert!(parse(&json!({"pattern":"x", "output_mode":"content", "-A":-1})).is_err());
-        assert!(parse(&json!({"pattern":"x", "output_mode":"count", "-A":-1})).is_ok());
+        assert!(
+            parse(
+                &json!({"pattern":"x", "output_mode":"content", "-A":-1}),
+                Path::new(".")
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &json!({"pattern":"x", "output_mode":"count", "-A":-1}),
+                Path::new(".")
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -598,7 +829,7 @@ mod tests {
         let narrow = GrepTool
             .execute(json!({"pattern":"fn", "path":explicit}), ctx(&root))
             .await;
-        assert_eq!(narrow.content, "visible.js");
+        assert_eq!(narrow.content, "node_modules/visible.js");
         let single = GrepTool
             .execute(
                 json!({"pattern":"fn", "path":root.join("a.rs")}),
@@ -632,6 +863,21 @@ mod tests {
             )
             .await;
         assert_eq!(output.content, "a.rs-2-let x = 1;\na.rs:3:fn beta() {}");
+    }
+
+    #[tokio::test]
+    async fn zero_context_paging_counts_only_matching_lines() {
+        let root = fixture("context-paging");
+        for context in [0, 2] {
+            let output = GrepTool
+                .execute(
+                    json!({"pattern":"^fn ", "output_mode":"content", "type":"rust",
+                           "-C":context, "-A":0, "-B":0, "head_limit":1, "offset":1}),
+                    ctx(&root),
+                )
+                .await;
+            assert_eq!(output.content, "a.rs:3:fn beta() {}");
+        }
     }
 
     #[tokio::test]

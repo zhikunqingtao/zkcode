@@ -14,9 +14,22 @@ describe('AssistantMessage tool presentation', () => {
             a: { toolName: 'Agent', input: {}, status: 'completed', startTime: 1 },
             b: { toolName: 'Agent', input: {}, status: 'error', startTime: 1 },
             c: { toolName: 'Agent', input: {}, status: 'error', startTime: 1, result: { content: 'cancelled', isError: true } },
+            d: { toolName: 'Agent', input: {}, status: 'error', startTime: 1, result: {
+                content: 'aborted', isError: true, metadata: { executionStatus: 'cancelled' },
+            } },
+            e: { toolName: 'Agent', input: {}, status: 'preparing', startTime: 1 },
+            f: { toolName: 'Agent', input: {}, status: 'error', startTime: 1, result: {
+                content: 'skipped', isError: true, metadata: { executionStatus: 'cancelled',
+                    structuredResult: { code: 'TOOL_NOT_STARTED', effectState: 'NOT_STARTED' } },
+            } },
+            g: { toolName: 'Agent', input: {}, status: 'permission_needed', startTime: 1 },
         }} />);
-        expect(screen.getByText(/3\/3 done/)).toBeInTheDocument();
+        expect(screen.getByText(/5\/7 done/)).toBeInTheDocument();
         expect(screen.getByText(/2 failed/)).toBeInTheDocument();
+        expect(screen.getByText(/1 取消/)).toBeInTheDocument();
+        expect(screen.getByText(/1 准备中/)).toBeInTheDocument();
+        expect(screen.getByText(/1 未启动/)).toBeInTheDocument();
+        expect(screen.getByText(/1 待审批/)).toBeInTheDocument();
     });
     it('collapses adjacent tool calls into one group', () => {
         const message: Extract<Message, { type: 'assistant' }> = {

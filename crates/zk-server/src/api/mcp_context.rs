@@ -147,11 +147,12 @@ pub(crate) async fn create(
     let workspace =
         crate::workspace::require_current_binding(&state.config, &project.workspace_root)?;
     let session_id = uuid::Uuid::new_v4().to_string();
+    let model = state.providers.load().effective_default_model().to_owned();
     state
         .db
         .create_session_with_permission(
             &session_id,
-            &state.config.default_model,
+            &model,
             &workspace.to_string_lossy(),
             Some("DEFAULT"),
         )

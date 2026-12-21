@@ -120,7 +120,7 @@ async fn tail_diagnostic_cross_delta_done_and_eof_preserve_every_event() {
 }
 
 #[tokio::test]
-async fn tail_diagnostic_unterminated_done_frame_keeps_done_identity() {
+async fn tail_diagnostic_rejects_unterminated_done_without_success_marker() {
     let capture = Capture::default();
     let frames = vec![
         text_frame("reply ...(content truncated)", Some("stop")),
@@ -136,9 +136,11 @@ async fn tail_diagnostic_unterminated_done_frame_keeps_done_identity() {
     )
     .await;
     assert_eq!(parse_frames(frames, false, capture.clone()).await, expected);
-    let events = capture.events.lock().unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["end"], "done");
+    assert!(
+        matches!(expected.last(), Some(ProviderEvent::Error { error })
+        if error.diagnostic_code() == "MODEL_RESPONSE_INTERRUPTED")
+    );
+    assert!(capture.events.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

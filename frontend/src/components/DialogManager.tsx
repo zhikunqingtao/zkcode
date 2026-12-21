@@ -10,6 +10,7 @@
 import React from 'react';
 import { useDialogStore } from '@/store/dialogStore';
 import { usePermissionStore } from '@/store/permissionStore';
+import { activityKey } from '@/types/apos';
 import { useActivityStore } from '@/store/activityStore';
 import { useAppUiStore } from '@/store/appUiStore';
 import { useSessionStore } from '@/store/sessionStore';
@@ -92,10 +93,8 @@ export const DialogManager: React.FC = () => {
         if (usePermissionStore.getState().pendingPermissions.length === 0) {
             useSessionStore.getState().setStatus('streaming');
         }
-        if (decision.decision === 'allow') {
-            useActivityStore.getState().markToolUseApproved(decision.toolUseId);
-        } else {
-            useActivityStore.getState().markToolUseDenied(decision.toolUseId);
+        if (decision.decision === 'deny' && request.actorType !== 'descendant') {
+            useActivityStore.getState().markToolUseDenied(activityKey(request.actorRunId, decision.toolUseId));
         }
     }, [respondPermission, submitDecision]);
 

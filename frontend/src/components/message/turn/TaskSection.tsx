@@ -24,7 +24,8 @@ import { countToolUses } from '@/store/selectors/turnSections';
 import { extractPrimaryTarget, formatToolDuration } from '../ToolCallBlock';
 import { AssistantBlockRenderer } from '../assistantBlockRenderer';
 import { renderMessageContent } from '../renderMessageContent';
-import { isCancelledResult, resolveToolCallState, type ToolUseBlock } from '../toolCallState';
+import { resolveToolCallState, type ToolUseBlock } from '../toolCallState';
+import { toolCancellationLabel } from '@/utils/structuredToolResult';
 import { cn } from '@/components/ui/cn';
 import { useMessageStore } from '@/store/messageStore';
 import { useStreamingText } from '@/hooks/useStreamingText';
@@ -117,7 +118,7 @@ const ToolSummaryRow: React.FC<{
     activeToolCalls?: Map<string, ToolCallState>;
 }> = ({ block, messageUuid, activeToolCalls }) => {
     const tc = resolveToolCallState(block, activeToolCalls);
-    const cancelled = isCancelledResult(tc.result);
+    const cancelled = toolCancellationLabel(tc.result?.metadata);
     const running = tc.status === 'running' || tc.status === 'pending';
     const now = useNow(running);
     const target = extractPrimaryTarget(tc.input);
@@ -133,8 +134,12 @@ const ToolSummaryRow: React.FC<{
             data-tool-use-id={block.toolUseId}
             data-testid={`tool-summary-row-${block.toolUseId}`}
         >
-            {cancelled ? (
-                <CircleSlash size={13} className="shrink-0 text-warn" aria-label="已取消" />
+            {tc.status === 'preparing' ? (
+                <span className="shrink-0 text-[13px] text-t3">准备中</span>
+            ) : tc.status === 'interrupted' || tc.status === 'permission_needed' ? (
+                <span className="shrink-0 text-[13px] text-warn">{tc.status === 'interrupted' ? '执行状态未确认' : '待审批'}</span>
+            ) : cancelled ? (
+                <span className="shrink-0 text-[13px] text-warn">{cancelled}</span>
             ) : running ? (
                 <Loader2 size={13} className="shrink-0 animate-spin text-accent2-ink" aria-label="执行中" />
             ) : tc.status === 'error' ? (
@@ -221,7 +226,7 @@ const StreamingProcessBlocks: React.FC<{
         {thinking && <ThinkingBlock content={thinking} streaming />}
         {(text || externalText) && <TextBlock text={text + externalText} streaming />}
         {message.content.filter(block => block.type !== 'text' && block.type !== 'thinking')
-            .map((block, index) => <AssistantBlockRenderer key={index} block={block} activeToolCalls={activeToolCalls} />)}
+            .map((block, index) => <AssistantBlockRenderer key={index} block={block} messageId={message.uuid} activeToolCalls={activeToolCalls} />)}
     </>;
 };
 
@@ -243,6 +248,7 @@ export const DetailedSectionContent: React.FC<{
                             <AssistantBlockRenderer
                                 key={blockIndex}
                                 block={block}
+                                messageId={message.uuid}
                                 activeToolCalls={activeToolCalls}
                             />
                         ))}

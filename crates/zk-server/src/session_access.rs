@@ -41,7 +41,11 @@ pub(crate) async fn can_access_session(
     {
         return Ok(false);
     }
-    Ok(state.db.get_session(requested_session_id).await?.is_some())
+    Ok(state
+        .db
+        .session_working_directory(requested_session_id)
+        .await?
+        .is_some())
 }
 
 /// 旧 `SessionAccessAuthorizer.accessibleRun(runId, assertedSessionId)`
@@ -87,6 +91,26 @@ pub(crate) fn require_session_header(headers: &HeaderMap) -> Result<String, ApiE
             code: "MISSING_HEADER".to_owned(),
             message: "Required header 'X-Session-Id' is missing".to_owned(),
         })
+}
+
+/// Optional for routes that can also describe the pre-session catalog. Once
+/// asserted, the header must refer to exactly the same, still accessible session.
+pub(crate) async fn check_session_assertion(
+    state: &AppState,
+    headers: &HeaderMap,
+    requested: Option<&str>,
+) -> Result<(), ApiError> {
+    if !headers.contains_key("X-Session-Id") {
+        return Ok(());
+    }
+    let asserted = require_session_header(headers)?;
+    let requested = requested.ok_or_else(ApiError::access_denied)?;
+    if headers.get_all("X-Session-Id").iter().count() != 1
+        || !can_access_session(state, requested, &asserted).await?
+    {
+        return Err(ApiError::session_not_found(requested));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

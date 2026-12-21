@@ -30,6 +30,10 @@ const MAX_SYMBOL_SCAN_LINES: usize = 30;
 pub struct SnipTool;
 
 impl Tool for SnipTool {
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Independent
+    }
+
     fn name(&self) -> &'static str {
         "Snip"
     }

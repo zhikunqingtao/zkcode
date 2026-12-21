@@ -30,10 +30,10 @@ async fn short_custom_check_runs_through_admission_and_persists_evidence() {
     .expect("run");
     let request = serde_json::json!({
         "runId": "verify-run",
-        "claim": "short verification passes",
+        "claim": "short verification passes password=FixtureCanary999",
         "checks": [{
             "kind": "custom",
-            "command": "pwd",
+            "command": "printf 'password=FixtureCanary999 token=FixtureCanary888 api_key=FixtureCanary777 test-note\\n'; pwd",
             "timeout_ms": 5000
         }]
     })
@@ -50,6 +50,8 @@ async fn short_custom_check_runs_through_admission_and_persists_evidence() {
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let response = json_body(&body);
+    assert!(!response.to_string().contains("FixtureCanary"));
+    assert!(response.to_string().contains("test-note"));
     assert_eq!(response["report"]["status"], "pass", "response: {response}");
     assert_eq!(response["report"]["checks"][0]["status"], "pass");
     assert_eq!(response["evidence"]["verdict"], "verified");
@@ -71,7 +73,38 @@ async fn short_custom_check_runs_through_admission_and_persists_evidence() {
         Some(producer_invocation_id.as_str())
     );
     assert_eq!(persisted.items.len(), 1);
-    assert!(persisted.items[0].blob_sha256.is_some());
+    assert!(
+        !serde_json::to_string(&persisted)
+            .unwrap()
+            .contains("FixtureCanary")
+    );
+    let sha = persisted.items[0].blob_sha256.as_deref().unwrap();
+    let output =
+        std::fs::read_to_string(workspace.join(".zk/blobs").join(&sha[..2]).join(sha)).unwrap();
+    assert!(!output.contains("FixtureCanary"));
+    assert!(output.contains("test-note"));
+    let source = producer_invocation_id.clone();
+    let stored: String = db
+        .with_conn_blocking(move |conn| {
+            Ok(conn.query_row(
+                "SELECT input_json FROM tool_invocations WHERE invocation_id=?1",
+                [source],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(!stored.contains("FixtureCanary"));
+    let (_, _, workbench) = call(&mut app, current_workbench(&session.id)).await;
+    assert!(!String::from_utf8_lossy(&workbench).contains("FixtureCanary"));
+    let view = json_body(&workbench);
+    assert!(
+        view["verification"]["technicalChecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["id"] == "technical-engineering-verification"
+                && check["status"] == "PASSED")
+    );
     assert_eq!(
         persisted.items[0].producer_invocation_id.as_deref(),
         Some(producer_invocation_id.as_str())
@@ -84,6 +117,19 @@ async fn short_custom_check_runs_through_admission_and_persists_evidence() {
         "producer identity must not be accepted from item metadata"
     );
 
+    let activity_page = db
+        .session_activity_page(&session.id, None, 0, 50)
+        .await
+        .unwrap();
+    assert_eq!(activity_page.total, 1);
+    let entry = &activity_page.activities[0];
+    assert_eq!(entry["invocationId"], producer_invocation_id);
+    assert_eq!(entry["evidenceBundleId"], bundle_id);
+    assert_eq!(entry["evidenceItemStatus"], "pass");
+    assert_eq!(entry["evidenceVerdict"], "verified");
+    assert_eq!(entry["executionStatus"], "succeeded");
+    assert!(entry.get("decision").is_none());
+    assert!(!entry.to_string().contains("pwd"));
     let expected_invocation = producer_invocation_id.clone();
     let (task_id, run_id, status, cleanup_status, output_ref, released_resources) = db
         .with_conn_blocking(move |connection| {
@@ -185,6 +231,19 @@ async fn failing_custom_check_closes_invocation_after_confirmed_process_cleanup(
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let response = json_body(&body);
     assert_eq!(response["report"]["status"], "fail");
+    let (_, _, workbench) = call(&mut app, current_workbench(&session.id)).await;
+    let view = json_body(&workbench);
+    let checks = view["verification"]["technicalChecks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["id"] == "technical-engineering-verification" && c["status"] == "FAILED")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["id"] == "technical-runtime-verification" && c["status"] == "NOT_VERIFIED")
+    );
     let invocation_id = response["evidence"]["producerInvocationId"]
         .as_str()
         .expect("failed verdict is produced by a completed verifier invocation")
@@ -229,6 +288,87 @@ async fn failing_custom_check_closes_invocation_after_confirmed_process_cleanup(
 }
 
 #[tokio::test]
+async fn multi_check_restore_and_history_link_every_step_without_conflating_the_group_verdict() {
+    let (mut app, db) = common::app_with_db();
+    let workspace = std::env::temp_dir().join(format!("zkcode-verify-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let path = workspace.to_str().unwrap();
+    let session = db.create_session("test-model", path).await.unwrap().id;
+    db.create_project("verify-mixed", path).await.unwrap();
+    let run = "verify-mixed-run";
+    db.start_run(
+        run,
+        &session,
+        None,
+        Some(zk_db::run::AGENT_TYPE_QUERY),
+        "test-model",
+    )
+    .await
+    .unwrap();
+    let request = serde_json::json!({
+        "runId": run,
+        "checks": [
+            {"kind":"typecheck","command":"pwd","timeout_ms":5000},
+            {"kind":"lint","command":"false","timeout_ms":5000}
+        ],
+        "failFast": false
+    });
+    let (status, _, body) = call(
+        &mut app,
+        local_with_headers(
+            "/api/verify/run-checks",
+            Method::POST,
+            Some(request.to_string()),
+            &[("x-session-id", &session)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let response = json_body(&body);
+    let evidence = &response["evidence"];
+    assert_eq!(evidence["verdict"], "failed");
+    assert_eq!(evidence["items"].as_array().unwrap().len(), 2);
+    let bundle_id = evidence["bundleId"].as_str().unwrap();
+    let assert_projection = |rows: &[serde_json::Value], verdict: &str| {
+        assert_eq!(rows.len(), 2);
+        for (i, outcome) in ["pass", "fail"].iter().enumerate() {
+            let producer = &evidence["items"][i]["producerInvocationId"];
+            let entry = rows
+                .iter()
+                .find(|row| &row["invocationId"] == producer)
+                .unwrap();
+            assert_eq!(entry["executionStatus"], "succeeded");
+            assert_eq!(entry["evidenceBundleId"], bundle_id);
+            assert_eq!(entry["evidenceVerdict"], verdict);
+            assert_eq!(entry["evidenceItemStatus"], *outcome);
+            assert!(!entry.to_string().contains(path));
+        }
+    };
+    let restored = db
+        .get_session_runtime_restore(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_projection(&restored.activity_page.activities, "failed");
+    assert!(
+        db.update_evidence_verdict(bundle_id, "inconclusive")
+            .await
+            .unwrap()
+    );
+    let (status, _, body) = call(
+        &mut app,
+        common::local_get(&format!("/api/sessions/{session}/activities")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_projection(
+        json_body(&body)["activities"].as_array().unwrap(),
+        "inconclusive",
+    );
+    std::fs::remove_dir_all(workspace).unwrap();
+}
+
+#[tokio::test]
 async fn verify_rejects_caller_selected_working_directory() {
     let mut app = common::app();
     let request = serde_json::json!({
@@ -252,4 +392,144 @@ async fn verify_rejects_caller_selected_working_directory() {
         json_body(&body)["code"],
         "VERIFY_WORKING_DIRECTORY_FORBIDDEN"
     );
+}
+
+#[tokio::test]
+async fn checks_measure_the_actual_checkout_and_revalidate_index_files_and_new_sources() {
+    let dir = std::env::temp_dir().join(format!("zk-checkout-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    seed_checkout(&dir);
+    let (mut app, db) = common::app_with_db();
+    let session = db
+        .create_session("test-model", dir.to_str().unwrap())
+        .await
+        .unwrap();
+    db.create_project("checkout", dir.to_str().unwrap())
+        .await
+        .unwrap();
+    db.start_run(
+        "checkout-run",
+        &session.id,
+        None,
+        Some("query"),
+        "test-model",
+    )
+    .await
+    .unwrap();
+    let check = || {
+        let data = serde_json::json!({
+            "runId":"checkout-run",
+            "checks":[{"kind":"custom","command":"test -s README.md","timeout_ms":5000}]
+        });
+        local_with_headers(
+            "/api/verify/run-checks",
+            Method::POST,
+            Some(data.to_string()),
+            &[("x-session-id", &session.id)],
+        )
+    };
+    let (status, _, body) = call(&mut app, check()).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let view = json_body(&body);
+    let first = &view["evidence"];
+    let baseline = &first["items"][0]["meta"]["baseline"];
+    assert_eq!(baseline["scope"], "worktree", "{view}");
+    assert_eq!(baseline["tracked"], 1);
+    assert_eq!(
+        first["items"][0]["meta"]["workingDirectory"],
+        dir.canonicalize().unwrap().to_str().unwrap()
+    );
+    let current = current_workbench(&session.id);
+    let summary = json_body(&call(&mut app, current).await.2);
+    let safe = &summary["verification"]["evidence"][0];
+    assert!(
+        safe["baseline"]
+            .as_str()
+            .unwrap()
+            .contains(&baseline["head"].as_str().unwrap()[..12])
+    );
+    assert!(safe.get("workingDirectory").is_none());
+    assert_eq!(first["verdict"], "verified");
+    let id = first["bundleId"].as_str().unwrap();
+    let read = || {
+        local_with_headers(
+            &format!("/api/evidence/{id}"),
+            Method::GET,
+            None,
+            &[("x-session-id", &session.id)],
+        )
+    };
+    assert_eq!(
+        json_body(&call(&mut app, read()).await.2)["verdict"],
+        "verified"
+    );
+    std::fs::write(dir.join("README.md"), "").unwrap();
+    assert_eq!(
+        json_body(&call(&mut app, read()).await.2)["verdict"],
+        "stale"
+    );
+    let failed = json_body(&call(&mut app, check()).await.2);
+    assert_eq!(failed["evidence"]["verdict"], "failed", "{failed}");
+    checkout_git(&dir, &["add", "README.md"]);
+    let staged = json_body(&call(&mut app, check()).await.2);
+    assert_ne!(
+        staged["evidence"]["items"][0]["meta"]["baseline"]["sha256"],
+        failed["evidence"]["items"][0]["meta"]["baseline"]["sha256"]
+    );
+    std::fs::write(dir.join("new.rs"), "fn main() {}").unwrap();
+    let view = json_body(&call(&mut app, current_workbench(&session.id)).await.2);
+    assert_eq!(view["verification"]["overallStatus"], "STALE", "{view}");
+    assert_eq!(
+        db.find_evidence_bundle(id).await.unwrap().unwrap().verdict,
+        "verified"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn checkout_git(dir: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn seed_checkout(dir: &std::path::Path) {
+    // Borrow an existing immutable HEAD. Only this disposable index is written.
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    checkout_git(
+        dir,
+        &[
+            "clone",
+            "--shared",
+            "--no-checkout",
+            source.to_str().unwrap(),
+            ".",
+        ],
+    );
+    checkout_git(dir, &["checkout", "HEAD", "--", "README.md"]);
+}
+
+fn current_workbench(session: &str) -> axum::http::Request<axum::body::Body> {
+    local_with_headers(
+        &format!("/api/sessions/{session}/workbench/current"),
+        Method::GET,
+        None,
+        &[("x-session-id", session)],
+    )
 }

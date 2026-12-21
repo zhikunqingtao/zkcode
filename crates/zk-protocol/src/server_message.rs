@@ -490,6 +490,8 @@ pub enum ServerMessage {
         run_snapshot: Option<serde_json::Value>,
         /// 与 transcript 同一 `SQLite` 快照读取的完整根 Task 树。
         task_tree: serde_json::Value,
+        /// Verified parent and child attempts, result consumption and pending inputs.
+        task_dependencies: serde_json::Value,
         /// 快照事件序号。
         #[serde(skip_serializing_if = "Option::is_none")]
         snapshot_event_seq: Option<i64>,
@@ -657,7 +659,7 @@ pub enum ServerMessage {
     /// 变更通知。注意：旧 `pushToUser` record 路径产生嵌套 `payload` 键，本建模
     /// 按 U1 统一平铺（见模块文档差异 1）。
     ///
-    /// **Phase 2+ 建模未激活**。
+    /// The durable team runtime publishes this when a worker snapshot changes.
     #[serde(rename_all = "camelCase")]
     SwarmStateUpdate {
         /// Swarm ID。
@@ -825,18 +827,15 @@ pub enum ServerMessage {
         result: serde_json::Value,
     },
 
-    /// 直推点 `NotificationService`（RV-4，直接 `convertAndSendToUser`，payload 自
-    /// 带 type 字段）：证据包待审批通知。注意：旧路径**不携带顶层 `ts`**（见
-    /// envelope 文档的差异记录）。
-    ///
-    /// **Phase 2+ 建模未激活**（RV-4）。
+    /// 持久根会话的 `VerifyJourney` 失败证据已提交，提醒用户查看。
+    /// 只读通知，不创建审批请求，也不改变证据判定。
     #[serde(rename_all = "camelCase")]
     VerifyAttention {
         /// 会话 ID。
         session_id: String,
         /// 证据包 ID。
         bundle_id: String,
-        /// 判定（failed/inconclusive）。
+        /// 当前生产者只发送 failed。
         verdict: String,
         /// Agent 声称完成的内容。
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -844,7 +843,7 @@ pub enum ServerMessage {
         /// 简要描述。
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
-        /// 是否需要用户批准。
+        /// 沿用原协议的人工核查标记。
         requires_approval: bool,
         /// ISO-8601 时间戳（原样字符串）。
         timestamp: String,
@@ -981,7 +980,7 @@ pub struct ToolResultContent {
     pub content: String,
     /// 是否出错。
     pub is_error: bool,
-    /// 结构化结果元数据（仅 `structuredResult` 键；可缺省）。
+    /// 结构化结果及引擎确认的取消状态，可附临时展示说明。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
 }
@@ -1012,6 +1011,9 @@ pub struct McpToolInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMetadata {
+    /// Bound workspace for the memory editor, independent of the selected tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
     /// Trusted use derived from durable root task ownership.
     #[serde(default)]
     pub purpose: SessionPurpose,
@@ -1029,6 +1031,12 @@ pub struct SessionMetadata {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerSnapshot {
+    /// Durable attempt tied to this worker, absent before task creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Bounded warning names computed from this attempt's ledger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomaly_rules: Vec<String>,
     /// Worker ID。
     pub worker_id: String,
     /// 状态。
@@ -1135,6 +1143,21 @@ pub struct InteractionView {
 }
 
 impl ServerMessage {
+    /// Construct a read-only alert without echoing the prompt, claim, URLs,
+    /// step text, error details, or any other tool-provided content.
+    #[must_use]
+    pub fn failed_journey_attention(session_id: &str, bundle_id: &str, timestamp: &str) -> Self {
+        Self::VerifyAttention {
+            session_id: session_id.to_owned(),
+            bundle_id: bundle_id.to_owned(),
+            verdict: "failed".to_owned(),
+            claim: None,
+            summary: Some("运行验证失败，证据已保存。请查看失败步骤并核对实际结果。".to_owned()),
+            requires_approval: true,
+            timestamp: timestamp.to_owned(),
+        }
+    }
+
     /// 若事件属于某次工具调用，返回其稳定 ID。信封构造器用它填充
     /// v4 `eventContext.toolUseId`，避免开始、参数、进度与结果被投影到不同工具。
     #[must_use]

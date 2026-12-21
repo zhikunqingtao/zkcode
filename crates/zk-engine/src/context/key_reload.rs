@@ -246,11 +246,7 @@ impl Engine {
         let succeeded = messages
             .iter()
             .filter(|message| {
-                message.role == zk_llm::Role::Tool
-                    && !message
-                        .metadata
-                        .as_ref()
-                        .is_some_and(|meta| meta["toolResultIsError"] == true)
+                message.role == zk_llm::Role::Tool && message.tool_result_is_error() == Some(false)
             })
             .count();
         request.messages.extend(messages);

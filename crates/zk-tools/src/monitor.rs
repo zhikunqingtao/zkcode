@@ -282,8 +282,9 @@ fn top_processes_section() -> String {
     out
 }
 
-/// 本进程常驻集（取不到 PID / 进程表缺失时 `None`）。
-fn current_process_memory() -> Option<u64> {
+/// Current process resident memory in bytes, or `None` when the OS cannot report it.
+#[must_use]
+pub fn current_process_memory() -> Option<u64> {
     let pid = sysinfo::get_current_pid().ok()?;
     let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);

@@ -131,6 +131,7 @@ async fn execution_preference(ctx: &CommandContext, args: &str, fast: bool) -> C
         revision: current.revision,
         effort: None,
         fast: None,
+        timeout_seconds: None,
     };
     if fast {
         patch.fast = Some(match argument {

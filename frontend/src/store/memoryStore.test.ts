@@ -52,3 +52,58 @@ it('adapts SQLite entry title and timestamps without dropping its identity or me
     expect(body.entries[0]).toEqual({ id: 'm', category: 'SEMANTIC', title: 'A title', content: 'old', source: 'USER', keywords: 'hint' });
     expect(body.entries[1]).toEqual({ category: 'semantic', title: 'new content', content: 'new content', source: 'USER', keywords: null });
 });
+
+describe('memory document concurrency', () => {
+    it('drops superseded reads and queues only the newest same-scope read behind a write', async () => {
+        let finishSave!: (value: unknown) => void;
+        let finishStale!: (value: unknown) => void;
+        const request = vi.fn()
+            .mockResolvedValueOnce(response(doc('initial')))
+            .mockImplementationOnce(() => new Promise(resolve => { finishStale = resolve; }))
+            .mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }))
+            .mockResolvedValueOnce(response(doc('external', 5)));
+        vi.stubGlobal('fetch', request);
+        const { loadFile, saveRaw } = useMemoryStore.getState();
+        await loadFile();
+        const stale = loadFile();
+        const write = saveRaw('draft');
+        const older = loadFile();
+        const newer = loadFile();
+        expect(await saveRaw('duplicate')).toBe(false);
+        expect(request).toHaveBeenCalledTimes(3);
+        finishSave(response(doc('saved', 4)));
+        expect(await write).toBe(true);
+        expect(await older).toBeNull();
+        expect(await newer).toMatchObject({ content: 'external' });
+        finishStale(response({}, 500));
+        expect(await stale).toBeNull();
+        expect(request).toHaveBeenCalledTimes(4);
+        expect(useMemoryStore.getState()).toMatchObject({ content: 'external', revision: 5, saving: false, loading: false, error: null });
+    });
+
+    it.each(['headers', 'body'])('expires a stalled PUT %s and releases the queued read without hiding the warning', async stage => {
+        vi.useFakeTimers();
+        try {
+            const request = vi.fn().mockResolvedValueOnce(response(doc('initial')))
+                .mockImplementationOnce((_url, { signal }: RequestInit) => {
+                    const pending = new Promise((_resolve, reject) => {
+                        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+                    });
+                    return stage === 'headers' ? pending : Promise.resolve({ ok: true, status: 200, json: () => pending });
+                }).mockResolvedValueOnce(response(doc('restored', 8)));
+            vi.stubGlobal('fetch', request);
+            const { loadFile, saveRaw } = useMemoryStore.getState();
+            await loadFile();
+            const write = saveRaw('pending');
+            const read = loadFile();
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(await write).toBe(false);
+            expect(await read).toMatchObject({ revision: 8 });
+            expect(request).toHaveBeenCalledTimes(3);
+            expect(useMemoryStore.getState().error).toContain('保存超时，结果未确认');
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});

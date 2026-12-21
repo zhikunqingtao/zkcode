@@ -414,7 +414,7 @@ fn io_error(error: &std::io::Error) -> ApiError {
     ApiError::validation_with_code(code, message)
 }
 
-fn hash_file_bounded(
+pub(super) fn hash_file_bounded(
     path: &Path,
     deadline: std::time::Instant,
     remaining: &mut u64,
@@ -482,7 +482,10 @@ fn hash_file_bounded(
     Ok((format!("{:x}", hasher.finalize()), size))
 }
 
-fn deleted_bound_path_integrity(workspace: &Path, path: &Path) -> Result<(), &'static str> {
+pub(super) fn deleted_bound_path_integrity(
+    workspace: &Path,
+    path: &Path,
+) -> Result<(), &'static str> {
     use nix::fcntl::AtFlags;
     use nix::fcntl::{OFlag, open, openat};
     use nix::sys::stat::{Mode, fstatat};

@@ -95,7 +95,6 @@ def _worker(kind: str, payload: dict, output: Any, parent_pid: int, timeout: flo
 
     threading.Thread(target=watchdog, daemon=True).start()
     try:
-        from analyzers.code_path_tracer import _graph_fingerprint
         languages = payload.get("languages") if kind == "endpoints" else None
         skip_tests = not payload.get("options", {}).get("include_tests", False)
 
@@ -103,6 +102,8 @@ def _worker(kind: str, payload: dict, output: Any, parent_pid: int, timeout: flo
             if kind == "complexity":
                 from services.complexity_analyzer import complexity_fingerprint
                 return complexity_fingerprint(payload["project_root"], payload.get("target_path"), payload.get("languages"))
+            # A standalone code-quality installation has no networkx/libcst.
+            from analyzers.code_path_tracer import _graph_fingerprint
             return _graph_fingerprint(payload["project_root"], languages, skip_tests)
 
         fingerprint = current_fingerprint()

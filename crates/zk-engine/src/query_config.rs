@@ -20,8 +20,7 @@ pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 /// 升级档最大输出 token（逐字对照旧 `QueryConfig.ESCALATED_MAX_TOKENS`）。
 ///
-/// 双重语义（与旧实现一致）：既是 [`recommended_max_tokens`] 的上限夹紧值，
-/// 也是截断恢复首次升级的目标值。
+/// 首轮和截断恢复共用 [`recommended_max_tokens`]，同时受模型输出上限约束。
 pub const ESCALATED_MAX_TOKENS: u32 = 65536;
 
 /// `max_tokens` 截断恢复次数上限（逐字对照旧
@@ -112,6 +111,7 @@ mod tests {
             output_tokens: 2_000,
             cache_read_input_tokens: 4_000,
             cache_creation_input_tokens: 0,
+            ..Usage::default()
         };
         let expected =
             10_000.0 * 0.002 / 1000.0 + 2_000.0 * 0.012 / 1000.0 - 4_000.0 * 0.002 * 0.9 / 1000.0;

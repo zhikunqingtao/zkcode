@@ -8,6 +8,7 @@ export interface McpService {
     enabled: boolean;
     status: string;
     toolCount: number;
+    tools?: Array<{ name: string; description?: string }>;
 }
 
 interface ServiceState {
@@ -34,6 +35,12 @@ function parseService(value: unknown): McpService {
         typeof service.scope !== 'string' || typeof service.enabled !== 'boolean' ||
         typeof service.status !== 'string' || typeof service.toolCount !== 'number' ||
         !Number.isSafeInteger(service.toolCount) || service.toolCount < 0) throw new Error('服务状态响应无效');
+    if (service.tools !== undefined && (!Array.isArray(service.tools)
+        || service.tools.length !== service.toolCount
+        || service.tools.some(tool => typeof tool?.name !== 'string' || !tool.name
+            || (tool.description !== undefined && typeof tool.description !== 'string')))) {
+        throw new Error('服务工具目录响应无效');
+    }
     return service as unknown as McpService;
 }
 
@@ -46,8 +53,16 @@ export const useMcpServiceStore = create<ServiceState>((set, get) => ({
         try {
             const result = await responseJson(await fetch('/api/mcp/services'));
             if (!Array.isArray(result.services)) throw new Error('服务列表响应无效');
-            const services = result.services.map(parseService);
-            if (current === revision) set({ services });
+            const services: McpService[] = result.services.map(parseService);
+            if (current === revision) {
+                const previous = get().services;
+                set({ services });
+                for (const service of services) {
+                    if (!service.enabled && previous.some(item => item.name === service.name && item.enabled)) {
+                        useMcpStore.getState().removeServiceDiscovery(service.name);
+                    }
+                }
+            }
         } catch (error) {
             if (current === revision) set({ error: error instanceof Error ? error.message : '服务列表加载失败' });
         } finally {
@@ -62,15 +77,11 @@ export const useMcpServiceStore = create<ServiceState>((set, get) => ({
             const service = parseService(await responseJson(await fetch(`/api/mcp/services/${encodeURIComponent(name)}`, {
                 method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }),
             })));
-            if (service.name !== name) throw new Error('服务状态响应不匹配');
-            set(state => ({ services: state.services.map(item => item.name === name ? service : item) }));
-            if (!service.enabled) {
-                useMcpStore.setState(state => {
-                    const mcpTools = new Map(state.mcpTools); mcpTools.delete(name);
-                    const resources = new Map(state.resources); resources.delete(name);
-                    return { mcpTools, resources, prompts: state.prompts.filter(prompt => prompt.serverName !== name), selectedResource: null, resourceContent: null };
-                });
-            }
+            if (service.name !== name || service.enabled !== enabled) throw new Error('服务状态响应不匹配');
+            // Switching tabs may have dispatched a new list while PATCH was pending.
+            ++revision;
+            set(state => ({ services: state.services.map(item => item.name === name ? service : item), loading: false, error: null }));
+            if (!service.enabled) useMcpStore.getState().removeServiceDiscovery(name);
             return true;
         } catch (error) {
             // The server can have persisted enabled intent before a connection

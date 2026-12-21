@@ -8,7 +8,7 @@ allowed-tools:
   - Glob
 arguments:
   - scope
-argument-hint: "all、实际模块名或短路径；复杂范围放在原对话中"
+argument-hint: "all、模块名或路径，可附加验证范围和限制"
 when_to_use: 用户要求验证代码或需要检查已授权改动是否满足要求时
 effort: medium
 context: inline

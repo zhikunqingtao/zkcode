@@ -9,6 +9,7 @@ use axum::{
 };
 use common::{app_with_config, call, json_body, local_delete, local_get, local_post};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zk_server::config::Config;
 
@@ -64,10 +65,21 @@ async fn fixture() -> Fixture {
     let server = tokio::spawn(async move {
         axum::serve(listener, sidecar).await.unwrap();
     });
+    let (app, project) = analysis_app(&workspace, socket).await;
+    Fixture {
+        app,
+        project,
+        root,
+        seen,
+        server,
+    }
+}
+
+async fn analysis_app(workspace: &Path, socket: PathBuf) -> (Router, String) {
     let mut config = Config::test_config();
     config.python_enabled = true;
     config.python_uds_path = socket;
-    config.workspace_allowed_roots = vec![workspace.clone()];
+    config.workspace_allowed_roots = vec![workspace.to_path_buf()];
     let (mut app, _) = app_with_config(config);
     let (status, _, bytes) = call(
         &mut app,
@@ -79,13 +91,7 @@ async fn fixture() -> Fixture {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{bytes:?}");
     let project = json_body(&bytes)["id"].as_str().unwrap().to_owned();
-    Fixture {
-        app,
-        project,
-        root,
-        seen,
-        server,
-    }
+    (app, project)
 }
 
 #[tokio::test]
@@ -238,6 +244,44 @@ async fn cancellation_is_scoped_and_openapi_uses_native_rust_and_actual_uds() {
 }
 
 #[tokio::test]
+async fn rust_analysis_uses_the_scoped_worker_for_routes_changes_and_complexity() {
+    let mut f = fixture().await;
+    std::fs::write(f.root.join("lib.rs"), "fn entry() {}\n").unwrap();
+    for (path, body) in [
+        (
+            "/api/code-path/endpoints",
+            json!({"projectId":f.project,"languages":["rust"]}),
+        ),
+        (
+            "/api/analysis/change-impact",
+            json!({"projectId":f.project,"filePath":"lib.rs","changedLines":[1],"depth":3}),
+        ),
+        (
+            "/api/code-quality/complexity",
+            json!({"projectId":f.project,"targetPath":"lib.rs","languages":["rust"]}),
+        ),
+    ] {
+        let (status, _, bytes) = call(&mut f.app, local_post(path, Some(body.to_string()))).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {bytes:?}");
+        let payload = f.seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(payload["analysis_owner"], format!("project:{}", f.project));
+        if body.get("languages").is_some() {
+            assert_eq!(payload["languages"], json!(["rust"]));
+        } else {
+            assert_eq!(
+                payload["file_path"],
+                f.root
+                    .canonicalize()
+                    .unwrap()
+                    .join("lib.rs")
+                    .to_str()
+                    .unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn change_impact_is_scoped_validated_and_never_accepts_verification_claims() {
     let mut f = fixture().await;
     let (status, _, bytes) = call(
@@ -335,7 +379,7 @@ async fn complexity_uses_authorized_worker_contract_and_rejects_untrusted_paths(
     );
     for body in [
         json!({"projectRoot":f.root}),
-        json!({"projectId":f.project,"languages":["rust"]}),
+        json!({"projectId":f.project,"languages":["invalid"]}),
         json!({"projectId":f.project,"targetPath":"../"}),
     ] {
         let (status, _, _) = call(
@@ -364,4 +408,146 @@ async fn complexity_uses_authorized_worker_contract_and_rejects_untrusted_paths(
         StatusCode::BAD_GATEWAY,
         "worker cannot return paths outside its bound root"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the locked Python sidecar venv (or ZK_ANALYSIS_TEST_PYTHON)"]
+async fn rust_analysis_crosses_the_real_sidecar_and_worker_boundary() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use zk_server::python::{CodeIntelTool, PythonClient};
+    use zk_tools::{Tool, ToolContext};
+
+    struct Workspace(PathBuf);
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = Path::new("/tmp").join(format!("zk-rust-analysis-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let folder = Workspace(root);
+    let workspace = folder.0.canonicalize().unwrap();
+    let socket = workspace.join("analysis.sock");
+    let service = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python-service")
+        .canonicalize()
+        .unwrap();
+    let python = std::env::var_os("ZK_ANALYSIS_TEST_PYTHON")
+        .map_or_else(|| service.join(".venv/bin/python"), PathBuf::from);
+    let source = r#"// 本地静态分析
+use axum::{routing::get, Router};
+fn router() { Router::new().route("/items", get(list_items)); }
+async fn list_items() -> usize { count() }
+fn count() -> usize { 3 }
+"#;
+    std::fs::write(workspace.join("lib.rs"), source).unwrap();
+    let mut sidecar = tokio::process::Command::new(python)
+        .args([
+            "-B",
+            "-m",
+            "uvicorn",
+            "main:app",
+            "--log-level",
+            "error",
+            "--uds",
+        ])
+        .arg(&socket)
+        .current_dir(&workspace)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &workspace)
+        .env("PYTHONPATH", service.join("src"))
+        .env("WORKSPACE_ROOT", &workspace)
+        .env("ZK_WORKSPACE_ALLOWED_ROOTS", &workspace)
+        .env("PLAYWRIGHT_BROWSERS_PATH", workspace.join("no-browsers"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let client = Arc::new(PythonClient::new(socket.clone()));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !client.is_healthy().await {
+            assert!(sidecar.try_wait().unwrap().is_none(), "sidecar exited");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.refresh_capabilities().await;
+    for domain in ["CODE_INTEL", "CODE_QUALITY", "ANALYSIS"] {
+        assert!(client.is_capability_available(domain).await, "{domain}");
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let result = CodeIntelTool::new(client)
+        .execute(
+            json!({"action":"parse", "language":"Rust", "content":source}),
+            ToolContext::new(tokio_util::sync::CancellationToken::new(), tx),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    let parsed: Value = serde_json::from_str(&result.content).unwrap();
+    assert_eq!(parsed["symbols"][1]["name"], "list_items");
+    assert_eq!(parsed["imports"][0], "use axum::{routing::get, Router};");
+
+    check_rust_adapters(&workspace, socket).await;
+    sidecar.kill().await.unwrap();
+}
+
+async fn check_rust_adapters(workspace: &Path, socket: PathBuf) {
+    let (mut app, project) = analysis_app(workspace, socket).await;
+    for (url, mut payload, pointer, expected) in [
+        (
+            "/api/code-path/endpoints",
+            json!({"languages":["rust"]}),
+            "/endpoints/0/path",
+            json!("/items"),
+        ),
+        (
+            "/api/code-path/trace",
+            json!({"entryFile":"lib.rs","entryFunction":"list_items","maxDepth":2}),
+            "/nodes/1/name",
+            json!("count"),
+        ),
+        (
+            "/api/analysis/change-impact",
+            json!({"filePath":"lib.rs","changedLines":[5],"depth":3}),
+            "/data/impact_nodes/1/name",
+            json!("list_items"),
+        ),
+        (
+            "/api/code-quality/complexity",
+            json!({"languages":["rust"]}),
+            "/data/stats/total_files",
+            json!(1),
+        ),
+        (
+            "/api/code-diagrams/generate",
+            json!({"diagramType":"sequence","target":"GET /items"}),
+            "/metadata/edgesCount",
+            json!(1),
+        ),
+        (
+            "/api/code-diagrams/generate",
+            json!({"diagramType":"flowchart","target":"crate::list_items"}),
+            "/metadata/languagesAnalyzed/0",
+            json!("rust"),
+        ),
+    ] {
+        payload["projectId"] = json!(project);
+        let (status, _, bytes) = call(&mut app, local_post(url, Some(payload.to_string()))).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{url}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let body = json_body(&bytes);
+        assert_eq!(body.pointer(pointer), Some(&expected), "{url}: {body}");
+    }
 }

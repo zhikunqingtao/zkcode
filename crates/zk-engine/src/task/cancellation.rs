@@ -24,14 +24,41 @@ pub(super) struct CancellationFence {
     reaper_started: AtomicBool,
 }
 
-pub(super) fn release_active(inner: &TaskRuntimeInner, task_id: &str) {
-    if let Some((_, active)) = inner.active.remove(task_id)
-        && inner
-            .cancellation_fences
-            .get(&active.run_id)
-            .is_some_and(|fence| fence.reconciled.load(Ordering::Acquire))
+/// Select the cleanup grace and preserve interrupted output even when a local
+/// stop signalled the executor before `SQLite` recorded the timeout. The terminal
+/// writer still reconciles the fence before publishing any result.
+pub(super) async fn timeout_requested(inner: &TaskRuntimeInner, run_id: &str) -> bool {
+    if let Ok(Some(run)) = inner.db.find_run_by_id(run_id).await
+        && let Some(reason) = run.requested_exit_reason
     {
-        inner.cancellation_fences.remove(&active.run_id);
+        return reason == zk_db::run::EXIT_TIMEOUT;
+    }
+    inner
+        .cancellation_fences
+        .get(run_id)
+        .is_some_and(|fence| fence.exit_reason == zk_db::run::EXIT_TIMEOUT)
+}
+
+pub(super) fn release_active(inner: &TaskRuntimeInner, task_id: &str, run_id: &str) {
+    let Some((_, active)) = inner
+        .active
+        .remove_if(task_id, |_, owner| owner.run_id == run_id)
+    else {
+        return;
+    };
+    // Waiters and permits hold an Arc. Check while the map entry is locked,
+    // so a concurrent sibling always joins the same semaphore until it is idle.
+    inner
+        .root_slots
+        .remove_if(&active.task.root_task_id, |_, slots| {
+            Arc::strong_count(slots) == 1
+        });
+    if inner
+        .cancellation_fences
+        .get(run_id)
+        .is_some_and(|fence| fence.reconciled.load(Ordering::Acquire))
+    {
+        inner.cancellation_fences.remove(run_id);
     }
 }
 

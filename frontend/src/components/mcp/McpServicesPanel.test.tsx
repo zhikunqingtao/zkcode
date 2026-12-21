@@ -29,3 +29,28 @@ it('displays persistence errors without claiming that the switch changed', async
     expect(await screen.findByRole('alert')).toHaveTextContent('配置保存失败');
     expect(control).toHaveAttribute('aria-checked', 'true');
 });
+
+it('searches published tools and their local labels, and removes them after disabling the service', async () => {
+    const beta = { ...alpha, name: 'beta', status: 'connected', toolCount: 1, tools: [{ name: 'mcp__beta__catalog', description: '产品目录' }] };
+    const fetch = vi.fn().mockResolvedValueOnce(response({ services: [alpha, beta] }))
+        .mockResolvedValueOnce(response({ ...beta, enabled: false, status: 'disabled', toolCount: 0, tools: [] }));
+    vi.stubGlobal('fetch', fetch);
+    render(<McpServicesPanel />);
+    await screen.findByRole('switch', { name: 'beta 服务' });
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: 'CATALOG' } });
+    expect(screen.queryByRole('switch', { name: 'alpha 服务' })).toBeNull();
+    expect(screen.getByText('mcp__beta__catalog').closest('details')).toHaveAttribute('open');
+    fireEvent.change(input, { target: { value: '产品目录' } });
+    fireEvent.click(screen.getByRole('switch', { name: 'beta 服务' }));
+    expect(await screen.findByText(/没有匹配/)).toBeVisible();
+    expect(screen.queryByText('mcp__beta__catalog')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('rejects a directory whose tools disagree with the policy-filtered count', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ services: [{ ...alpha, tools: [{ name: 'stale' }] }] })));
+    render(<McpServicesPanel />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('服务工具目录响应无效');
+    expect(screen.queryByText('stale')).toBeNull();
+});

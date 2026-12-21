@@ -50,7 +50,7 @@ const DEFAULT_THEME: ThemeConfig = {
     galaxyFx: { enabled: false },
 };
 
-export const DEFAULT_MODEL = 'qwen3.8-max-0902';
+export const DEFAULT_MODEL = 'deepseek-v4.1-flash';
 /** 旧 system 偏好按当前系统外观迁移一次；未知值回退浅色。 */
 export function normalizeThemeMode(mode: unknown): ThemeConfig['mode'] {
     if (mode === 'system' || mode === 'light' || mode === 'dark' || mode === 'glass' || mode === 'spaceship'

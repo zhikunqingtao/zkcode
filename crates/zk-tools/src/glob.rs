@@ -7,9 +7,11 @@
 //! 元数据 `filenames` / `numFiles` / `durationMs` / `truncated`、错误码
 //! `GLOB_UNC_PATH_DENIED` / `GLOB_DIRECTORY_NOT_FOUND`。
 //!
+//! 可选 scope 采用上游 `SearchStrategyRouter` 的分层检索优先级。
+//! 检索范围仍由 path 决定，提示只影响匹配顺序，不读取额外目录或执行 Git。
+//!
 //! 差异（留痕 docs/compatibility.md §4）：
-//! - 旧 `GLOB_PATH_DENIED`（`PathSecurityService` 递归读根鉴权）与受保护
-//!   目录/文件名过滤属 2.5 权限管线，本阶段不实现；
+//! - 显式根目录沿用授权网关，根下敏感目录和凭据文件与 Grep、ListDir 共用排除规则；
 //! - 旧描述声称「按修改时间排序」但实现未排序（遍历序），本实现改为
 //!   **路径字典序**稳定输出（消除文件系统遍历序不确定性）；
 //! - 旧遍历不看 `.gitignore`，本实现同样默认不看（`standard_filters(false)`），
@@ -20,11 +22,12 @@
 //!   为逐字保真，`**/` 前导模式额外要求相对路径含分隔符（见
 //!   [`requires_separator`]）。
 
-use std::path::Path;
+use std::collections::{BTreeSet, BinaryHeap};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use futures::future::BoxFuture;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::input::{
     RESULTS_TRUNCATED, failure, optional_str, optional_usize, required_str, resolve_path,
@@ -41,14 +44,15 @@ pub const MAX_GLOB_MAX_RESULTS: usize = 5_000;
 /// 结果字符上限（旧 `MAX_RESULT_SIZE_CHARS = 100_000`）。
 pub const MAX_GLOB_RESULT_CHARS: usize = 100_000;
 
-/// VCS 元目录（旧 `VCS_EXCLUDE` 六项逐字对照）。
-const VCS_EXCLUDE: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
-
 /// glob 文件搜索工具（名 `Glob`）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GlobTool;
 
 impl Tool for GlobTool {
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Independent
+    }
+
     fn name(&self) -> &'static str {
         "Glob"
     }
@@ -73,6 +77,14 @@ impl Tool for GlobTool {
                 "max_results": {
                     "type": "integer",
                     "description": "Maximum number of results to return (default: 200)."
+                },
+                "scope": {
+                    "type":"object","additionalProperties":false,
+                    "description":"Opt in to relevance ranking. Use {} for recent files in this session. Hints are relative to the search directory and cannot extend it.",
+                    "properties":{
+                        "active_file":{"type":"string","description":"Prioritize files in this directory first."},
+                        "git_changed_files":{"type":"array","maxItems":256,"items":{"type":"string"},"description":"Changed files from a previous Git inspection. Glob does not run Git."}
+                    }
                 }
             },
             "required": ["pattern"]
@@ -124,18 +136,107 @@ async fn run(input: serde_json::Value, ctx: ToolContext) -> ToolOutput {
     let max_results = optional_usize(&input, "max_results")
         .unwrap_or(DEFAULT_GLOB_MAX_RESULTS)
         .clamp(1, MAX_GLOB_MAX_RESULTS);
+    let scope = match input.get("scope") {
+        None => None,
+        Some(raw) => match SearchScope::parse(raw, &root, ctx.session_id()) {
+            Some(scope) => Some(scope),
+            None => {
+                return failure(
+                    "GLOB_SCOPE_INVALID",
+                    "Use relative file hints under the search directory",
+                );
+            }
+        },
+    };
     let started = Instant::now();
-    let target = root.clone();
-    let Ok(hits) =
-        tokio::task::spawn_blocking(move || search(&target, &matcher, need_separator, max_results))
-            .await
+    let Ok((hits, scope)) = tokio::task::spawn_blocking(move || {
+        let hits = search(
+            &root,
+            &matcher,
+            need_separator,
+            max_results,
+            scope.as_ref(),
+            &ctx.cancel,
+        );
+        (hits, scope)
+    })
+    .await
     else {
         return failure(
             "GLOB_SEARCH_IO_FAILED",
             format!("{display}: walk task failed"),
         );
     };
-    finish(&hits, max_results, started)
+    let Some(hits) = hits else {
+        return failure("GLOB_CANCELLED", "Search cancelled");
+    };
+    let mut output = finish(&hits, max_results, started);
+    if let (Some(scope), Some(metadata)) = (scope, output.metadata.as_mut()) {
+        let sources = hits
+            .iter()
+            .map(|path| match scope.rank(Path::new(path)) {
+                0 => "activeDirectory",
+                1 => "recentDirectory",
+                2 => "gitChanged",
+                _ => "global",
+            })
+            .collect::<Vec<_>>();
+        metadata["structuredResult"]["matchScopes"] = json!(sources);
+    }
+    output
+}
+
+#[derive(Default)]
+struct SearchScope {
+    active: Option<PathBuf>,
+    recent: BTreeSet<PathBuf>,
+    changed: BTreeSet<PathBuf>,
+}
+
+impl SearchScope {
+    fn parse(raw: &Value, root: &Path, session_id: Option<&str>) -> Option<Self> {
+        let relative = |value: &Value| {
+            let path = Path::new(value.as_str()?);
+            (path.file_name().is_some()
+                && path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))))
+            .then(|| path.to_owned())
+        };
+        let mut scope = Self::default();
+        for (key, value) in raw.as_object()? {
+            match key.as_str() {
+                "active_file" => scope.active = Some(relative(value)?.parent()?.to_owned()),
+                "git_changed_files" => {
+                    let paths = value.as_array()?;
+                    if paths.len() > 256 {
+                        return None;
+                    }
+                    for file in paths {
+                        scope.changed.insert(relative(file)?);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if let Some(session) = session_id.filter(|id| !id.is_empty()) {
+            scope.recent = crate::file_state::global().recent_directories(session, root);
+        }
+        Some(scope)
+    }
+
+    fn rank(&self, path: &Path) -> u8 {
+        let directory = path.parent().unwrap_or(Path::new(""));
+        if self.active.as_deref() == Some(directory) {
+            0
+        } else if self.recent.contains(directory) {
+            1
+        } else if self.changed.contains(path) {
+            2
+        } else {
+            3
+        }
+    }
 }
 
 /// 结果组装（字符上限截断 + 旧四元元数据）。
@@ -170,19 +271,20 @@ fn search(
     matcher: &globset::GlobMatcher,
     need_separator: bool,
     max_results: usize,
-) -> Vec<String> {
+    scope: Option<&SearchScope>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<Vec<String>> {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .standard_filters(false)
         .follow_links(false)
-        .filter_entry(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_none_or(|name| !VCS_EXCLUDE.contains(&name))
-        });
+        .filter_entry(crate::safe_file::search_entry);
     let mut hits = Vec::new();
+    let mut ranked = BinaryHeap::new();
     for entry in builder.build().flatten() {
+        if cancel.is_cancelled() {
+            return None;
+        }
         if hits.len() >= max_results {
             break;
         }
@@ -197,11 +299,29 @@ fn search(
             continue;
         }
         if matcher.is_match(relative) {
-            hits.push(text.into_owned());
+            if let Some(scope) = scope {
+                // Rank before truncating so a late high-priority hit can replace
+                // an early low-priority hit without storing the whole tree.
+                ranked.push((scope.rank(relative), text.into_owned()));
+                if ranked.len() > max_results {
+                    ranked.pop();
+                }
+            } else {
+                hits.push(text.into_owned());
+            }
         }
     }
+    if scope.is_some() {
+        return Some(
+            ranked
+                .into_sorted_vec()
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect(),
+        );
+    }
     hits.sort_unstable();
-    hits
+    Some(hits)
 }
 
 #[cfg(test)]
@@ -262,6 +382,71 @@ mod tests {
             )
             .await;
         assert_eq!(output.content, "a.rs");
+    }
+
+    #[tokio::test]
+    async fn boosts_matching_paths_before_cutoff_without_enlarging_the_scope() {
+        let root = fixture("ranked");
+        let session = uuid::Uuid::new_v4().to_string();
+        let touched = root.join("src/deep/c.rs");
+        crate::file_state::global().mark_read(
+            &session,
+            touched.to_str().unwrap(),
+            "",
+            None,
+            None,
+            false,
+        );
+        for dir in ["other", "more", "node_modules"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("sample.rs"), "").unwrap();
+        }
+        std::fs::write(root.join("src/.ENV.other"), "").unwrap();
+        let input = json!({"pattern":"**/*","max_results":3,
+            "scope":{"active_file":"src/b.rs","git_changed_files":["other/sample.rs","src/deep/c.rs","node_modules/sample.rs","src/.ENV.other"]}});
+        let output = GlobTool
+            .execute(input.clone(), ctx(&root).with_session_id(&session))
+            .await;
+        assert!(
+            output
+                .content
+                .starts_with("src/b.rs\nsrc/deep/c.rs\nother/sample.rs\n"),
+            "{}",
+            output.content
+        );
+        let metadata = &output.metadata.unwrap()["structuredResult"];
+        assert_eq!(
+            metadata["matchScopes"],
+            json!(["activeDirectory", "recentDirectory", "gitChanged"])
+        );
+        assert_eq!(metadata["truncated"], true);
+        let other = GlobTool.execute(input, ctx(&root)).await;
+        assert_eq!(
+            other.metadata.unwrap()["structuredResult"]["matchScopes"],
+            json!(["activeDirectory", "gitChanged", "gitChanged"])
+        );
+        let plain = GlobTool
+            .execute(json!({"pattern":"**/*"}), ctx(&root))
+            .await;
+        assert!(!plain.content.contains("node_modules"));
+        assert!(!plain.content.contains(".ENV"));
+        assert!(
+            plain.metadata.unwrap()["structuredResult"]
+                .get("matchScopes")
+                .is_none()
+        );
+        for raw in [
+            json!({"active_file":"../outside"}),
+            json!({"git_changed_files":["/another"]}),
+            json!({"root":"elsewhere"}),
+        ] {
+            let output = GlobTool
+                .execute(json!({"pattern":"*","scope":raw}), ctx(&root))
+                .await;
+            assert!(output.content.contains("GLOB_SCOPE_INVALID"));
+        }
+        crate::file_state::global().remove_session(&session);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

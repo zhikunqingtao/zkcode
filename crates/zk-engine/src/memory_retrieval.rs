@@ -22,6 +22,7 @@ const RERANK_PROMPT: &str = "Rank memory candidates by relevance to the query. A
 #[derive(Default)]
 pub struct MemoryRetriever {
     reranker: Option<Arc<AuxiliaryQuery>>,
+    include_global_preferences: bool,
 }
 
 impl MemoryRetriever {
@@ -30,7 +31,15 @@ impl MemoryRetriever {
     pub fn with_reranker(reranker: Arc<AuxiliaryQuery>) -> Self {
         Self {
             reranker: Some(reranker),
+            ..Self::default()
         }
+    }
+
+    /// Allow user-authored global preferences only in eligible root chat prompts.
+    #[must_use]
+    pub fn with_global_preferences(mut self, enabled: bool) -> Self {
+        self.include_global_preferences = enabled;
+        self
     }
 
     /// Retrieve only this scope, preserving non-candidate memories after ranked entries.
@@ -44,14 +53,47 @@ impl MemoryRetriever {
         query: &str,
         execution: MemoryRetrievalExecution<'_>,
     ) -> Result<Vec<MemoryRecord>, DbError> {
-        let snapshot = db.memory_snapshot(target.clone()).await?;
-        let (local, candidate_count) = local_order(snapshot.entries, query);
-        let Some(reranker) = &self.reranker else {
-            return Ok(local);
+        self.retrieve_for_prompt(db, target, query, false, execution)
+            .await
+            .map(|(entries, _)| entries)
+    }
+
+    /// Preferences are ordered locally and never enter the auxiliary model's
+    /// candidate set. Both scopes are re-read together after a slow ranking call.
+    pub(crate) async fn retrieve_for_prompt(
+        &self,
+        db: &Db,
+        target: MemoryTarget,
+        query: &str,
+        allow_preferences: bool,
+        execution: MemoryRetrievalExecution<'_>,
+    ) -> Result<(Vec<MemoryRecord>, Vec<MemoryRecord>), DbError> {
+        let owner = (self.include_global_preferences && allow_preferences)
+            .then(|| execution.attribution.clone());
+        let read = || async {
+            if let Some(owner) = &owner {
+                db.project_prompt_with_user_preferences(
+                    target.clone(),
+                    &owner.task_id,
+                    &owner.run_id,
+                )
+                .await
+            } else {
+                db.memory_snapshot(target.clone())
+                    .await
+                    .map(|snapshot| (snapshot, Vec::new()))
+            }
         };
-        if candidate_count < 2 || execution.cancel.is_cancelled() {
-            return Ok(local);
-        }
+        let (snapshot, preferences) = read().await?;
+        let (local, candidate_count) = local_order(snapshot.entries, query);
+        let Some(reranker) = self
+            .reranker
+            .as_ref()
+            .filter(|_| candidate_count >= 2 && !execution.cancel.is_cancelled())
+        else {
+            return Ok((local, local_order(preferences, query).0));
+        };
+        drop(preferences);
         let candidates = &local[..candidate_count];
         let input = serde_json::json!({
             "revision": snapshot.revision,
@@ -85,17 +127,12 @@ impl MemoryRetriever {
         }
         // This read is mandatory even on provider failure: a slow call must not
         // resurrect entries deleted or edited while it was in flight.
-        let current = db.memory_snapshot(target).await?;
+        let (current, preferences) = read().await?;
         let ranked = result
             .ok()
             .and_then(|raw| validated_order(&raw, snapshot.revision, candidates));
-        Ok(reconcile_snapshot(
-            local,
-            snapshot.revision,
-            current,
-            query,
-            ranked,
-        ))
+        let project = reconcile_snapshot(local, snapshot.revision, current, query, ranked);
+        Ok((project, local_order(preferences, query).0))
     }
 }
 
@@ -345,6 +382,9 @@ mod tests {
             let first = stream::once(async move {
                 if edit {
                     db.delete_memory(target, "a").await.unwrap();
+                    db.delete_memory(MemoryTarget::global(), "foreign")
+                        .await
+                        .unwrap();
                 }
                 ProviderEvent::TextDelta { text: output }
             });
@@ -356,6 +396,7 @@ mod tests {
                         output_tokens: 16,
                         cache_read_input_tokens: 0,
                         cache_creation_input_tokens: 0,
+                        ..zk_protocol::Usage::default()
                     }),
                 },
             ]))))
@@ -393,9 +434,16 @@ mod tests {
                 cost_limit_nanos_usd: Some(1_000_000_000),
                 deadline_at_ms: Some(zk_db::time::now_millis() + 60_000),
             };
-            db.start_root_run_with_budget("run", &session.id, None, MODEL, &limits)
-                .await
-                .unwrap();
+            db.start_conversation_run_with_policy(
+                "run",
+                &session.id,
+                MODEL,
+                Some(&limits),
+                0,
+                &zk_db::tool_ceiling::ToolCeiling::default(),
+            )
+            .await
+            .unwrap();
             let task = db.find_run_by_id("run").await.unwrap().unwrap().task_id;
             let mut registry = ProviderRegistry::new();
             registry.register(
@@ -410,13 +458,15 @@ mod tests {
             let retriever = MemoryRetriever::with_reranker(Arc::new(AuxiliaryQuery::new(
                 Arc::new(registry),
                 MODEL.into(),
-            )));
+            )))
+            .with_global_preferences(true);
             let cancel = CancellationToken::new();
-            let result = retriever
-                .retrieve(
+            let (result, personal) = retriever
+                .retrieve_for_prompt(
                     &db,
                     target,
                     "Rust",
+                    true,
                     MemoryRetrievalExecution {
                         attribution: LlmExecutionAttribution::new(&task, "run", "memory_rerank"),
                         limits,
@@ -425,6 +475,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            if mode == 2 {
+                assert!(personal.is_empty(), "deleted global entry must not return");
+            } else {
+                assert_eq!(personal.len(), 1);
+                assert_eq!(personal[0].id, "foreign");
+            }
             let ids = result
                 .iter()
                 .map(|entry| entry.id.as_str())

@@ -64,3 +64,52 @@ pub fn open_bound_directory(_path: &Path) -> std::io::Result<std::fs::File> {
         "descriptor-anchored reads require a Unix host",
     ))
 }
+
+/// Ignore protected names below an explicitly authorized search root. No
+/// untrusted ranking hint or ignore-file option may remove this filter.
+pub(crate) fn search_entry(entry: &ignore::DirEntry) -> bool {
+    entry.depth() == 0
+        || !protected_descendant(
+            &entry.file_name().to_string_lossy(),
+            entry.file_type().is_some_and(|kind| kind.is_dir()),
+        )
+}
+
+/// Check a relative file path before resolution and after resolving any aliases.
+/// This does not authorize opening a file or following symlinks.
+#[must_use]
+pub fn searchable_relative_file(relative: &Path) -> bool {
+    let mut parts = relative.components().peekable();
+    if parts.peek().is_none() {
+        return false;
+    }
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        if protected_descendant(&name.to_string_lossy(), parts.peek().is_some()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn protected_descendant(name: &str, directory: bool) -> bool {
+    use zk_core::protected_paths::{DANGEROUS_DIRECTORIES, DANGEROUS_FILES};
+    if [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"]
+        .iter()
+        .any(|entry| name.eq_ignore_ascii_case(entry))
+    {
+        return true;
+    }
+    if directory {
+        DANGEROUS_DIRECTORIES
+            .iter()
+            .any(|entry| name.eq_ignore_ascii_case(entry))
+    } else {
+        name.to_ascii_lowercase().starts_with(".env")
+            || DANGEROUS_FILES
+                .iter()
+                .any(|entry| name.eq_ignore_ascii_case(entry))
+    }
+}

@@ -4,7 +4,7 @@
 通过 tree-sitter 解析方法体的 AST，提取控制流结构（if/else、循环、
 try/catch、switch/case），生成 Mermaid flowchart TD 语法。
 
-- 支持 Java 和 Python 两种语言
+- 支持 Rust、Java 和 Python
 - 嵌套深度限制（默认 3 层）
 - 超过嵌套限制的分支折叠为单节点
 """
@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from .call_graph_builder import SKIP_DIRS
+from .call_graph_builder import CallGraphBuilder
 from .diagram_models import DiagramMetadata, DiagramResult
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,7 @@ class FlowChartGenerator:
         self,
         target: str,
         depth: int = 3,
+        include_tests: bool = False,
     ) -> DiagramResult:
         """
         生成指定方法的流程图。
@@ -78,7 +79,7 @@ class FlowChartGenerator:
         depth = max(1, min(5, depth))
 
         try:
-            method_info = self._find_method(target)
+            method_info = self._find_method(target, skip_tests=not include_tests)
             if method_info is None:
                 elapsed = (time.monotonic() - start_time) * 1000
                 warnings.append(f"未找到匹配 '{target}' 的方法定义")
@@ -152,7 +153,7 @@ class FlowChartGenerator:
     # ── 方法定位 ──────────────────────────────────────────
 
     def _find_method(
-        self, target: str
+        self, target: str, skip_tests: bool = True
     ) -> Optional[Tuple[str, str, str, str]]:
         """
         在项目中搜索匹配 target 的方法定义。
@@ -170,18 +171,45 @@ class FlowChartGenerator:
 
         root = Path(self._project_root)
 
-        result = self._search_java_method(root, class_name, method_name)
+        if "::" in target:
+            return self._search_rust_method(root, target, skip_tests)
+
+        result = self._search_java_method(root, class_name, method_name, skip_tests)
         if result:
             return result
 
-        result = self._search_python_method(root, class_name, method_name)
+        result = self._search_python_method(root, class_name, method_name, skip_tests)
         if result:
             return result
 
-        return None
+        return self._search_rust_method(root, target, skip_tests)
+
+    def _search_rust_method(
+        self, root: Path, target: str, skip_tests: bool,
+    ) -> Optional[Tuple[str, str, str, str]]:
+        """Use the graph's exact AST declarations; do not pick an arbitrary overload."""
+        from services.tree_sitter_service import TreeSitterService
+        from .rust_graph import _functions, _module
+
+        parser = TreeSitterService()
+        if not parser.is_available():
+            return None
+        parts = tuple(target.replace("::", ".").removeprefix("crate.").split("."))
+        match = None
+        for path in CallGraphBuilder()._iter_files(root, {".rs"}, skip_tests):
+            source = path.read_text(encoding="utf-8")
+            if parts[-1] not in source:
+                continue
+            tree = parser.parse(source, "rust")
+            for fn, node in _functions(tree, _module(path, root), skip_tests):
+                if fn.key[-len(parts):] == parts:
+                    if match:
+                        return None
+                    match = (str(path), "rust", node.text.decode("utf-8"), fn.name)
+        return match
 
     def _search_java_method(
-        self, root: Path, class_name: Optional[str], method_name: str,
+        self, root: Path, class_name: Optional[str], method_name: str, skip_tests: bool,
     ) -> Optional[Tuple[str, str, str, str]]:
         """在 Java 文件中搜索方法"""
         try:
@@ -193,11 +221,7 @@ class FlowChartGenerator:
         if not ts.is_available():
             return None
 
-        for path in root.rglob("*.java"):
-            if path.is_symlink():
-                continue
-            if any(part in SKIP_DIRS for part in path.parts):
-                continue
+        for path in CallGraphBuilder()._iter_files(root, {".java"}, skip_tests):
             if class_name and class_name not in path.stem:
                 continue
             try:
@@ -220,9 +244,9 @@ class FlowChartGenerator:
         if node.type == "method_declaration":
             name_node = node.child_by_field_name("name")
             if name_node:
-                name = code[name_node.start_byte:name_node.end_byte]
+                name = name_node.text.decode("utf-8")
                 if name == method_name:
-                    return (code[node.start_byte:node.end_byte], name)
+                    return (node.text.decode("utf-8"), name)
         for child in node.children:
             result = self._find_java_method_node(child, code, class_name, method_name)
             if result:
@@ -230,14 +254,10 @@ class FlowChartGenerator:
         return None
 
     def _search_python_method(
-        self, root: Path, class_name: Optional[str], method_name: str,
+        self, root: Path, class_name: Optional[str], method_name: str, skip_tests: bool,
     ) -> Optional[Tuple[str, str, str, str]]:
         """在 Python 文件中搜索方法"""
-        for path in root.rglob("*.py"):
-            if path.is_symlink():
-                continue
-            if any(part in SKIP_DIRS for part in path.parts):
-                continue
+        for path in CallGraphBuilder()._iter_files(root, {".py"}, skip_tests):
             try:
                 code = path.read_text(encoding="utf-8", errors="replace")
                 if class_name:
@@ -502,11 +522,11 @@ class FlowChartGenerator:
             return fold_id
 
         for child in node.children:
-            if child.type == "if_statement":
+            if child.type in ("if_statement", "if_expression"):
                 cond_node = child.child_by_field_name("condition")
                 cond_text = ""
                 if cond_node:
-                    cond_text = code[cond_node.start_byte:cond_node.end_byte][:40]
+                    cond_text = cond_node.text.decode("utf-8")[:40]
                 cond_id = id_gen.next()
                 esc = _escape_mermaid_flow(cond_text)
                 nodes.append(f'    {cond_id}{{{{"{esc}?"}}}}')
@@ -524,8 +544,9 @@ class FlowChartGenerator:
                 prev_id = merge_id
 
             elif child.type in ("for_statement", "while_statement",
-                                "enhanced_for_statement"):
-                raw = code[child.start_byte:child.end_byte]
+                                "enhanced_for_statement", "for_expression",
+                                "while_expression", "loop_expression"):
+                raw = child.text.decode("utf-8")
                 loop_text = raw.split("{")[0].strip()[:40]
                 loop_id = id_gen.next()
                 esc = _escape_mermaid_flow(loop_text)
@@ -574,8 +595,28 @@ class FlowChartGenerator:
                     edges.append(f"    {switch_id} --> {merge_id}")
                 prev_id = merge_id
 
-            elif child.type == "return_statement":
-                raw = code[child.start_byte:child.end_byte].strip()[:30]
+            elif child.type == "match_expression":
+                subject = child.child_by_field_name("value")
+                body = child.child_by_field_name("body")
+                if not subject or not body:
+                    continue
+                choice_id, merge_id = id_gen.next(), id_gen.next()
+                label = _escape_mermaid_flow(subject.text.decode("utf-8")[:40])
+                nodes.append(f'    {choice_id}{{{{"match {label}"}}}}')
+                nodes.append(f'    {merge_id}(["合并"])')
+                edges.append(f"    {prev_id} --> {choice_id}")
+                for arm in body.named_children:
+                    pattern = arm.child_by_field_name("pattern")
+                    if not pattern:
+                        continue
+                    case_id = id_gen.next()
+                    case = _escape_mermaid_flow(pattern.text.decode("utf-8")[:40])
+                    nodes.append(f'    {case_id}["{case}"]')
+                    edges.extend([f"    {choice_id} --> {case_id}", f"    {case_id} --> {merge_id}"])
+                prev_id = merge_id
+
+            elif child.type in ("return_statement", "return_expression"):
+                raw = child.text.decode("utf-8").strip()[:30]
                 ret_id = id_gen.next()
                 nodes.append(f'    {ret_id}(["{_escape_mermaid_flow(raw)}"])')
                 edges.append(f"    {prev_id} --> {ret_id}")
@@ -587,8 +628,17 @@ class FlowChartGenerator:
                     current_depth + 1, max_depth, warnings,
                 )
 
+            elif child.type == "expression_statement" and any(
+                expr.type in {"if_expression", "while_expression", "for_expression",
+                              "loop_expression", "match_expression", "return_expression"}
+                for expr in child.named_children
+            ):
+                prev_id = self._walk_java_flow(
+                    child, code, id_gen, nodes, edges, prev_id, current_depth, max_depth, warnings
+                )
+
             elif child.type == "expression_statement":
-                raw = code[child.start_byte:child.end_byte].strip()[:40]
+                raw = child.text.decode("utf-8").strip()[:40]
                 if raw:
                     stmt_id = id_gen.next()
                     nodes.append(f'    {stmt_id}["{_escape_mermaid_flow(raw)}"]')

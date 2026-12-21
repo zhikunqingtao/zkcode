@@ -1,31 +1,12 @@
-//! `OpenAI` 兼容 Provider：请求构建、SSE 增量解析与流式事件组装。
+//! `OpenAI` 兼容渠道的请求构建、流式解析和终止校验。
 //!
-//! 逐字段对照旧 `OpenAiCompatibleProvider.java`（788 行，只读权威规格）：
-//! - 请求构建（L245-498 `buildOpenAiRequest` / `buildBaseRequest`）：
-//!   `model`、`max_tokens`（kimi- 系列换名 `max_completion_tokens`）、
-//!   `messages`（system 前置；tool 结果 → `{role:"tool", tool_call_id,
-//!   content}`；assistant 携带 `tool_calls` 时 content 空 → `null`）、
-//!   `stream: true`、`stream_options: {include_usage: true}`、思考参数
-//!   （deepseek-v4-* / Kimi K3、K3.1 Pro 与 Highspeed / GLM-5.3 / qwen3.8-* / qwen3.7-* / qwen3.6-*
-//!   按模型族判定）、`tools`。
-//! - SSE 解析（L198-222 / L607-723）：`data:` 行、`[DONE]` 终止、
-//!   `choices[].delta.reasoning_content` → `ThinkingDelta`、
-//!   `choices[].delta.content` → `TextDelta`、`choices[].delta.tool_calls`
-//!   → per-index [`ToolCallAccumulator`]（id+name 齐备 → `ToolUseStart`
-//!   恰一次、arguments 分片 → `ToolInputDelta`、身份缺失 →
-//!   `INVALID_TOOL_CALL_STREAM` 致命终止，对照旧 L648-694）、
-//!   `choices[].finish_reason` 归一化（`tool_calls` → `tool_use`）、
-//!   usage-only 尾块、收到有效 `finish_reason` 后允许没有 `[DONE]` 的 EOF。
-//! - 错误映射（L736-765 `handleErrorResponse`）：429 / 5xx 可重试，
-//!   `error.message` 提取，`Retry-After` 数字秒。
+//! Chat Completions 按行处理增量。普通工具调用在收到完整身份后开始发送事件，
+//! 引擎在确认结束后执行。用量可以单独出现在最后一个片段。
+//! `ZenMux` Claude 按 SSE 空行组帧，整批验证签名和工具后再交付续传状态。
+//! Responses 路由和事件解析见 [`crate::responses`]。
 //!
-//! # SSE 解析器选型（D-S6-2）
-//!
-//! 方案文档建议 `eventsource-stream`；本实现选择**手写增量行解析器**
-//! [`LineSplitter`]：权威规格（旧 Java）即手写逐行（okio
-//! `readUtf8LineStrict` + `data: ` 前缀匹配），手写可逐字段对齐该语义
-//!（含 `\r` / `\r\n` / `\n` 三种行尾与「每行独立处理」——非 SSE 规范的
-//! 多行 data 聚合），且粘包 / 半行测试完全可控，省去一个依赖。
+//! HTTP 层禁用重定向和自动重试。连接建立失败交给注册表判断，发送后中断
+//! 转换为不可重试的流错误。
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -39,6 +20,9 @@ use zk_protocol::model::Usage;
 
 use crate::error::ProviderError;
 use crate::provider::{ChatProvider, ChatRequest, FinishReason, ProviderEvent, Role, ThinkingMode};
+
+#[path = "zenmux_claude.rs"]
+mod claude;
 
 #[cfg(test)]
 #[path = "stream_diagnostics_tests.rs"]
@@ -63,6 +47,10 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// client 构建失败（如 TLS 初始化异常）返回 [`ProviderError::Config`]。
 pub fn shared_http_client() -> Result<reqwest::Client, ProviderError> {
     reqwest::Client::builder()
+        // The registry owns retries. A redirect or transparent transport retry
+        // must never resend a generation or forward its credentials.
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
@@ -109,6 +97,14 @@ pub fn chat_completions_url(base_url: &str) -> String {
     format!("{}/chat/completions", base_url.trim_end_matches('/'))
 }
 
+fn generation_url(base_url: &str, responses: bool) -> String {
+    if responses {
+        format!("{}/responses", base_url.trim_end_matches('/'))
+    } else {
+        chat_completions_url(base_url)
+    }
+}
+
 impl ChatProvider for OpenAiCompatProvider {
     fn provider_name(&self) -> &str {
         &self.config.name
@@ -120,13 +116,10 @@ impl ChatProvider for OpenAiCompatProvider {
         cancel: CancellationToken,
     ) -> Result<futures::stream::BoxStream<'static, ProviderEvent>, ProviderError> {
         crate::validate_request_options(&request, &self.config.name)?;
-        let responses = crate::responses::uses_responses(&self.config.name, &request.model);
-        let url = if responses {
-            format!("{}/responses", self.config.base_url.trim_end_matches('/'))
-        } else {
-            chat_completions_url(&self.config.base_url)
-        };
         let summary = request.summary_thinking.is_some();
+        let responses =
+            !summary && crate::responses::uses_responses(&self.config.name, &request.model);
+        let url = generation_url(&self.config.base_url, responses);
         let base_url = self.config.base_url.clone();
         let model = request.model.clone();
         let origin = self.config.name.clone();
@@ -142,6 +135,11 @@ impl ChatProvider for OpenAiCompatProvider {
         let client = self.client.clone();
         let upstream_request_id = Arc::new(OnceLock::new());
         let response_identity = Arc::clone(&upstream_request_id);
+        let claude =
+            (!summary && claude::applies(&provider, &model)).then(claude::Collector::default);
+        let binding = claude
+            .as_ref()
+            .map(|collector| Arc::clone(&collector.binding));
 
         // 字节源：先发请求（HTTP 状态错误 → Err 项），成功则转响应字节流。
         let image_cancel = cancel.clone();
@@ -156,8 +154,6 @@ impl ChatProvider for OpenAiCompatProvider {
             if summary {
                 crate::summary_transport::prepare(&mut body, &base_url);
             }
-            crate::payload_guard::validate(&body, &request.model, request.max_tokens)?;
-            crate::user_images::record_dispatched_image_sources(&request);
             let key = if summary {
                 keys.summary_key()
             } else {
@@ -166,15 +162,21 @@ impl ChatProvider for OpenAiCompatProvider {
             .ok_or_else(|| ProviderError::Config {
                 message: format!("provider '{provider}' has empty api key"),
             })?;
-            // 密钥在此唯一一次离开 ApiKey——进入 Authorization 头，不进入日志/错误链。
+            if let Some(binding) = binding {
+                let state = claude::prepare(&request, &mut body, &url, &key, &keys)?;
+                let _ = binding.set(state);
+            }
+            crate::payload_guard::validate(&body, &request.model, request.max_tokens)?;
+            crate::user_images::record_dispatched_image_sources(&request);
+            // Never include the key in a trace, error, or persisted provider state.
             let bearer = format!("Bearer {}", key.expose());
-            let response = client
+            let signed = client
                 .post(&url)
                 .header(reqwest::header::AUTHORIZATION, bearer)
                 .json(&body)
-                .send()
-                .await
+                .build()
                 .map_err(ProviderError::from_transport)?;
+            let response = crate::generation_transport::send(&client, signed).await?;
             if !response.status().is_success() {
                 return Err(read_response_error(response, &provider, summary, &keys, &key).await);
             }
@@ -189,6 +191,7 @@ impl ChatProvider for OpenAiCompatProvider {
                 }
                 Ok(response) => response
                     .bytes_stream()
+                    .inspect(crate::registry::observe_body_read)
                     .map(|r| r.map_err(ProviderError::from_transport))
                     .boxed(),
                 Err(error) => futures::stream::once(futures::future::ready(Err(error))).boxed(),
@@ -204,19 +207,25 @@ impl ChatProvider for OpenAiCompatProvider {
             )))
         } else {
             Ok(Box::pin(
-                sse_event_stream_with_diagnostics(byte_source, cancel, upstream_request_id).map(
-                    move |event| match event {
-                        ProviderEvent::ResponseState { mut state } => {
-                            state.provider.clone_from(&origin);
-                            state.model.clone_from(&model);
-                            ProviderEvent::ResponseState { state }
-                        }
-                        other => other,
-                    },
-                ),
+                sse_event_stream_with_diagnostics(
+                    byte_source,
+                    cancel,
+                    upstream_request_id,
+                    claude,
+                    !summary && origin == "openrouter",
+                )
+                .map(move |event| bind_response_state(event, &origin, &model)),
             ))
         }
     }
+}
+
+fn bind_response_state(mut event: ProviderEvent, origin: &str, model: &str) -> ProviderEvent {
+    if let ProviderEvent::ResponseState { state } = &mut event {
+        origin.clone_into(&mut state.provider);
+        model.clone_into(&mut state.model);
+    }
+    event
 }
 
 fn safe_upstream_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -414,16 +423,22 @@ fn response_error(
         }
         return error;
     }
-    let quota_failure = provider == "zenmux"
-        && ((status == 402
-            && (body.contains("quota_exceeded") || body.contains("quote_exceeded")))
-            || (status == 404 && body.contains("model_not_available")));
-    if quota_failure {
-        keys.mark_rate_limited_at(key, crate::clock::mono_millis(), 15 * 60 * 1000);
-        if keys.len() > 1
-            && let ProviderError::Http { retryable, .. } = &mut error
-        {
-            *retryable = true;
+    if provider == "zenmux"
+        && keys.len() > 1
+        && matches!(status, 402 | 404)
+        && let Ok(parsed) = serde_json::from_str::<Value>(body)
+    {
+        // A confirmed subscription failure only changes future key selection.
+        // Free text in an error message must not trigger a switch to a paid key.
+        let details = &parsed["error"];
+        let kind = details["type"]
+            .as_str()
+            .or_else(|| details["code"].as_str());
+        if matches!(
+            (status, kind),
+            (402, Some("quota_exceeded" | "quote_exceeded")) | (404, Some("model_not_available"))
+        ) {
+            keys.mark_rate_limited_at(key, crate::clock::mono_millis(), 15 * 60 * 1000);
         }
     }
     error
@@ -438,11 +453,29 @@ struct SseState<S> {
     done: bool,
     saw_finish: bool,
     diagnostic: Option<StreamTailDiagnostic>,
+    claude: Option<claude::Collector>,
     upstream_request_id: Arc<OnceLock<Option<String>>>,
     end: &'static str,
 }
 
 impl<S> SseState<S> {
+    fn process_line(&mut self, line: &str) {
+        if let Some(collector) = &mut self.claude {
+            match collector.feed(line, &mut self.pending) {
+                Ok(done) => self.done = done,
+                Err(error) => self.terminate_with_error(error),
+            }
+        } else {
+            process_line_with_diagnostics(
+                line,
+                &mut self.pending,
+                &mut self.done,
+                &mut self.accumulators,
+                self.diagnostic.as_mut(),
+            );
+        }
+    }
+
     fn terminate_with_error(&mut self, error: ProviderError) {
         if let Some(diagnostic) = self.diagnostic.as_mut() {
             diagnostic.invalid = true;
@@ -490,10 +523,8 @@ impl<S> SseState<S> {
 ///   后终止；
 /// - `cancel` 触发 → **静默**终止：丢弃积压事件（含未投递的
 ///   [`ProviderEvent::Finish`]），不产出任何后续事件（D-S6-5）；
-/// - 单 chunk JSON 解析失败 → 产出 [`ProviderEvent::Error`] 后**继续**
-///   消费（对齐旧 `processChunk` L717-722 的宽容行为，D-S6-3）；
-/// - `tool_calls` 增量流身份缺失（`INVALID_TOOL_CALL_STREAM`）→ 产出
-///   [`ProviderEvent::Error`] 后**终止**（对照旧致命语义，留痕 §3）。
+/// - 解析中断、末行未收全或工具身份冲突时停止消费，避免跨过缺失的
+///   参数分片拼成另一条看似有效的调用。
 pub fn sse_event_stream<S>(
     byte_source: S,
     cancel: CancellationToken,
@@ -501,13 +532,15 @@ pub fn sse_event_stream<S>(
 where
     S: Stream<Item = Result<Bytes, ProviderError>> + Send + 'static,
 {
-    sse_event_stream_with_diagnostics(byte_source, cancel, Arc::default())
+    sse_event_stream_with_diagnostics(byte_source, cancel, Arc::default(), None, false)
 }
 
 fn sse_event_stream_with_diagnostics<S>(
     byte_source: S,
     cancel: CancellationToken,
     upstream_request_id: Arc<OnceLock<Option<String>>>,
+    claude: Option<claude::Collector>,
+    require_done: bool,
 ) -> impl Stream<Item = ProviderEvent> + Send + 'static
 where
     S: Stream<Item = Result<Bytes, ProviderError>> + Send + 'static,
@@ -523,9 +556,10 @@ where
             saw_finish: false,
             diagnostic: StreamTailDiagnostic::enabled(),
             upstream_request_id,
+            claude,
             end: "eof",
         },
-        |mut st| async move {
+        move |mut st| async move {
             loop {
                 // 取消优先于积压事件投递：Finish 绝不在取消后误发。
                 if st.cancel.is_cancelled() {
@@ -559,19 +593,20 @@ where
                     next = source.next() => next,
                 };
                 match next {
+                    None if st.splitter.has_partial_line() => {
+                        st.terminate_with_error(interrupted_chat("unterminated SSE line"));
+                    }
+                    None if require_done => {
+                        // OpenRouter seals reasoning only at a complete [DONE] line.
+                        st.terminate_with_error(interrupted_chat(
+                            "OpenRouter stream ended before [DONE]",
+                        ));
+                    }
                     None => {
-                        // 流耗尽：冲刷残留半行（末行无换行的宽容处理）后结束。
-                        if let Some(line) = st.splitter.flush() {
-                            process_line_with_diagnostics(
-                                &line,
-                                &mut st.pending,
-                                &mut st.done,
-                                &mut st.accumulators,
-                                st.diagnostic.as_mut(),
-                            );
-                            if st.done {
-                                st.end = "done";
-                            }
+                        if let Some(collector) = &mut st.claude
+                            && let Err(error) = collector.complete(&mut st.pending)
+                        {
+                            st.terminate_with_error(error);
                         }
                         st.done = true;
                         st.require_finish_or_error();
@@ -582,13 +617,7 @@ where
                             Err(failure) => (failure.lines, Some(failure.error)),
                         };
                         for line in lines {
-                            process_line_with_diagnostics(
-                                &line,
-                                &mut st.pending,
-                                &mut st.done,
-                                &mut st.accumulators,
-                                st.diagnostic.as_mut(),
-                            );
+                            st.process_line(&line);
                             if st.done {
                                 st.end = "done";
                                 st.require_finish_or_error();
@@ -608,12 +637,38 @@ where
     )
 }
 
-/// 处理一行 SSE 文本（对齐旧 streamChat L209-219）。
-///
-/// 空行与 `data:` 之外的行（注释 `:` 行、`event:` 行等）忽略；
-/// `data: [DONE]` 置 `done`；其余 `data:` 载荷交 [`parse_chunk`]——
-/// 失败产出 [`ProviderEvent::Error`]，致命失败（`INVALID_TOOL_CALL_STREAM`
-/// 族）额外置 `done` 终止整条流。
+fn stream_error_status(error: &Value) -> Option<u16> {
+    let status = [&error["code"], &error["status"]]
+        .into_iter()
+        .find_map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| value.as_str()?.parse().ok())
+                .filter(|status| (400..=599).contains(status))
+        });
+    status.or_else(
+        || match error["type"].as_str().or_else(|| error["code"].as_str())? {
+            "rate_limit_error" | "rate_limit_exceeded" => Some(429),
+            "overloaded_error" => Some(529),
+            "api_error" | "server_error" => Some(500),
+            "invalid_request_error" => Some(400),
+            "authentication_error" => Some(401),
+            "permission_error" => Some(403),
+            _ => None,
+        },
+    )
+}
+
+fn interrupted_chat(message: &str) -> ProviderError {
+    ProviderError::Stream {
+        code: "INTERRUPTED_CHAT_STREAM".into(),
+        message: message.into(),
+    }
+}
+
+/// Handle one Chat Completions frame. A damaged frame may include part of
+/// a tool call, so a later finish cannot recover it.
 fn process_line_with_diagnostics(
     line: &str,
     pending: &mut VecDeque<ProviderEvent>,
@@ -630,6 +685,9 @@ fn process_line_with_diagnostics(
     // 宽容处理 'data: x' 与 'data:x'（SSE 规范冒号后空格可选；旧 Java
     // 严格匹配 'data: '，OpenAI 兼容服务恒发带空格形态，此处取规范宽容）。
     let data = data.strip_prefix(' ').unwrap_or(data);
+    if data.trim().is_empty() {
+        return;
+    }
     if data == "[DONE]" {
         *done = true;
         return;
@@ -641,12 +699,8 @@ fn process_line_with_diagnostics(
         if let Some(diagnostic) = diagnostic {
             diagnostic.invalid = true;
         }
-        pending.push_back(ProviderEvent::Error {
-            error: failure.error,
-        });
-        if failure.fatal {
-            *done = true;
-        }
+        pending.push_back(ProviderEvent::Error { error: failure });
+        *done = true;
     }
 }
 
@@ -665,27 +719,6 @@ struct ToolCallAccumulator {
     start_emitted: bool,
 }
 
-/// 单 chunk 解析失败载体：错误 + 是否致命（终止整条流）。
-struct ChunkFailure {
-    error: ProviderError,
-    fatal: bool,
-}
-
-impl ChunkFailure {
-    /// 可恢复失败（JSON 解析失败，对齐旧 `processChunk` 宽容行为 D-S6-3）。
-    fn recoverable(error: ProviderError) -> Self {
-        Self {
-            error,
-            fatal: false,
-        }
-    }
-
-    /// 致命失败（`INVALID_TOOL_CALL_STREAM` 族，对齐旧致命终止语义）。
-    fn fatal(error: ProviderError) -> Self {
-        Self { error, fatal: true }
-    }
-}
-
 /// 解析单个 `OpenAI` 兼容 chunk JSON → （事件列表, 可选失败）。
 ///
 /// 事件顺序（对齐旧 `processChunk`）：`ThinkingDelta` → `TextDelta` →
@@ -700,34 +733,49 @@ fn parse_chunk_with_diagnostics(
     payload: &str,
     accumulators: &mut BTreeMap<u64, ToolCallAccumulator>,
     mut diagnostic: Option<&mut StreamTailDiagnostic>,
-) -> (Vec<ProviderEvent>, Option<ChunkFailure>) {
-    let chunk: Value = match serde_json::from_str(payload) {
-        Ok(value) => value,
-        Err(e) => {
-            return (
-                Vec::new(),
-                Some(ChunkFailure::recoverable(ProviderError::Parse {
-                    message: format!("failed to parse OpenAI chunk: {e}"),
-                })),
-            );
-        }
-    };
-    if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
-        let status = error["code"]
-            .as_u64()
-            .and_then(|code| u16::try_from(code).ok())
-            .unwrap_or(502);
+) -> (Vec<ProviderEvent>, Option<ProviderError>) {
+    let Ok(chunk @ Value::Object(_)) = serde_json::from_str(payload) else {
         return (
             Vec::new(),
-            Some(ChunkFailure::fatal(ProviderError::http(
-                status,
-                error["message"]
-                    .as_str()
-                    .unwrap_or("Provider stream error")
-                    .into(),
-                None,
-            ))),
+            Some(interrupted_chat("invalid Chat Completions frame")),
         );
+    };
+    let usage = chunk.get("usage").and_then(parse_usage);
+    let failed = |mut events: Vec<ProviderEvent>, error| {
+        if let Some(usage) = usage {
+            events.push(ProviderEvent::UsageUpdate { usage });
+        }
+        (events, Some(error))
+    };
+    if let Some(error) = [&chunk["error"], &chunk["choices"][0]["error"]]
+        .into_iter()
+        .find(|error| !error.is_null())
+    {
+        let message = error["message"]
+            .as_str()
+            .unwrap_or("Provider stream error")
+            .chars()
+            .take(512)
+            .collect();
+        // Unknown in-band failures carry no evidence of a retryable HTTP status.
+        let Some(status) = stream_error_status(error) else {
+            return failed(
+                Vec::new(),
+                ProviderError::Stream {
+                    code: "CHAT_STREAM_ERROR".into(),
+                    message,
+                },
+            );
+        };
+        let mut failure = ProviderError::http(status, message, None);
+        // An initial partial tool identity is buffered until both ID and name
+        // arrive. The registry has no visible progress to rely on in that gap.
+        if !accumulators.is_empty()
+            && let ProviderError::Http { retryable, .. } = &mut failure
+        {
+            *retryable = false;
+        }
+        return failed(Vec::new(), failure);
     }
     let choice = chunk
         .get("choices")
@@ -735,7 +783,7 @@ fn parse_chunk_with_diagnostics(
         .and_then(|arr| arr.first());
     let Some(choice) = choice else {
         // usage-only chunk（对齐旧 L614-621：choices 空且带 usage → 只补 usage）。
-        if let Some(usage) = chunk.get("usage").and_then(parse_usage) {
+        if let Some(usage) = usage {
             return (vec![ProviderEvent::UsageUpdate { usage }], None);
         }
         return (Vec::new(), None);
@@ -799,10 +847,13 @@ fn parse_chunk_with_diagnostics(
             });
         }
         // 3. tool_calls 增量累积（对照旧 L647-695 ToolCallAccumulator）。
-        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        if let Some(calls) = delta.get("tool_calls").filter(|calls| !calls.is_null()) {
+            let Some(calls) = calls.as_array() else {
+                return failed(events, interrupted_chat("invalid tool_calls array"));
+            };
             for call in calls {
                 if let Some(failure) = accumulate_tool_call(call, accumulators, &mut events) {
-                    return (events, Some(failure));
+                    return failed(events, failure);
                 }
             }
         }
@@ -816,14 +867,21 @@ fn parse_chunk_with_diagnostics(
         if let Some(diagnostic) = diagnostic {
             diagnostic.observe_finish(raw);
         }
-        let usage = chunk
-            .get("usage")
-            .filter(|u| !u.is_null())
-            .and_then(parse_usage);
+        let finish_reason = FinishReason::from_openai(raw);
+        if let Err(error) = finish_reason.validate_batch(!accumulators.is_empty()) {
+            return failed(events, error);
+        }
+        // An incomplete identity has not emitted ToolUseStart. Checking the
+        // downstream drafts alone would let its complete siblings execute.
+        if accumulators.values().any(|call| !call.start_emitted) {
+            return failed(events, interrupted_chat("incomplete tool identity"));
+        }
         events.push(ProviderEvent::Finish {
-            finish_reason: FinishReason::from_openai(raw),
+            finish_reason,
             usage,
         });
+    } else if let Some(usage) = usage {
+        events.push(ProviderEvent::PartialUsage { usage });
     }
     (events, None)
 }
@@ -832,7 +890,7 @@ fn parse_chunk_with_diagnostics(
 fn parse_chunk(
     payload: &str,
     accumulators: &mut BTreeMap<u64, ToolCallAccumulator>,
-) -> (Vec<ProviderEvent>, Option<ChunkFailure>) {
+) -> (Vec<ProviderEvent>, Option<ProviderError>) {
     parse_chunk_with_diagnostics(payload, accumulators, None)
 }
 
@@ -858,9 +916,29 @@ fn accumulate_tool_call(
     call: &Value,
     accumulators: &mut BTreeMap<u64, ToolCallAccumulator>,
     events: &mut Vec<ProviderEvent>,
-) -> Option<ChunkFailure> {
-    let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+) -> Option<ProviderError> {
+    // Silently skipping a malformed fragment could splice two valid strings
+    // into a different, executable tool argument. Null placeholders are common.
+    if !call.is_object() {
+        return Some(interrupted_chat("invalid tool call fragment"));
+    }
+    let index = match &call["index"] {
+        Value::Null => 0,
+        value => match value.as_u64() {
+            Some(index) => index,
+            None => return Some(interrupted_chat("invalid tool call index")),
+        },
+    };
     let function = call.get("function");
+    if function.is_some_and(|value| !value.is_null() && !value.is_object()) {
+        return Some(interrupted_chat("invalid tool function"));
+    }
+    let arguments = function
+        .and_then(|f| f.get("arguments"))
+        .filter(|v| !v.is_null());
+    if arguments.is_some_and(|value| !value.is_string()) {
+        return Some(interrupted_chat("invalid tool arguments fragment"));
+    }
     let acc = accumulators.entry(index).or_default();
     if let Some(failure) = update_identity(call.get("id"), &mut acc.id, "id", index) {
         return Some(failure);
@@ -878,16 +956,13 @@ fn accumulate_tool_call(
             name: name.clone(),
         });
     }
-    if let Some(arguments) = function
-        .and_then(|f| f.get("arguments"))
-        .and_then(Value::as_str)
-    {
+    if let Some(arguments) = arguments.and_then(Value::as_str) {
         if !acc.start_emitted {
-            return Some(ChunkFailure::fatal(ProviderError::Parse {
+            return Some(ProviderError::Parse {
                 message: format!(
                     "INVALID_TOOL_CALL_STREAM: arguments arrived before id/name at index {index}"
                 ),
-            }));
+            });
         }
         events.push(ProviderEvent::ToolInputDelta {
             id: acc.id.clone().unwrap_or_default(),
@@ -899,58 +974,39 @@ fn accumulate_tool_call(
 
 /// 更新累积器身份字段（`id` / `function.name`）。
 ///
-/// 字段缺失 → 无操作；非空白 → 覆盖累积；空白且累积器尚无该身份 →
+/// 字段缺失 → 无操作；非空白 → 首次确认后必须一致；空白且累积器尚无该身份 →
 /// 致命 `INVALID_TOOL_CALL_STREAM`（对照旧空白校验语义）。
 fn update_identity(
     node: Option<&Value>,
     slot: &mut Option<String>,
     field: &str,
     index: u64,
-) -> Option<ChunkFailure> {
-    let value = node.and_then(Value::as_str)?;
+) -> Option<ProviderError> {
+    let node = node.filter(|v| !v.is_null())?;
+    let Some(value) = node.as_str() else {
+        return Some(interrupted_chat("invalid tool call identity"));
+    };
     if value.trim().is_empty() {
         if slot.is_none() {
-            return Some(ChunkFailure::fatal(ProviderError::Parse {
+            return Some(ProviderError::Parse {
                 message: format!(
                     "INVALID_TOOL_CALL_STREAM: blank {field} at index {index} with no accumulated identity"
                 ),
-            }));
+            });
         }
         return None;
     }
     if slot.as_ref().is_some_and(|existing| existing != value) {
-        return Some(ChunkFailure::fatal(ProviderError::Parse {
-            message: format!("INVALID_TOOL_CALL_STREAM: {field} changed at index {index}"),
-        }));
+        return Some(interrupted_chat(&format!(
+            "INVALID_TOOL_CALL_STREAM: {field} changed at index {index}"
+        )));
     }
     *slot = Some(value.to_owned());
     None
 }
 
-/// 解析 usage 节点（对齐旧 parseUsage L771-778）。
-///
-/// `prompt_tokens` / `completion_tokens` → input / output；cache 两字段
-/// 恒 0（旧注释：`OpenAI` 标准 API 无此字段；qwen 的 cache 字段旧实现
-/// 亦不读，保持一致）。
 fn parse_usage(node: &Value) -> Option<Usage> {
-    let input_tokens = node.get("prompt_tokens")?.as_i64().filter(|n| *n >= 0)?;
-    let output_tokens = node
-        .get("completion_tokens")?
-        .as_i64()
-        .filter(|n| *n >= 0)?;
-    Some(Usage {
-        input_tokens,
-        output_tokens,
-        cache_read_input_tokens: node["prompt_tokens_details"]["cached_tokens"]
-            .as_i64()
-            .or_else(|| node["prompt_cache_hit_tokens"].as_i64())
-            .unwrap_or(0)
-            .max(0),
-        cache_creation_input_tokens: node["cache_creation_input_tokens"]
-            .as_i64()
-            .unwrap_or(0)
-            .max(0),
-    })
+    crate::usage::parse(node, crate::usage::Wire::Chat)
 }
 
 /// HTTP 错误响应 → [`ProviderError`]（对齐旧 handleErrorResponse L736-765）。
@@ -1104,11 +1160,36 @@ use crate::user_images::ensure_inline_image_budget;
 
 fn build_provider_request(request: &ChatRequest, provider: &str) -> Value {
     let mut body = build_request_body(request);
+    body["model"] = json!(crate::config::upstream_model(provider, &request.model));
+    if matches!(
+        request.model.as_str(),
+        "MiniMax-M4" | "minimax-plan/MiniMax-M4"
+    ) {
+        body["reasoning_effort"] = json!("max");
+    }
+    if request.summary_thinking.is_some()
+        && matches!(
+            (provider, request.model.as_str()),
+            ("openai", "gpt-6.3-astra") | ("zenmux", "openai/gpt-6.3-astra")
+        )
+    {
+        if let Some(body) = body.as_object_mut() {
+            body.remove("max_tokens");
+        }
+        body["max_completion_tokens"] = json!(request.max_tokens);
+    }
     if !request.stop_sequences.is_empty() {
         body["stop"] = json!(request.stop_sequences);
     }
-    if provider == "dashscope-token-plan" && request.model == "bailian/glm-5.3" {
-        body["model"] = json!("glm-5.3");
+    if provider == "dashscope-token-plan"
+        && matches!(
+            request.model.as_str(),
+            "bailian/glm-5.4" | "bailian/glm-5.3"
+        )
+    {
+        if request.model == "bailian/glm-5.3" {
+            body["model"] = json!("glm-5.3");
+        }
         body["enable_thinking"] = json!(true);
         body["reasoning_effort"] = json!("max");
         body["clear_thinking"] = json!(false);
@@ -1128,7 +1209,9 @@ fn build_provider_request(request: &ChatRequest, provider: &str) -> Value {
     if provider == "openrouter" {
         if let Some(model) = request.model.strip_prefix("openrouter/") {
             body["model"] = json!(model);
-            body["reasoning"] = if request.thinking.requires_support() {
+            body["reasoning"] = if request.thinking.requires_support()
+                || crate::request_options::always_thinks(provider, &request.model)
+            {
                 json!({"effort":"max","exclude":false})
             } else {
                 json!({"enabled":false})
@@ -1137,13 +1220,21 @@ fn build_provider_request(request: &ChatRequest, provider: &str) -> Value {
         }
         let offset = usize::from(request.system_text().is_some());
         for (index, message) in request.messages.iter().enumerate() {
+            if message.role != Role::Assistant {
+                continue;
+            }
+            let wire = &mut body["messages"][index + offset];
+            // OpenRouter replays opaque details, never display-only thinking.
+            if let Some(assistant) = wire.as_object_mut() {
+                assistant.remove("reasoning_content");
+            }
             if let Some(state) = &message.provider_state
                 && state.provider == provider
                 && state.model == request.model
             {
-                let details = merge_openrouter_reasoning(&state.output);
+                let details = openrouter_reasoning_details(&state.output);
                 if !details.is_empty() {
-                    body["messages"][index + offset]["reasoning_details"] = json!(details);
+                    wire["reasoning_details"] = Value::Array(details);
                 }
             }
         }
@@ -1158,6 +1249,11 @@ fn build_provider_request(request: &ChatRequest, provider: &str) -> Value {
             body["reasoning_effort"] = json!(effort.as_str());
         }
     }
+    apply_summary_options(&mut body, request);
+    body
+}
+
+fn apply_summary_options(body: &mut Value, request: &ChatRequest) {
     if let Some(mode) = request.summary_thinking {
         use crate::SummaryThinkingMode;
         if crate::request_options::is_kimi_pro_with_effort_levels(&request.model) {
@@ -1183,59 +1279,25 @@ fn build_provider_request(request: &ChatRequest, provider: &str) -> Value {
                     "max"
                 });
             }
-        } else if request.model.starts_with("qwen") {
+        } else if request.model.starts_with("qwen") || request.model.starts_with("dashscope/qwen4-")
+        {
             body["enable_thinking"] = json!(mode != SummaryThinkingMode::Off);
             if mode != SummaryThinkingMode::Off {
                 body["reasoning_effort"] = json!("max");
             }
         }
     }
-    body
 }
 
-/// Reassemble streamed reasoning details by stable index/id. Provider identity
-/// and the model are checked before this opaque state can reach the wire.
-fn merge_openrouter_reasoning(output: &[Value]) -> Vec<Value> {
-    let mut merged: Vec<Value> = Vec::new();
-    for fragment in output
+/// Retain the original detail order and boundaries even when two fragments
+/// share an index. Signatures and encrypted payloads must be replayed as received.
+fn openrouter_reasoning_details(output: &[Value]) -> Vec<Value> {
+    output
         .iter()
         .filter(|item| item["type"] == "openrouter_reasoning")
         .flat_map(|item| item["reasoning_details"].as_array().into_iter().flatten())
-    {
-        let found = merged.iter_mut().find(|item| {
-            item["type"] == fragment["type"]
-                && !(item.get("id").is_some()
-                    && fragment.get("id").is_some()
-                    && item.get("id") != fragment.get("id"))
-                && (fragment.get("index").is_some() && item.get("index") == fragment.get("index")
-                    || fragment.get("id").is_some() && item.get("id") == fragment.get("id"))
-        });
-        if let Some(existing) = found {
-            if let (Some(existing), Some(fragment)) =
-                (existing.as_object_mut(), fragment.as_object())
-            {
-                for (key, value) in fragment {
-                    if matches!(key.as_str(), "text" | "data" | "summary") && value.is_string() {
-                        if let Some(current) =
-                            existing.get(key).and_then(Value::as_str).map(str::to_owned)
-                        {
-                            existing.insert(
-                                key.clone(),
-                                Value::String(current + value.as_str().unwrap_or_default()),
-                            );
-                        } else {
-                            existing.insert(key.clone(), value.clone());
-                        }
-                    } else {
-                        existing.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-        } else {
-            merged.push(fragment.clone());
-        }
-    }
-    merged
+        .cloned()
+        .collect()
 }
 
 /// 思考参数（DeepSeek/旧 Kimi/Qwen 尊重开关；K3.1 Pro 始终开启；GLM 预检拒绝关闭）。
@@ -1282,7 +1344,9 @@ fn insert_thinking_params(root: &mut serde_json::Map<String, Value>, request: &C
         } else {
             root.insert("reasoning".into(), json!({ "enabled": false }));
         }
-    } else if request.model.starts_with("qwen3.8-")
+    } else if request.model.starts_with("qwen4-")
+        || request.model.starts_with("dashscope/qwen4-")
+        || request.model.starts_with("qwen3.8-")
         || request.model.starts_with("qwen3.7-")
         || request.model.starts_with("qwen3.6-")
     {
@@ -1303,10 +1367,10 @@ fn insert_switchable_thinking(root: &mut serde_json::Map<String, Value>, mode: T
     }
 }
 
-/// GLM-5.3 系列的官方接口不接受关闭思考；仅这两个内置 ID 强制下发参数，
+/// 仅已知 GLM 强制思考型号下发参数，
 /// 不将规则泛化到用户自定义的其他 `glm-*` 模型。
 fn is_glm_forced_thinking_model(model: &str) -> bool {
-    matches!(model, "glm-5.3" | "glm-5.3-flash")
+    matches!(model, "glm-5.4" | "glm-5.3" | "glm-5.3-flash")
 }
 
 /// `OpenAI` Sol / Astra 在直连与 `ZenMux` 路由下启用思考时使用最高推理档位。
@@ -1335,7 +1399,18 @@ pub fn thinking_params_for(model: &str, mode: ThinkingMode) -> bool {
         || is_glm_forced_thinking_model(model)
         || ((is_openai_max_reasoning_model(model) || is_high_reasoning_model(model))
             && mode.requires_support())
-        || ((model.starts_with("qwen3.8-")
+        || matches!(
+            model,
+            "MiniMax-M4"
+                | "minimax-plan/MiniMax-M4"
+                | "gpt-6.3-astra"
+                | "bailian/glm-5.4"
+                | "openrouter/anthropic/claude-fable-5.2"
+        )
+        || (crate::responses::uses_responses("zenmux", model) && mode.requires_support())
+        || ((model.starts_with("qwen4-")
+            || model.starts_with("dashscope/qwen4-")
+            || model.starts_with("qwen3.8-")
             || model.starts_with("qwen3.7-")
             || model.starts_with("qwen3.6-"))
             && mode.requires_support())
@@ -1348,19 +1423,16 @@ pub fn is_deepseek_vision_model(model: &str) -> bool {
     model == "deepseek-v4-flash-vision-exp"
 }
 
-/// 增量 SSE 行切分器。
-///
-/// 行尾语义对齐 okio `readUtf8LineStrict`：`\n`、`\r\n`、单独 `\r` 均切行；
-/// 半行缓冲等待后续字节；[`LineSplitter::flush`] 在 EOF 时回收无行尾的
-/// 残留尾行（部分简易服务端末行不带换行）。
 pub(crate) const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Accept CR, LF and CRLF. Decode once per complete line so splitting a UTF-8
+/// sequence across network reads is safe. Never replace damaged tool arguments.
 #[derive(Debug, Default)]
 pub(crate) struct LineSplitter {
     buf: Vec<u8>,
     skip_lf: bool,
     event_bytes: usize,
-    failed: bool,
+    failure: Option<ProviderError>,
 }
 
 /// A terminal framing error must not discard complete earlier lines from the
@@ -1374,10 +1446,10 @@ pub(crate) struct LineSplitFailure {
 impl LineSplitter {
     /// Scan only incoming bytes; neither a line nor an SSE event may grow unbounded.
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Result<Vec<String>, LineSplitFailure> {
-        if self.failed {
+        if let Some(error) = &self.failure {
             return Err(LineSplitFailure {
                 lines: Vec::new(),
-                error: Self::limit_error(),
+                error: error.clone(),
             });
         }
         let mut lines = Vec::new();
@@ -1397,7 +1469,15 @@ impl LineSplitter {
                 if self.buf.is_empty() {
                     self.event_bytes = 0;
                 }
-                lines.push(String::from_utf8_lossy(&std::mem::take(&mut self.buf)).into_owned());
+                let Ok(line) = String::from_utf8(std::mem::take(&mut self.buf)) else {
+                    let error = ProviderError::Stream {
+                        code: "INCOMPLETE_MODEL_STREAM".into(),
+                        message: "invalid UTF-8 in SSE line".into(),
+                    };
+                    self.failure = Some(error.clone());
+                    return Err(LineSplitFailure { lines, error });
+                };
+                lines.push(line);
                 self.skip_lf = byte == b'\r';
                 start = index + 1;
             }
@@ -1412,27 +1492,20 @@ impl LineSplitter {
         if bytes.len() > MAX_SSE_EVENT_BYTES.saturating_sub(self.buf.len())
             || bytes.len() > MAX_SSE_EVENT_BYTES.saturating_sub(self.event_bytes)
         {
-            self.failed = true;
+            let error = ProviderError::Parse {
+                message: "PROVIDER_SSE_EVENT_TOO_LARGE: 16 MiB limit".into(),
+            };
+            self.failure = Some(error.clone());
             self.buf.clear();
-            return Err(Self::limit_error());
+            return Err(error);
         }
         self.buf.extend_from_slice(bytes);
         self.event_bytes += bytes.len();
         Ok(())
     }
 
-    fn limit_error() -> ProviderError {
-        ProviderError::Parse {
-            message: "PROVIDER_SSE_EVENT_TOO_LARGE: 16 MiB limit".into(),
-        }
-    }
-
-    pub(crate) fn flush(&mut self) -> Option<String> {
-        if self.failed || self.buf.is_empty() {
-            None
-        } else {
-            Some(String::from_utf8_lossy(&std::mem::take(&mut self.buf)).into_owned())
-        }
+    pub(crate) fn has_partial_line(&self) -> bool {
+        !self.buf.is_empty()
     }
 }
 
@@ -1457,6 +1530,81 @@ mod tests {
     use super::*;
     use crate::cache::{SystemPrompt, ToolOrigin};
     use crate::provider::{ChatMessage, ToolCallRequest, ToolSpec};
+
+    #[tokio::test]
+    async fn openrouter_requires_done_before_releasing_tool_finish_but_ordinary_chat_accepts_eof() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (name, tail, interrupted) in [
+            ("openrouter", "", true),
+            ("openrouter", "data: [DONE]", true),
+            ("openrouter", "data: [DONE]\n\n", false),
+            ("deepseek", "", false),
+        ] {
+            let model = if name == "openrouter" {
+                "openrouter/anthropic/claude-fable-5.2"
+            } else {
+                "deepseek-flash"
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = crate::ProviderConfig::new(
+                name,
+                format!("http://{}/v1", listener.local_addr().unwrap()),
+                crate::ApiKey::new("fixture"),
+                model,
+                vec![model.into()],
+            );
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    assert!(socket.read_buf(&mut request).await.unwrap() > 0);
+                    assert!(request.len() < 16 * 1024);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                        && serde_json::from_slice::<Value>(&request[end + 4..]).is_ok()
+                    {
+                        break;
+                    }
+                }
+                let finish = json!({"choices":[{"delta":{"tool_calls":[{
+                    "index":0,"id":"call-a","function":{"name":"Read","arguments":"{}"}
+                }]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":3}});
+                let body = format!("data: {finish}\n\n{tail}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let registry = crate::ProviderRegistry::from_configs_with_client(vec![config], &client);
+            let request = ChatRequest::new(model).with_message(ChatMessage::user("read"));
+            let stream = registry
+                .chat_stream(request, CancellationToken::new())
+                .unwrap();
+            let events = tokio::time::timeout(Duration::from_secs(5), stream.collect::<Vec<_>>())
+                .await
+                .unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, ProviderEvent::ToolUseStart { .. }))
+            );
+            server.await.unwrap();
+            if interrupted {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, ProviderEvent::Finish { .. }))
+                );
+                assert!(matches!(events.last(), Some(ProviderEvent::Error { error })
+                    if error.diagnostic_code() == "MODEL_RESPONSE_INTERRUPTED" && !error.is_retryable()));
+            } else {
+                assert!(matches!(events.last(), Some(ProviderEvent::Finish {
+                    finish_reason: FinishReason::ToolUse, usage: Some(usage)
+                }) if usage.output_tokens == 3));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn http_error_body_is_bounded_without_losing_status_or_retry_after() {
@@ -1529,7 +1677,7 @@ mod tests {
             splitter.feed(line.as_bytes()).unwrap();
         }
         assert!(splitter.feed(line.as_bytes()).is_err());
-        assert!(splitter.flush().is_none());
+        assert!(!splitter.has_partial_line());
         let mut splitter = LineSplitter::default();
         let event = format!("{line}\n");
         for _ in 0..(MAX_SSE_EVENT_BYTES / line.len() + 100) {
@@ -1625,6 +1773,71 @@ mod tests {
                 actual, expected,
                 "{provider}: an earlier terminal event must keep its usage and terminal result"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_never_changes_tool_arguments_into_valid_replacement_text() {
+        let cases = [
+            (
+                "chat",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"已读\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w\",\"function\":{\"name\":\"Write\",\"arguments\":\"{\\\"content\\\":\\\"@\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ),
+            (
+                "responses",
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"已读\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"已读\"}]},{\"type\":\"function_call\",\"call_id\":\"w\",\"name\":\"Write\",\"arguments\":\"{\\\"content\\\":\\\"@\\\"}\"}]}}\n\n"
+                ),
+            ),
+            (
+                "anthropic",
+                concat!(
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"已读\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"w\",\"name\":\"Write\",\"input\":{\"content\":\"@\"}}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                ),
+            ),
+        ];
+        for (provider, sample) in cases {
+            let valid = chunked_events(
+                provider,
+                sample
+                    .as_bytes()
+                    .chunks(1)
+                    .map(Bytes::copy_from_slice)
+                    .collect(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    valid.last(),
+                    Some(ProviderEvent::Finish {
+                        finish_reason: FinishReason::ToolUse,
+                        ..
+                    })
+                ),
+                "{provider}: {valid:?}"
+            );
+            let mut wire = sample.as_bytes().to_vec();
+            wire[sample.find('@').unwrap()] = 0xff;
+            for width in [1, wire.len()] {
+                let chunks = wire.chunks(width).map(Bytes::copy_from_slice).collect();
+                let events = chunked_events(provider, chunks).await;
+                assert!(
+                    matches!(events.as_slice(), [ProviderEvent::TextDelta { text }, ProviderEvent::Error { error }]
+                    if text == "已读" && error.diagnostic_code() == "MODEL_RESPONSE_INTERRUPTED" && !error.is_retryable()),
+                    "{provider}: {events:?}"
+                );
+            }
         }
     }
 
@@ -2065,13 +2278,7 @@ mod tests {
         );
         assert!(events.is_empty());
         let failure = failure.expect("blank id must fail");
-        assert!(failure.fatal);
-        assert!(
-            failure
-                .error
-                .to_string()
-                .contains("INVALID_TOOL_CALL_STREAM")
-        );
+        assert!(failure.to_string().contains("INVALID_TOOL_CALL_STREAM"));
         // 已累积身份后出现空白 id → 忽略（不覆盖、不失败）。
         let mut accumulators = BTreeMap::new();
         parse_ok_with(
@@ -2099,26 +2306,19 @@ mod tests {
         );
         assert!(events.is_empty());
         let failure = failure.expect("arguments before identity must fail");
-        assert!(failure.fatal);
-        assert!(
-            failure
-                .error
-                .to_string()
-                .contains("INVALID_TOOL_CALL_STREAM")
-        );
+        assert!(failure.to_string().contains("INVALID_TOOL_CALL_STREAM"));
     }
 
     #[test]
-    fn parse_chunk_bad_json_is_recoverable_parse_error() {
-        let (events, failure) = parse_chunk("{not json", &mut BTreeMap::new());
-        assert!(events.is_empty());
-        let failure = failure.expect("bad json must fail");
-        assert!(
-            !failure.fatal,
-            "json parse failure stays recoverable (D-S6-3)"
-        );
-        assert!(!failure.error.is_retryable());
-        assert!(matches!(failure.error, ProviderError::Parse { .. }));
+    fn malformed_frame_interrupts_without_echoing_response_data() {
+        for frame in ["{private", "null", "[]"] {
+            let (events, failure) = parse_chunk(frame, &mut BTreeMap::new());
+            assert!(events.is_empty());
+            let error = failure.unwrap();
+            assert_eq!(error.diagnostic_code(), "MODEL_RESPONSE_INTERRUPTED");
+            assert!(!error.is_retryable());
+            assert!(!error.to_string().contains("private"));
+        }
     }
 
     #[test]
@@ -2138,10 +2338,9 @@ mod tests {
             pending.pop_front(),
             Some(ProviderEvent::Error { .. })
         ));
-        // 对照：坏 JSON 仅产出 Error，不终止（宽容恢复）。
         let mut done = false;
         process_line("data: {broken", &mut pending, &mut done, &mut accumulators);
-        assert!(!done);
+        assert!(done);
         assert_eq!(pending.len(), 1);
     }
 
@@ -2207,8 +2406,7 @@ mod tests {
         // EOF 残留尾行。
         let mut splitter = LineSplitter::default();
         assert!(splitter.feed(b"tail").unwrap().is_empty());
-        assert_eq!(splitter.flush().as_deref(), Some("tail"));
-        assert_eq!(splitter.flush(), None);
+        assert!(splitter.has_partial_line());
         // 多字节 UTF-8 跨块不损坏（`你` 的 3 字节跨块边界）。
         let mut splitter = LineSplitter::default();
         assert!(
@@ -2344,17 +2542,19 @@ mod tests {
         );
     }
     #[test]
-    fn openrouter_streamed_reasoning_reassembles_only_same_identity() {
+    fn openrouter_replay_preserves_fragment_boundaries_even_for_the_same_identity() {
         let fragments = vec![
             json!({"type":"openrouter_reasoning","reasoning_details":[{"type":"reasoning.text","index":0,"id":"a","text":"first "}]}),
             json!({"type":"openrouter_reasoning","reasoning_details":[{"type":"reasoning.text","index":0,"id":"a","text":"second"},{"type":"reasoning.encrypted","id":"sealed","data":"a"}]}),
             json!({"type":"openrouter_reasoning","reasoning_details":[{"type":"reasoning.text","index":0,"id":"b","text":"distinct"},{"type":"reasoning.encrypted","id":"sealed","data":"b"}]}),
         ];
-        let merged = super::merge_openrouter_reasoning(&fragments);
-        assert_eq!(merged.len(), 3);
-        assert_eq!(merged[0]["text"], "first second");
-        assert_eq!(merged[1]["data"], "ab");
-        assert_eq!(merged[2]["text"], "distinct");
+        let details = super::openrouter_reasoning_details(&fragments);
+        assert_eq!(details.len(), 5);
+        assert_eq!(details[0]["text"], "first ");
+        assert_eq!(details[1]["text"], "second");
+        assert_eq!(details[2]["data"], "a");
+        assert_eq!(details[3]["text"], "distinct");
+        assert_eq!(details[4]["data"], "b");
     }
 
     #[test]

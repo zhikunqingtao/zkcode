@@ -108,7 +108,7 @@ describe('ConfigStore', () => {
     });
 
     it('default model is set', () => {
-        expect(DEFAULT_MODEL).toBe('qwen3.8-max-0902');
+        expect(DEFAULT_MODEL).toBe('deepseek-v4.1-flash');
         expect(useConfigStore.getState().defaultModel).toBe(DEFAULT_MODEL);
     });
 

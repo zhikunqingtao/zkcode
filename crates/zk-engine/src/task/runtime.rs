@@ -286,7 +286,21 @@ struct ActiveExecution {
     run_id: String,
     cancel: CancellationToken,
     driver: Mutex<Option<JoinHandle<()>>>,
+    result_notify: Arc<Notify>,
     hook_notifications: Arc<tokio::sync::Mutex<bool>>,
+}
+
+impl ActiveExecution {
+    fn new(task: &RuntimeTaskRecord, run_id: &str, cancel: &CancellationToken) -> Self {
+        Self {
+            task: task.clone(),
+            run_id: run_id.to_owned(),
+            cancel: cancel.clone(),
+            driver: Mutex::new(None),
+            result_notify: Arc::default(),
+            hook_notifications: Arc::new(tokio::sync::Mutex::new(true)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -330,13 +344,7 @@ impl Drop for TaskExecutionLease {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        let matches_attempt = inner
-            .active
-            .get(&self.task_id)
-            .is_some_and(|active| active.run_id == self.run_id);
-        if matches_attempt {
-            cancellation::release_active(&inner, &self.task_id);
-        }
+        cancellation::release_active(&inner, &self.task_id, &self.run_id);
     }
 }
 
@@ -347,6 +355,7 @@ struct ExternalTaskRegistration {
     transcript_session_id: String,
     root_session_id: String,
     cancel: CancellationToken,
+    result_notify: Arc<Notify>,
 }
 
 struct TaskRuntimeInner {
@@ -366,8 +375,9 @@ struct TaskRuntimeInner {
     /// commits the receipt at a parent safe boundary or observes that the parent may no
     /// longer consume it.
     parent_resolvers: DashMap<String, ()>,
-    result_notify: DashMap<String, Arc<Notify>>,
     global_slots: Arc<Semaphore>,
+    // Acquired before the shared slots, leaving admission capacity for finite work.
+    temporary_service_slots: Arc<Semaphore>,
     mcp_service_slots: Arc<Semaphore>,
     repl_service_slots: Arc<Semaphore>,
     root_slots: DashMap<String, Arc<Semaphore>>,
@@ -408,8 +418,8 @@ impl TaskRuntime {
                 cancellation_fences: DashMap::new(),
                 cleanup_reapers: DashMap::new(),
                 parent_resolvers: DashMap::new(),
-                result_notify: DashMap::new(),
                 global_slots: Arc::new(Semaphore::new(GLOBAL_AGENT_LIMIT)),
+                temporary_service_slots: Arc::new(Semaphore::new(ROOT_AGENT_LIMIT - 1)),
                 mcp_service_slots: Arc::new(Semaphore::new(LOCAL_SERVICE_LIMIT)),
                 repl_service_slots: Arc::new(Semaphore::new(LOCAL_SERVICE_LIMIT)),
                 root_slots: DashMap::new(),
@@ -465,6 +475,11 @@ impl TaskRuntime {
     #[must_use]
     pub fn db(&self) -> &zk_db::Db {
         &self.inner.db
+    }
+
+    /// Let the stream consumer use the same stop cause as executor cleanup.
+    pub(crate) async fn timeout_requested(&self, run_id: &str) -> bool {
+        cancellation::timeout_requested(&self.inner, run_id).await
     }
 
     /// Whether this process may still attach a new execution owner. Durable
@@ -858,13 +873,11 @@ impl TaskRuntime {
         }
 
         let cancel = CancellationToken::new();
-        let active = Arc::new(ActiveExecution {
-            task: durable.task.clone(),
-            run_id: durable.run_id.clone(),
-            cancel: cancel.clone(),
-            driver: Mutex::new(None),
-            hook_notifications: Arc::new(tokio::sync::Mutex::new(true)),
-        });
+        let active = Arc::new(ActiveExecution::new(
+            &durable.task,
+            &durable.run_id,
+            &cancel,
+        ));
         match self.inner.active.entry(durable.task.id.clone()) {
             dashmap::mapref::entry::Entry::Occupied(entry) => {
                 if entry.get().run_id != durable.run_id {
@@ -898,14 +911,15 @@ impl TaskRuntime {
         let run_id = durable.run_id;
         let transcript_session_id = durable.transcript_session_id;
         let root_session_id = request.root_session_id;
-        let mut task_timeout = request.timeout;
-        if let Some(deadline_at_ms) = task.deadline_at_ms {
-            let remaining_ms = deadline_at_ms.saturating_sub(zk_db::time::now_millis());
-            task_timeout = task_timeout.min(Duration::from_millis(
-                u64::try_from(remaining_ms.max(0)).unwrap_or(0),
-            ));
-        }
         let driver = tokio::spawn(async move {
+            // The same durable submission keeps its original timeout across
+            // reattachment. Include any queue time before this driver started.
+            let now = zk_db::time::now_millis();
+            let created = zk_db::time::parse_rfc3339_millis(&task.created_at).unwrap_or(now);
+            let elapsed_ms = u64::try_from(now.saturating_sub(created)).unwrap_or(0);
+            let task_timeout = request
+                .timeout
+                .saturating_sub(Duration::from_millis(elapsed_ms));
             drive_task(
                 Arc::clone(&inner),
                 task,
@@ -989,13 +1003,7 @@ impl TaskRuntime {
         }
 
         let cancel = CancellationToken::new();
-        let active = Arc::new(ActiveExecution {
-            task: task.clone(),
-            run_id: run_id.clone(),
-            cancel: cancel.clone(),
-            driver: Mutex::new(None),
-            hook_notifications: Arc::new(tokio::sync::Mutex::new(true)),
-        });
+        let active = Arc::new(ActiveExecution::new(&task, &run_id, &cancel));
         match self.inner.active.entry(task.id.clone()) {
             dashmap::mapref::entry::Entry::Occupied(_) => return Ok(false),
             dashmap::mapref::entry::Entry::Vacant(entry) => {
@@ -1098,13 +1106,7 @@ impl TaskRuntime {
         }
 
         let cancel = CancellationToken::new();
-        let active = Arc::new(ActiveExecution {
-            task: task.clone(),
-            run_id: run_id.clone(),
-            cancel: cancel.clone(),
-            driver: Mutex::new(None),
-            hook_notifications: Arc::new(tokio::sync::Mutex::new(true)),
-        });
+        let active = Arc::new(ActiveExecution::new(&task, &run_id, &cancel));
         match self.inner.active.entry(task.id.clone()) {
             dashmap::mapref::entry::Entry::Occupied(_) => return Ok(false),
             dashmap::mapref::entry::Entry::Vacant(entry) => {
@@ -1235,13 +1237,7 @@ impl TaskRuntime {
             ));
         }
 
-        let active = Arc::new(ActiveExecution {
-            task: task.clone(),
-            run_id: run_id.to_owned(),
-            cancel: cancel.clone(),
-            driver: Mutex::new(None),
-            hook_notifications: Arc::new(tokio::sync::Mutex::new(true)),
-        });
+        let active = Arc::new(ActiveExecution::new(&task, run_id, &cancel));
         match self.inner.active.entry(task_id.to_owned()) {
             dashmap::mapref::entry::Entry::Occupied(_) => {
                 return Err(TaskRuntimeError::new(
@@ -1344,6 +1340,74 @@ impl TaskRuntime {
         .await
     }
 
+    /// A normal reply already waited for required results. On an early exit
+    /// (provider failure, exhausted turns, cancellation), stop any remaining
+    /// attached work as well. Detached tasks belong to a different lifecycle.
+    pub(crate) async fn settle_attached_children(
+        &self,
+        run_id: &str,
+        early_exit: bool,
+    ) -> Result<(), &'static str> {
+        const UNKNOWN: &str = "ATTACHED_CHILD_CLEANUP_UNCONFIRMED";
+        let owner = run_id.to_owned();
+        let children = self
+            .inner
+            .db
+            .with_reader(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT t.session_id,t.id FROM tasks t LEFT JOIN task_dependencies d
+                     ON d.child_task_id=t.id AND d.parent_task_id=t.parent_task_id
+                     WHERE t.creator_run_id=?1 AND t.lifecycle_policy='attached'
+                       AND (?2 OR (d.required=0 AND t.task_type='shell'))
+                       AND (t.status NOT IN ('succeeded','partial','failed','cancelled')
+                            OR t.cleanup_status IN ('pending','unconfirmed'))",
+                )?;
+                Ok(stmt
+                    .query_map((owner, early_exit), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .map_err(|_| UNKNOWN)?;
+        let mut stopped = true;
+        let reason = if early_exit {
+            "parentEnded"
+        } else {
+            "temporaryServiceEnded"
+        };
+        for (session, id) in &children {
+            if let Ok(Some(task)) = self.get_owned(session, id).await
+                && !task.status.is_terminal()
+                && task.status != DurableTaskStatus::Cancelling
+            {
+                let _ = self.cancel_attached_from_parent(session, id, reason).await;
+            }
+        }
+        let deadline = Instant::now() + CLEANUP_GRACE;
+        for (root_session_id, task_id) in children {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = self
+                .read_output(TaskOutputRequest {
+                    root_session_id,
+                    task_id,
+                    result_version: None,
+                    cursor: 0,
+                    max_bytes: 1,
+                    wait_ms: u64::try_from(remaining.as_millis()).unwrap_or(0),
+                })
+                .await;
+            stopped &= result.is_ok_and(|response| {
+                response.task.status.is_terminal()
+                    && matches!(
+                        response.task.cleanup_status,
+                        zk_db::CleanupStatus::Confirmed | zk_db::CleanupStatus::NotRequired
+                    )
+            });
+        }
+        stopped.then_some(()).ok_or(UNKNOWN)
+    }
+
     /// Cancel one attached child because its parent execution was cancelled.
     /// This entrypoint is intentionally separate from [`Self::cancel_owned`] so
     /// a transport/tool cancellation cannot be misreported as a user action.
@@ -1401,7 +1465,12 @@ impl TaskRuntime {
                 false,
             ));
         }
-        let notifier = self.notifier(&request.task_id);
+        // Completed, foreign and unknown task IDs must not allocate permanent
+        // wait queues. Without a local owner the periodic database poll suffices.
+        let notifier = self
+            .inner
+            .result_notifier(&request.task_id)
+            .unwrap_or_default();
         let deadline = Instant::now() + Duration::from_millis(request.wait_ms);
         loop {
             // Register before reading so a commit between the read and wait is not lost.
@@ -1462,19 +1531,11 @@ impl TaskRuntime {
                 });
             }
             // Periodic DB reads keep SQLite authoritative if another process commits.
-            let poll = sleep(Duration::from_millis(250));
-            tokio::pin!(poll);
+            // Always use the same result/status reconciliation on the last poll.
+            let next_poll = (Instant::now() + Duration::from_millis(250)).min(deadline);
             tokio::select! {
                 () = &mut notification => {}
-                () = &mut poll => {}
-                () = sleep_until(deadline) => {
-                    let task = self.get_owned(&request.root_session_id, &request.task_id).await?
-                        .ok_or_else(|| TaskRuntimeError::new("TASK_NOT_FOUND", "task disappeared", false))?;
-                    let result = self.inner.db.read_task_result(
-                        &request.task_id, request.result_version, request.cursor, request.max_bytes,
-                    ).await.map_err(TaskRuntimeError::storage)?;
-                    return Ok(TaskOutputResponse { task, result, wait_expired: true });
-                }
+                () = sleep_until(next_poll) => {}
             }
         }
     }
@@ -1564,14 +1625,6 @@ impl TaskRuntime {
             ));
         }
         Ok(outcome)
-    }
-
-    fn notifier(&self, task_id: &str) -> Arc<Notify> {
-        self.inner
-            .result_notify
-            .entry(task_id.to_owned())
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
     }
 
     /// Number of executing or waiting in-process drivers (DB queries remain authoritative).
@@ -1827,6 +1880,7 @@ impl TaskRuntime {
                 transcript_session_id: durable.transcript_session_id.clone(),
                 root_session_id: request.root_session_id,
                 cancel,
+                result_notify: Arc::default(),
             },
         );
         Ok(TaskSubmissionReceipt {
@@ -1856,7 +1910,10 @@ impl TaskRuntime {
         if registration.root_session_id != session_id {
             return Err("TASK_ACCESS_DENIED".to_owned());
         }
-        if !claim_task(&self.inner, &registration.task_id).await {
+        if claim_task(&self.inner, &registration.task_id, &registration.run_id)
+            .await
+            .is_err()
+        {
             return Err("TASK_CLAIM_FAILED".to_owned());
         }
         let task = self
@@ -1906,6 +1963,7 @@ impl TaskRuntime {
             &registration.task_id,
             &registration.run_id,
             &registration.root_session_id,
+            None,
             outcome,
             CleanupStatus::Confirmed,
         )
@@ -1947,6 +2005,7 @@ impl TaskRuntime {
             &registration.task_id,
             zk_db::run::EXIT_USER_CANCELLED,
             reason,
+            None,
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -1956,6 +2015,7 @@ impl TaskRuntime {
             &registration.task_id,
             &registration.run_id,
             &registration.root_session_id,
+            None,
             TaskExecutionResult::Partial {
                 content: reason.to_owned(),
                 code: "CLEANUP_UNCONFIRMED".to_owned(),
@@ -2214,26 +2274,17 @@ fn sleep_until(deadline: Instant) -> impl Future<Output = ()> {
 /// Observe the durable parent rather than relying on the lifetime of the Agent
 /// tool future. `waitMode=background` intentionally lets that future return,
 /// but attached cancellation responsibility must survive it.
-async fn wait_for_parent_stop(db: zk_db::Db, parent_task_id: Option<String>) {
-    let Some(parent_task_id) = parent_task_id else {
+async fn wait_for_parent_stop(db: &zk_db::Db, task: &RuntimeTaskRecord) {
+    if task.lifecycle_policy != "attached" || task.parent_task_id.is_none() {
         std::future::pending::<()>().await;
-        return;
-    };
+    }
     loop {
-        match db.find_runtime_task_by_id(&parent_task_id).await {
-            Ok(Some(parent))
-                if parent.status == DurableTaskStatus::Cancelling
-                    || parent.status == DurableTaskStatus::NeedsAttention
-                    || parent.status.is_terminal() =>
-            {
-                return;
-            }
-            Ok(Some(_)) => {}
-            // A deleted parent cannot continue to own an attached execution.
-            Ok(None) => return,
+        match db.attached_parent_stopped(&task.id).await {
+            Ok(true) => return,
+            Ok(false) => {}
             Err(error) => {
                 error!(
-                    parent_task_id,
+                    task_id = task.id,
                     error_type = std::any::type_name_of_val(&error),
                     "retrying attached parent state observation"
                 );
@@ -2267,15 +2318,12 @@ async fn drive_task<F, Fut>(
         .clone();
     // One absolute deadline covers durable queue wait and execution. A queued task
     // cannot gain a fresh timeout window merely because capacity was unavailable.
+    let task_timeout = created_task.deadline_at_ms.map_or(task_timeout, |limit| {
+        let remaining = limit.saturating_sub(zk_db::time::now_millis());
+        task_timeout.min(Duration::from_millis(u64::try_from(remaining).unwrap_or(0)))
+    });
     let deadline = Instant::now() + task_timeout;
-    let parent_stopped = wait_for_parent_stop(
-        inner.db.clone(),
-        if created_task.lifecycle_policy == "attached" {
-            created_task.parent_task_id.clone()
-        } else {
-            None
-        },
-    );
+    let parent_stopped = wait_for_parent_stop(&inner.db, &created_task);
     tokio::pin!(parent_stopped);
 
     let execution_slots = match execution_class {
@@ -2283,111 +2331,70 @@ async fn drive_task<F, Fut>(
         ExecutionClass::McpService => &inner.mcp_service_slots,
         ExecutionClass::ReplService => &inner.repl_service_slots,
     };
-    let permits = tokio::select! {
-        biased;
-        () = sleep_until(deadline) => (None, true, false),
-        () = &mut parent_stopped => (None, false, true),
-        () = cancel.cancelled() => (None, false, false),
-        acquired = async {
-            let root = root_slots.acquire_owned().await.ok()?;
-            let global = Arc::clone(execution_slots).acquire_owned().await.ok()?;
-            Some((root, global))
-        } => (acquired, false, false),
-    };
-    let (permits, deadline_expired, parent_stopped_before_claim) = permits;
-    let Some((_root_permit, _global_permit)) = permits else {
-        if !inner.accepting_execution.load(Ordering::Acquire) {
-            // Process shutdown already persisted `serviceRestart` for every
-            // active durable Run before signalling this token. Keep the Run
-            // non-terminal for the shutdown reconciler instead of manufacturing
-            // a user-cancelled result.
-            cancellation::release_active(&inner, &task_id);
-            return;
-        }
-        let outcome = if parent_stopped_before_claim {
-            request_cancelling_until_durable(
-                &inner,
-                &task_id,
-                zk_db::run::EXIT_PARENT_CANCELLED,
-                "attached parent stopped before execution claim",
-            )
-            .await;
-            TaskExecutionResult::Cancelled {
-                message: "attached parent stopped before execution claim".to_owned(),
-            }
-        } else if deadline_expired {
-            request_cancelling_until_durable(
-                &inner,
-                &task_id,
-                zk_db::run::EXIT_TIMEOUT,
-                "task deadline expired before execution claim",
-            )
-            .await;
-            TaskExecutionResult::Failed {
-                message: "task deadline expired before execution claim".to_owned(),
-                code: if created_task.parent_task_id.is_none() {
-                    "TIMEOUT"
-                } else {
-                    "SUBAGENT_DEADLINE_EXCEEDED"
-                }
-                .to_owned(),
-            }
-        } else {
-            TaskExecutionResult::Cancelled {
-                message: "cancelled before execution claim".to_owned(),
+    let service = created_task.task_type == "shell"
+        && serde_json::from_str::<serde_json::Value>(&created_task.execution_config_json)
+            .is_ok_and(|config| config["temporaryService"] == true);
+    let mut claimed = false;
+    let admission = async {
+        let permits = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(AdmissionStop::Cancelled),
+            () = sleep_until(deadline) => return Err(AdmissionStop::Deadline),
+            () = &mut parent_stopped => return Err(AdmissionStop::ParentStopped),
+            acquired = async {
+                let service_slot = if service {
+                    Some(Arc::clone(&inner.temporary_service_slots).acquire_owned().await.ok()?)
+                } else {None};
+                let root = root_slots.acquire_owned().await.ok()?;
+                let global = Arc::clone(execution_slots).acquire_owned().await.ok()?;
+                Some((root, global,service_slot))
+            } => acquired.ok_or(AdmissionStop::ClaimFailed)?,
+        };
+        // The SQLite claim can wait for a writer. Never cancel it mid-write,
+        // and recheck the deadline before build() can cause any side effect.
+        let check_stop = || {
+            if cancel.is_cancelled() {
+                Err(AdmissionStop::Cancelled)
+            } else if Instant::now() >= deadline {
+                Err(AdmissionStop::Deadline)
+            } else {
+                Ok(())
             }
         };
-        reap_outcome_until_durable(
-            &inner,
-            &task_id,
-            &run_id,
-            &root_session_id,
-            outcome,
-            CleanupStatus::NotRequired,
-        )
-        .await;
-        cancellation::release_active(&inner, &task_id);
-        return;
-    };
-
-    let claimed = !cancel.is_cancelled() && claim_task(&inner, &task_id).await;
-    if !claimed {
-        if !inner.accepting_execution.load(Ordering::Acquire) {
-            cancellation::release_active(&inner, &task_id);
+        check_stop()?;
+        claim_task(&inner, &task_id, &run_id).await?;
+        claimed = true;
+        cancellation::inherit_and_signal(&inner, &created_task);
+        check_stop()?;
+        Ok(permits)
+    }
+    .await;
+    let permits = match admission {
+        Ok(permits) => permits,
+        Err(cause) => {
+            // Shutdown owns interrupted results after its durable serviceRestart.
+            if inner.accepting_execution.load(Ordering::Acquire)
+                && let Some(outcome) = cause.outcome(&inner, &created_task, claimed).await
+            {
+                reap_outcome_until_durable(
+                    &inner,
+                    &task_id,
+                    &run_id,
+                    &root_session_id,
+                    None,
+                    outcome,
+                    CleanupStatus::NotRequired,
+                )
+                .await;
+            }
+            cancellation::release_active(&inner, &task_id, &run_id);
             return;
         }
-        let outcome = TaskExecutionResult::Cancelled {
-            message: "cancelled before execution started".to_owned(),
-        };
-        reap_outcome_until_durable(
-            &inner,
-            &task_id,
-            &run_id,
-            &root_session_id,
-            outcome,
-            CleanupStatus::NotRequired,
-        )
-        .await;
-        cancellation::release_active(&inner, &task_id);
-        return;
-    }
-
-    cancellation::inherit_and_signal(&inner, &created_task);
-    if cancel.is_cancelled() {
-        reap_outcome_until_durable(
-            &inner,
-            &task_id,
-            &run_id,
-            &root_session_id,
-            TaskExecutionResult::Cancelled {
-                message: "cancelled before executor admission".into(),
-            },
-            CleanupStatus::NotRequired,
-        )
-        .await;
-        cancellation::release_active(&inner, &task_id);
-        return;
-    }
+    };
+    // Only this driver runs the precreated Agent engine. External workers
+    // publish their own events, and queued cancellations never started an Agent.
+    let agent_session = matches!(created_task.task_type.as_str(), "agent" | "cron")
+        .then(|| transcript_session_id.clone());
     let context = TaskExecutionContext {
         task_id: task_id.clone(),
         run_id: run_id.clone(),
@@ -2421,8 +2428,7 @@ async fn drive_task<F, Fut>(
                 TaskExecutionResult::Cancelled { message: "attached parent stopped during child execution".to_owned() }).await
         }
         () = cancel.cancelled() => {
-            let requested_outcome = if inner.db.find_run_by_id(&run_id).await.ok().flatten()
-                .is_some_and(|run| run.requested_exit_reason.as_deref() == Some(zk_db::run::EXIT_TIMEOUT)) {
+            let requested_outcome = if cancellation::timeout_requested(&inner, &run_id).await {
                 TaskExecutionResult::Failed { message: "task execution deadline expired".to_owned(), code: "TIMEOUT".to_owned() }
             } else {
                 TaskExecutionResult::Cancelled { message: "task cancelled".to_owned() }
@@ -2447,91 +2453,125 @@ async fn drive_task<F, Fut>(
             &task_id,
             &run_id,
             &root_session_id,
+            agent_session.as_deref(),
             outcome,
             cleanup,
         )
         .await;
     }
-    cancellation::release_active(&inner, &task_id);
+    drop(permits);
+    cancellation::release_active(&inner, &task_id, &run_id);
 }
 
-async fn claim_task(inner: &TaskRuntimeInner, task_id: &str) -> bool {
+#[derive(Debug)]
+enum AdmissionStop {
+    ParentStopped,
+    Deadline,
+    Cancelled,
+    ClaimFailed,
+    Observed,
+}
+
+impl AdmissionStop {
+    async fn outcome(
+        self,
+        inner: &TaskRuntimeInner,
+        task: &RuntimeTaskRecord,
+        claimed: bool,
+    ) -> Option<TaskExecutionResult> {
+        let queued_run = if claimed {
+            None
+        } else {
+            task.current_run_id.as_deref()
+        };
+        Some(match self {
+            Self::Observed => return None,
+            Self::ParentStopped => {
+                let message = "attached parent stopped before executor admission";
+                request_cancelling_until_durable(
+                    inner,
+                    &task.id,
+                    zk_db::run::EXIT_PARENT_CANCELLED,
+                    message,
+                    queued_run,
+                )
+                .await?;
+                TaskExecutionResult::Cancelled {
+                    message: message.into(),
+                }
+            }
+            Self::Deadline => {
+                let message = "task deadline expired before executor admission";
+                request_cancelling_until_durable(
+                    inner,
+                    &task.id,
+                    zk_db::run::EXIT_TIMEOUT,
+                    message,
+                    queued_run,
+                )
+                .await?;
+                let code = if task.parent_task_id.is_none() {
+                    "TIMEOUT"
+                } else {
+                    "SUBAGENT_DEADLINE_EXCEEDED"
+                };
+                TaskExecutionResult::Failed {
+                    message: message.into(),
+                    code: code.into(),
+                }
+            }
+            Self::Cancelled => TaskExecutionResult::Cancelled {
+                message: "cancelled before executor admission".into(),
+            },
+            Self::ClaimFailed => TaskExecutionResult::Failed {
+                message: "could not claim the queued task and run".into(),
+                code: "TASK_CLAIM_FAILED".into(),
+            },
+        })
+    }
+}
+
+fn pending_admission(task: &RuntimeTaskRecord, run_id: &str) -> bool {
+    task.current_run_id.as_deref() == Some(run_id)
+        && matches!(
+            task.status,
+            DurableTaskStatus::Queued | DurableTaskStatus::Cancelling
+        )
+}
+
+async fn claim_task(
+    inner: &TaskRuntimeInner,
+    task_id: &str,
+    run_id: &str,
+) -> Result<(), AdmissionStop> {
     for _ in 0..4 {
         let Ok(Some(task)) = inner.db.find_runtime_task_by_id(task_id).await else {
-            return false;
+            return Err(AdmissionStop::ClaimFailed);
         };
-        if task.status == DurableTaskStatus::Cancelling || task.status.is_terminal() {
-            return false;
+        // A replay can wait for a permit while another driver claims the Run.
+        // Only the driver winning the queued -> running CAS owns its result.
+        if !pending_admission(&task, run_id) {
+            return Err(AdmissionStop::Observed);
         }
-        if task
-            .current_run_id
-            .as_deref()
-            .is_some_and(|run| inner.cancellation_fences.contains_key(run))
+        if task.status == DurableTaskStatus::Cancelling
+            || inner.cancellation_fences.contains_key(run_id)
         {
-            return false;
+            return Err(AdmissionStop::Cancelled);
         }
         if task.lifecycle_policy == "attached"
-            && let Some(parent_id) = &task.parent_task_id
+            && task
+                .creator_run_id
+                .as_deref()
+                .is_some_and(|run| inner.cancellation_fences.contains_key(run))
         {
-            match inner.db.find_runtime_task_by_id(parent_id).await {
-                Ok(Some(parent))
-                    if !parent.status.is_terminal()
-                        && !matches!(
-                            parent.status,
-                            DurableTaskStatus::Cancelling | DurableTaskStatus::NeedsAttention
-                        )
-                        && !parent
-                            .current_run_id
-                            .as_deref()
-                            .is_some_and(|run| inner.cancellation_fences.contains_key(run)) => {}
-                _ => return false,
-            }
+            return Err(AdmissionStop::ParentStopped);
         }
-        if task.status == DurableTaskStatus::Running {
-            return true;
-        }
-        let Some(run_id) = task.current_run_id.clone() else {
-            return false;
-        };
-        let task_id_owned = task_id.to_owned();
-        let expected_version = task.version;
-        let run_id_for_claim = run_id.clone();
-        let claimed = inner
+        match inner
             .db
-            .with_writer(move |connection| {
-                let tx = connection.transaction()?;
-                let now = zk_db::time::format_rfc3339_micros(zk_db::time::now_millis());
-                let task_updated = tx.execute(
-                    "UPDATE tasks SET status='running',reason=NULL,updated_at=?1,version=version+1
-                     WHERE id=?2 AND version=?3 AND status='queued'",
-                    (now.clone(), task_id_owned.clone(), expected_version),
-                )?;
-                if task_updated != 1 {
-                    return Ok(false);
-                }
-                let run_updated = tx.execute(
-                    "UPDATE run_envelopes SET status='running',updated_at=?1,version=version+1
-                     WHERE id=?2 AND task_id=?3 AND status='queued'",
-                    (now, run_id_for_claim.clone(), task_id_owned.clone()),
-                )?;
-                if run_updated != 1 {
-                    return Err(zk_db::DbError::Invalid(
-                        "TASK_RUN_CLAIM_MISMATCH".to_owned(),
-                    ));
-                }
-                zk_db::run::append_event_in_current_write(
-                    &tx,
-                    &run_id_for_claim,
-                    "task_claimed",
-                    None,
-                    &serde_json::json!({"taskId": task_id_owned, "status": "running"}),
-                )?;
-                tx.commit()?;
-                Ok(true)
-            })
-            .await;
-        match claimed {
-            Ok(true) => {
+            .claim_task_run_cas(task_id, run_id, task.version)
+            .await
+        {
+            Ok(CasOutcome::Applied) => {
                 record_task_event(
                     &inner.observability,
                     &task.session_id,
@@ -2539,9 +2579,15 @@ async fn claim_task(inner: &TaskRuntimeInner, task_id: &str) -> bool {
                     "start",
                     "running",
                 );
-                return true;
+                return Ok(());
             }
-            Ok(false) => {}
+            Ok(CasOutcome::VersionConflict) => {}
+            Ok(CasOutcome::InvalidTransition)
+                if matches!(inner.db.attached_parent_stopped(task_id).await, Ok(true)) =>
+            {
+                return Err(AdmissionStop::ParentStopped);
+            }
+            Ok(_) => return Err(AdmissionStop::ClaimFailed),
             Err(error) => {
                 error!(
                     task_id,
@@ -2549,11 +2595,11 @@ async fn claim_task(inner: &TaskRuntimeInner, task_id: &str) -> bool {
                     error_type = std::any::type_name_of_val(&error),
                     "failed to atomically claim task/run"
                 );
-                return false;
+                return Err(AdmissionStop::ClaimFailed);
             }
         }
     }
-    false
+    Err(AdmissionStop::ClaimFailed)
 }
 
 /// Move the logical Task and its current Run into cancelling in one `SQLite` transaction.
@@ -2605,13 +2651,14 @@ async fn persist_cancelling(
             let task_updated = tx.execute(
                 "UPDATE tasks SET status='cancelling',reason=?1,cleanup_status='pending',
                     updated_at=?2,version=version+1
-                 WHERE id=?3 AND version=?4 AND status IN
+                 WHERE id=?3 AND version=?4 AND current_run_id=?5 AND status IN
                     ('queued','running','waitingDependencies','waitingInteraction')",
                 (
-                    detail.clone(),
+                    exit_reason.clone(),
                     now.clone(),
                     task_id.clone(),
                     expected_version,
+                    &run_id,
                 ),
             )?;
             if task_updated != 1 {
@@ -2652,7 +2699,8 @@ async fn request_cancelling(
     task_id: &str,
     exit_reason: &str,
     detail: &str,
-) -> Result<(), TaskRuntimeError> {
+    queued_run: Option<&str>,
+) -> Result<bool, TaskRuntimeError> {
     for _ in 0..4 {
         let Some(task) = inner
             .db
@@ -2666,11 +2714,16 @@ async fn request_cancelling(
                 false,
             ));
         };
-        if task.status == DurableTaskStatus::Cancelling || task.status.is_terminal() {
-            return Ok(());
+        // A queued replay can observe parent stop or timeout before acquiring
+        // capacity. Its cancellation CAS must not finalize another executor.
+        if queued_run.is_some_and(|run| !pending_admission(&task, run)) {
+            return Ok(false);
         }
-        if persist_cancelling(inner, &task, exit_reason, detail).await? {
-            return Ok(());
+        if task.status == DurableTaskStatus::Cancelling
+            || task.status.is_terminal()
+            || persist_cancelling(inner, &task, exit_reason, detail).await?
+        {
+            return Ok(true);
         }
     }
     Err(TaskRuntimeError::new(
@@ -2685,11 +2738,12 @@ async fn request_cancelling_until_durable(
     task_id: &str,
     exit_reason: &str,
     detail: &str,
-) {
+    queued_run: Option<&str>,
+) -> Option<()> {
     let mut failure_count = 0_u32;
     loop {
-        match request_cancelling(inner, task_id, exit_reason, detail).await {
-            Ok(()) => return,
+        match request_cancelling(inner, task_id, exit_reason, detail, queued_run).await {
+            Ok(accepted) => return accepted.then_some(()),
             Err(error) => {
                 if failure_count == 0 || failure_count.is_power_of_two() {
                     tracing::error!(
@@ -2847,6 +2901,50 @@ async fn recover_timeout_result(
     }
 }
 
+// A child may hit its LLM deadline before the runtime's cancellation branch
+// wakes up. That path returns Failed(TIMEOUT) rather than Cancelled. Retain
+// its already committed assistant text without rerunning, changing the cause,
+// or opting into the distinct SUBAGENT_DEADLINE_EXCEEDED accounting exception.
+async fn child_deadline_checkpoint(
+    inner: &TaskRuntimeInner,
+    task: &RuntimeTaskRecord,
+    run_id: &str,
+) -> Option<String> {
+    if task.task_type != "agent"
+        || task.parent_task_id.is_none()
+        || task.current_run_id.as_deref() != Some(run_id)
+    {
+        return None;
+    }
+    let run = inner.db.find_run_by_id(run_id).await.ok()??;
+    let deadline = match run.requested_exit_reason.as_deref() {
+        Some(zk_db::run::EXIT_TIMEOUT) => true,
+        None => task
+            .deadline_at_ms
+            .is_some_and(|limit| limit <= zk_db::time::now_millis()),
+        _ => false,
+    };
+    if !deadline || run.task_id != task.id || run.parent_run_id.is_none() {
+        return None;
+    }
+    let checkpoint = inner.db.latest_agent_checkpoint(run_id).await.ok()??;
+    let payload = &checkpoint.messages;
+    if run.checkpoint_id.as_ref() != Some(&checkpoint.id)
+        || checkpoint.session_id != run.session_id
+        || payload["kind"] != "contextCheckpoint"
+        || payload["schemaVersion"] != 1
+        || payload["reason"] != "terminal"
+        || !matches!(
+            payload["terminalReason"].as_str(),
+            Some("TASK_DEADLINE_EXCEEDED" | "timeout")
+        )
+    {
+        return None;
+    }
+    let text = timeout_checkpoint_text(payload);
+    (!text.is_empty()).then_some(text)
+}
+
 fn timeout_checkpoint_text(checkpoint: &serde_json::Value) -> String {
     let messages = if checkpoint["kind"] == "contextCheckpoint" && checkpoint["schemaVersion"] == 1
     {
@@ -2860,7 +2958,10 @@ fn timeout_checkpoint_text(checkpoint: &serde_json::Value) -> String {
         .flatten()
         .rev()
         .find_map(|message| {
-            if message.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+            if message.get("role").and_then(serde_json::Value::as_str) != Some("assistant")
+                || message["metadata"]["contextReload"] == true
+                || message["metadata"]["runtimeProjection"].is_string()
+            {
                 return None;
             }
             let content = message.get("content")?;
@@ -2878,7 +2979,9 @@ fn timeout_checkpoint_text(checkpoint: &serde_json::Value) -> String {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            (!text.trim().is_empty()).then_some(text)
+            (!crate::engine::needs_final_answer_recovery(&text, &[])
+                && !matches!(text.trim(), "[REDACTED]" | "[CHECKPOINT_TRUNCATED]"))
+            .then_some(text)
         })
         .unwrap_or_default()
 }
@@ -3054,32 +3157,37 @@ async fn commit_outcome(
 
     // The executor may finish at the same instant as the cancellation select.
     // The persisted first cause, not whichever future was polled first, owns cancellation.
-    let normalized_outcome = if matches!(
-        outcome,
-        TaskExecutionResult::Cancelled { .. } | TaskExecutionResult::Complete(_)
-    ) {
+    let needs_stop_reason = match outcome {
+        TaskExecutionResult::Cancelled { .. } | TaskExecutionResult::Complete(_) => true,
+        // A stopped executor can return text while its cancellation is still being
+        // reconciled. Keep it only when the durable cause allows partial output.
+        TaskExecutionResult::Partial { code, .. } => code == "SUBAGENT_STOPPED_PARTIAL",
+        TaskExecutionResult::Failed { .. } => false,
+    };
+    let requested_exit_reason = if needs_stop_reason {
         match inner.db.find_run_by_id(run_id).await {
-            Ok(Some(run))
-                if run.requested_exit_reason.as_deref() == Some(zk_db::run::EXIT_TIMEOUT) =>
-            {
-                recover_timeout_result(inner, task_id, outcome.clone()).await
-            }
-            Ok(Some(run))
-                if run.requested_exit_reason.as_deref()
-                    == Some(zk_db::run::EXIT_USER_CANCELLED) =>
-            {
-                TaskExecutionResult::Cancelled {
-                    message: match outcome {
-                        TaskExecutionResult::Cancelled { message } => message.clone(),
-                        _ => "Task cancelled by user".to_owned(),
-                    },
-                }
-            }
-            Ok(_) => outcome.clone(),
+            Ok(run) => run.and_then(|run| run.requested_exit_reason),
             Err(error) => return db_failure("read_terminal_cancellation_cause", &error),
         }
     } else {
-        outcome.clone()
+        None
+    };
+    let parent_cancelled =
+        requested_exit_reason.as_deref() == Some(zk_db::run::EXIT_PARENT_CANCELLED);
+    let normalized_outcome = match requested_exit_reason.as_deref() {
+        Some(zk_db::run::EXIT_TIMEOUT) => {
+            recover_timeout_result(inner, task_id, outcome.clone()).await
+        }
+        Some(zk_db::run::EXIT_USER_CANCELLED | zk_db::run::EXIT_PARENT_CANCELLED) => {
+            TaskExecutionResult::Cancelled {
+                message: match outcome {
+                    TaskExecutionResult::Cancelled { message } => message.clone(),
+                    _ if parent_cancelled => "Task cancelled by parent".to_owned(),
+                    _ => "Task cancelled by user".to_owned(),
+                },
+            }
+        }
+        _ => outcome.clone(),
     };
 
     let ledger_cleanup = match inner.db.run_cleanup_status(run_id).await {
@@ -3088,6 +3196,22 @@ async fn commit_outcome(
     };
     let cleanup_status = effective_cleanup_status(requested_cleanup, ledger_cleanup);
     let effective_outcome = match (normalized_outcome, cleanup_status) {
+        (TaskExecutionResult::Failed { message, code }, CleanupStatus::Confirmed)
+            if code == "TIMEOUT"
+                && let Some(text) = child_deadline_checkpoint(inner, &task, run_id).await =>
+        {
+            let diagnostic = if message.contains(&text) {
+                message
+            } else {
+                format!("{text}\n\n{message}")
+            };
+            TaskExecutionResult::Partial {
+                content: format!(
+                    "[PARTIAL: 子 Agent 达到执行期限，以下检查点内容未完整核验]\n\n{diagnostic}"
+                ),
+                code,
+            }
+        }
         (TaskExecutionResult::Cancelled { message }, CleanupStatus::Unconfirmed) => {
             TaskExecutionResult::Partial {
                 content: message,
@@ -3117,13 +3241,16 @@ async fn commit_outcome(
             (ResultStatus::Partial, content, Some(code))
         }
         TaskExecutionResult::Failed { message, code } => (ResultStatus::Error, message, Some(code)),
-        TaskExecutionResult::Cancelled { message } => (
-            ResultStatus::Cancelled,
-            message,
-            Some("USER_CANCELLED".to_owned()),
-        ),
+        TaskExecutionResult::Cancelled { message } => {
+            let code = if parent_cancelled {
+                "PARENT_CANCELLED"
+            } else {
+                "USER_CANCELLED"
+            };
+            (ResultStatus::Cancelled, message, Some(code.to_owned()))
+        }
     };
-    let request = CommitTaskResult {
+    let mut request = CommitTaskResult {
         task_id: task_id.to_owned(),
         run_id: run_id.to_owned(),
         expected_task_version: task.version,
@@ -3134,7 +3261,31 @@ async fn commit_outcome(
         cleanup_status,
         verification_status: VerificationStatus::NotRequested,
     };
-    match inner.db.commit_task_result(&request).await {
+    let mut committed = inner.db.commit_task_result(&request).await;
+    // Another child can invalidate root usage after our last provider check.
+    // Preserve this child's completed work as a partial receipt. The root's
+    // incomplete usage still blocks new calls and publication of success.
+    if task.task_type == "agent"
+        && task.parent_task_id.is_some()
+        && request.status == ResultStatus::Complete
+        && let Err(zk_db::DbError::Invalid(code)) = &committed
+        && code == "BUDGET_USAGE_INCOMPLETE"
+    {
+        match inner.db.read_llm_usage_integrity(task_id, run_id).await {
+            Ok(Some(usage))
+                if usage.run_usage_complete
+                    && usage.task_usage_complete
+                    && !usage.root_task_usage_complete =>
+            {
+                request.status = ResultStatus::Partial;
+                request.error_code = Some(code.clone());
+                committed = inner.db.commit_task_result(&request).await;
+            }
+            Ok(_) => {}
+            Err(error) => return db_failure("read_usage_integrity", &error),
+        }
+    }
+    match committed {
         Ok(CommitTaskResultOutcome::Committed { result, .. }) => TerminalCommitResult::Committed {
             task: Box::new(task),
             result: Box::new(result),
@@ -3231,7 +3382,7 @@ async fn persist_commit_failure_as_needs_attention(
     };
     let cleanup_status = effective_cleanup_status(requested_cleanup, ledger_cleanup);
 
-    let diagnostic = bounded_summary(
+    let diagnostic = zk_db::bounded_result_summary(
         &format!(
             "TERMINAL_RESULT_COMMIT_FAILED at {}: {}",
             failure.stage, failure.detail
@@ -3381,7 +3532,7 @@ async fn publish_committed_outcome(
                     result.status,
                     ResultStatus::Complete | ResultStatus::Partial
                 )
-                .then(|| bounded_summary(content, zk_db::INLINE_RESULT_LIMIT)),
+                .then(|| zk_db::bounded_result_summary(content, zk_db::INLINE_RESULT_LIMIT)),
             },
         )
         .await;
@@ -3425,14 +3576,25 @@ async fn publish_needs_attention(
     );
 }
 
+impl TaskRuntimeInner {
+    fn result_notifier(&self, task_id: &str) -> Option<Arc<Notify>> {
+        self.active
+            .get(task_id)
+            .map(|a| Arc::clone(&a.result_notify))
+            .or_else(|| {
+                self.external_tasks
+                    .get(task_id)
+                    .map(|a| Arc::clone(&a.result_notify))
+            })
+    }
+}
+
 fn notify_terminal_state(inner: &TaskRuntimeInner, task_id: &str) {
     // A terminal child result must unblock the Agent/TaskCreate tool before its parent
     // receipt can be inserted: the tool_result is itself the safe-boundary prerequisite.
-    inner
-        .result_notify
-        .entry(task_id.to_owned())
-        .or_insert_with(|| Arc::new(Notify::new()))
-        .notify_waiters();
+    if let Some(notifier) = inner.result_notifier(task_id) {
+        notifier.notify_waiters();
+    }
 }
 
 /// Persistent in-process finalizer. It owns the completed executor until `SQLite` has a
@@ -3443,6 +3605,7 @@ async fn reap_outcome_until_durable(
     task_id: &str,
     run_id: &str,
     root_session_id: &str,
+    agent_session: Option<&str>,
     outcome: TaskExecutionResult,
     cleanup_status: CleanupStatus,
 ) -> DurableTerminalization {
@@ -3460,6 +3623,19 @@ async fn reap_outcome_until_durable(
             .await
             {
                 NeedsAttentionCommitResult::Marked(task) => {
+                    if let Some(session) = agent_session {
+                        inner
+                            .sink
+                            .push_from(
+                                root_session_id,
+                                session,
+                                ServerMessage::AgentFailed {
+                                    agent_id: task_id.to_owned(),
+                                    error: "TASK_TERMINAL_PERSISTENCE_FAILED".to_owned(),
+                                },
+                            )
+                            .await;
+                    }
                     publish_needs_attention(inner, root_session_id, &task).await;
                     notify_terminal_state(inner, task_id);
                     return DurableTerminalization::NeedsAttention;
@@ -3487,6 +3663,23 @@ async fn reap_outcome_until_durable(
                     content,
                     cleanup_status,
                 } => {
+                    if let Some(session) = agent_session {
+                        let event = if result.status == ResultStatus::Complete {
+                            ServerMessage::AgentCompleted {
+                                agent_id: task_id.to_owned(),
+                                result: content.clone(),
+                            }
+                        } else {
+                            ServerMessage::AgentFailed {
+                                agent_id: task_id.to_owned(),
+                                error: result
+                                    .error_code
+                                    .clone()
+                                    .unwrap_or_else(|| "AGENT_EXECUTION_FAILED".into()),
+                            }
+                        };
+                        inner.sink.push_from(root_session_id, session, event).await;
+                    }
                     terminal_hooks::publish(notification, &task, &content).await;
                     terminal_observer::observe(inner, run_id).await;
                     publish_committed_outcome(
@@ -3538,7 +3731,12 @@ fn schedule_parent_resolution(
     result_version: i64,
     content: &str,
 ) {
-    if child.parent_task_id.is_none() || child.lifecycle_policy != "attached" {
+    if child.parent_task_id.is_none()
+        || child.lifecycle_policy != "attached"
+        || serde_json::from_str::<serde_json::Value>(&child.execution_config_json).is_ok_and(
+            |config| config["waitMode"] == "background" || config["temporaryService"] == true,
+        )
+    {
         return;
     }
     let resolver_key = format!("{}:{result_version}", child.id);
@@ -3551,7 +3749,7 @@ fn schedule_parent_resolution(
 
     let inner = Arc::clone(inner);
     let child = child.clone();
-    let summary = bounded_summary(content, 4096);
+    let summary = zk_db::TaskResultReceiptRecord::summary(content);
     tokio::spawn(async move {
         resolve_parent(&inner, &child, result_version, &summary).await;
         inner.parent_resolvers.remove(&resolver_key);
@@ -3575,11 +3773,7 @@ async fn resolve_parent(
             .await
         {
             Ok(Some(_receipt)) => {
-                inner
-                    .result_notify
-                    .entry(parent_id.to_owned())
-                    .or_insert_with(|| Arc::new(Notify::new()))
-                    .notify_waiters();
+                notify_terminal_state(inner, parent_id);
                 return;
             }
             Ok(None) => {}
@@ -3614,20 +3808,6 @@ async fn resolve_parent(
         let delay_ms = 10_u64.saturating_mul(1_u64 << retry.min(5));
         sleep(Duration::from_millis(delay_ms)).await;
     }
-}
-
-fn bounded_summary(content: &str, max_bytes: usize) -> String {
-    if content.len() <= max_bytes {
-        return content.to_owned();
-    }
-    let mut end = max_bytes;
-    while !content.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(
-        "{}\n[result summary truncated; use TaskOutput]",
-        &content[..end]
-    )
 }
 
 fn record_task_event(
@@ -3853,6 +4033,9 @@ mod tests {
         let messages = serde_json::json!([
             {"role":"assistant","content":[{"type":"text","text":"source-backed finding"}]},
             {"role":"tool","content":"raw tool output"},
+            {"role":"assistant","content":"runtime context refresh","metadata":{"contextReload":true}},
+            {"role":"assistant","content":"[collapsed]"},
+            {"role":"assistant","content":"[REDACTED]"},
             {"role":"assistant","content":[{"type":"thinking","thinking":"private reasoning"}]}
         ]);
         assert_eq!(timeout_checkpoint_text(&messages), "source-backed finding");
@@ -3872,10 +4055,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeout_recovers_only_child_deadline_checkpoints_and_preserves_the_error_code() {
+        for (checkpoint_reason, code, recover) in [
+            ("TASK_DEADLINE_EXCEEDED", "TIMEOUT", true),
+            ("cancelled", "TIMEOUT", false),
+            ("TASK_DEADLINE_EXCEEDED", "PROVIDER_ERROR", false),
+        ] {
+            let (runtime, session, root, run) = fixture().await;
+            let mut request = submission(&session, &root, &run);
+            request.timeout = Duration::from_millis(200);
+            let db = runtime.db().clone();
+            let receipt = runtime.submit_child(request, move |context| async move {
+                let checkpoint = zk_db::new_agent_checkpoint(
+                    &context.run_id, &context.transcript_session_id, "agent", 1,
+                    serde_json::json!({
+                        "kind":"contextCheckpoint", "schemaVersion":1, "reason":"terminal",
+                        "terminalReason":checkpoint_reason,
+                        "messages":[
+                            {"role":"user","content":"private input"},
+                            {"role":"assistant","content":"partial finding","thinking":"private thoughts"},
+                            {"role":"tool","content":"private output"},
+                            {"role":"assistant","content":"refresh","metadata":{"contextReload":true}}
+                        ],
+                    })
+                );
+                db.save_agent_checkpoint(&checkpoint).await.unwrap();
+                context.cancel.cancelled().await;
+                TaskExecutionResult::Failed {message:"deadline diagnostic".into(), code:code.into()}
+            }).await.unwrap();
+            let output = runtime
+                .read_output(TaskOutputRequest {
+                    root_session_id: session,
+                    task_id: receipt.task.id,
+                    wait_ms: 5000,
+                    result_version: None,
+                    cursor: 0,
+                    max_bytes: 4096,
+                })
+                .await
+                .unwrap();
+            let result = output.result.unwrap();
+            assert_eq!(result.result.error_code.as_deref(), Some(code));
+            assert_eq!(
+                result.result.status,
+                if recover {
+                    ResultStatus::Partial
+                } else {
+                    ResultStatus::Error
+                }
+            );
+            assert!(result.content.contains("deadline diagnostic"));
+            assert_eq!(result.content.contains("partial finding"), recover);
+            assert!(!result.content.contains("private") && !result.content.contains("refresh"));
+            if recover {
+                assert_eq!(output.task.status, DbTaskStatus::Partial);
+                assert_eq!(output.task.reason.as_deref(), Some("timeout"));
+                assert!(result.content.contains("PARTIAL"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn timeout_preserves_executor_output_as_partial() {
         let (runtime, session, root, root_run_id) = fixture().await;
         let mut request = submission(&session, &root, &root_run_id);
-        request.timeout = Duration::from_millis(25);
+        // This case requires admission. The deadline also covers the SQLite claim.
+        request.timeout = Duration::from_secs(1);
         let receipt = runtime
             .submit_child(request, |context| async move {
                 context.cancel.cancelled().await;
@@ -3934,6 +4179,7 @@ mod tests {
                 &root.id,
                 zk_db::run::EXIT_USER_CANCELLED,
                 "explicit stop",
+                None,
             )
             .await
             .unwrap();
@@ -3972,12 +4218,12 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingSink {
-        pushes: AtomicUsize,
+        pushes: Mutex<Vec<&'static str>>,
     }
 
     impl MessageSink for RecordingSink {
-        fn push<'a>(&'a self, _session_id: &'a str, _message: ServerMessage) -> BoxFuture<'a, ()> {
-            self.pushes.fetch_add(1, Ordering::SeqCst);
+        fn push<'a>(&'a self, _session_id: &'a str, message: ServerMessage) -> BoxFuture<'a, ()> {
+            self.pushes.lock().unwrap().push(message.kind());
             Box::pin(async {})
         }
     }
@@ -4038,7 +4284,13 @@ mod tests {
     async fn fixture_with_sink(
         sink: Arc<dyn MessageSink>,
     ) -> (TaskRuntime, String, RuntimeTaskRecord, String) {
-        let db = zk_db::Db::open_in_memory().expect("database");
+        fixture_with_db(zk_db::Db::open_in_memory().expect("database"), sink).await
+    }
+
+    async fn fixture_with_db(
+        db: zk_db::Db,
+        sink: Arc<dyn MessageSink>,
+    ) -> (TaskRuntime, String, RuntimeTaskRecord, String) {
         let session = db
             .create_session("test-model", "/tmp/task-runtime")
             .await
@@ -4277,9 +4529,15 @@ mod tests {
     #[tokio::test]
     async fn child_output_unblocks_before_parent_tool_result_then_resolver_ingests_in_order() {
         let (runtime, session, root, root_run_id) = fixture().await;
+        let owner = |origin: &str| zk_db::MessageAttribution {
+            task_id: Some(root.id.clone()),
+            run_id: Some(root_run_id.clone()),
+            origin: origin.to_owned(),
+            source_task_id: None,
+        };
         runtime
             .db()
-            .append_message(
+            .append_attributed_message(
                 &session,
                 NewMessage {
                     meta: None,
@@ -4293,6 +4551,7 @@ mod tests {
                     input_tokens: 0,
                     output_tokens: 0,
                 },
+                owner("conversation"),
             )
             .await
             .expect("tool use message");
@@ -4370,7 +4629,7 @@ mod tests {
 
         runtime
             .db()
-            .append_message(
+            .append_attributed_message(
                 &session,
                 NewMessage {
                     meta: None,
@@ -4385,6 +4644,7 @@ mod tests {
                     input_tokens: 0,
                     output_tokens: 0,
                 },
+                owner("tool_result"),
             )
             .await
             .expect("tool result message");
@@ -4483,13 +4743,13 @@ mod tests {
         assert!(!second_ran.load(Ordering::SeqCst));
     }
 
-    #[tokio::test]
-    async fn idempotent_replay_reattaches_a_committed_queued_run_after_dispatch_crash() {
-        let (runtime, session, root, root_run_id) = fixture().await;
-        let request = submission(&session, &root, &root_run_id);
+    async fn precreate_child(
+        runtime: &TaskRuntime,
+        request: &ChildTaskSubmission,
+    ) -> zk_db::CreateTaskWithRunOutcome {
         let execution_config_json =
-            durable_submission_config(&request).expect("durable execution config");
-        let committed = runtime
+            durable_submission_config(request).expect("durable execution config");
+        runtime
             .db()
             .create_task_with_run(&CreateTaskWithRun {
                 task_id: id(),
@@ -4509,7 +4769,243 @@ mod tests {
                 startup_epoch: request.startup_epoch,
             })
             .await
-            .expect("commit child before simulated process crash");
+            .expect("commit child before simulated process crash")
+    }
+
+    async fn wait_for_child(
+        runtime: &TaskRuntime,
+        session: String,
+        task_id: String,
+    ) -> TaskOutputResponse {
+        runtime
+            .read_output(TaskOutputRequest {
+                root_session_id: session,
+                task_id,
+                wait_ms: 5_000,
+                result_version: None,
+                cursor: 0,
+                max_bytes: 4096,
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reattached_child_does_not_restart_its_timeout_after_a_dispatch_crash() {
+        let (runtime, session, root, root_run) = fixture().await;
+        let mut request = submission(&session, &root, &root_run);
+        request.timeout = Duration::from_secs(5);
+        let committed = precreate_child(&runtime, &request).await;
+        let task_id = committed.task.id.clone();
+        runtime
+            .db()
+            .with_writer(move |conn| {
+                let created = zk_db::time::format_rfc3339_micros(zk_db::time::now_millis() - 6_000);
+                conn.execute(
+                    "UPDATE tasks SET created_at=?1 WHERE id=?2",
+                    (created, task_id),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let marker = Arc::clone(&started);
+        let replay = runtime
+            .submit_child(request, move |_| {
+                marker.store(true, Ordering::SeqCst);
+                async { TaskExecutionResult::complete("late side effect") }
+            })
+            .await
+            .unwrap();
+        assert!(!replay.created);
+        let output = wait_for_child(&runtime, session, committed.task.id).await;
+        assert!(!started.load(Ordering::SeqCst));
+        assert_eq!(output.task.status, DbTaskStatus::Failed);
+        assert_eq!(output.task.reason.as_deref(), Some("timeout"));
+        assert_eq!(output.task.cleanup_status, CleanupStatus::NotRequired);
+        assert_eq!(
+            output.result.unwrap().result.error_code.as_deref(),
+            Some("SUBAGENT_DEADLINE_EXCEEDED")
+        );
+    }
+
+    #[tokio::test]
+    async fn reattached_child_whose_parent_stopped_before_claim_retains_parent_cause() {
+        let (runtime, session, root, root_run) = fixture().await;
+        let request = submission(&session, &root, &root_run);
+        let child = precreate_child(&runtime, &request).await;
+        request_cancelling(
+            &runtime.inner,
+            &root.id,
+            zk_db::run::EXIT_USER_CANCELLED,
+            "root stopped externally",
+            None,
+        )
+        .await
+        .unwrap();
+        runtime
+            .submit_child(request, |_| async {
+                panic!("stopped parent cannot start a child")
+            })
+            .await
+            .unwrap();
+        let output = wait_for_child(&runtime, session, child.task.id).await;
+        assert_eq!(output.task.status, DbTaskStatus::Cancelled);
+        assert_eq!(
+            output.task.reason.as_deref(),
+            Some(zk_db::run::EXIT_PARENT_CANCELLED)
+        );
+        assert_eq!(
+            output.result.unwrap().result.error_code.as_deref(),
+            Some("PARENT_CANCELLED")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_execution_claim_is_not_a_user_cancellation() {
+        let (runtime, session, root, root_run) = fixture().await;
+        runtime
+            .db()
+            .with_writer(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER fail_claim BEFORE UPDATE OF status ON tasks
+                 WHEN NEW.status='running' AND OLD.status='queued'
+                 BEGIN SELECT RAISE(ABORT, 'claim failed'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let child = runtime
+            .submit_child(submission(&session, &root, &root_run), |_| async {
+                panic!("failed claim cannot start a child")
+            })
+            .await
+            .unwrap();
+        let output = wait_for_child(&runtime, session, child.task.id).await;
+        assert_eq!(output.task.status, DbTaskStatus::Failed);
+        assert_eq!(
+            output.task.reason.as_deref(),
+            Some(zk_db::run::EXIT_INTERNAL_ERROR)
+        );
+        assert_eq!(
+            output.result.unwrap().result.error_code.as_deref(),
+            Some("TASK_CLAIM_FAILED")
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_stop_wins_late_child_success_or_interrupted_output() {
+        let interrupted = TaskExecutionResult::Partial {
+            content: "interrupted output".into(),
+            code: "SUBAGENT_STOPPED_PARTIAL".into(),
+        };
+        for (reason, outcome, status, code) in [
+            (
+                zk_db::run::EXIT_PARENT_CANCELLED,
+                TaskExecutionResult::complete("late success"),
+                ResultStatus::Cancelled,
+                "PARENT_CANCELLED",
+            ),
+            (
+                zk_db::run::EXIT_PARENT_CANCELLED,
+                interrupted.clone(),
+                ResultStatus::Cancelled,
+                "PARENT_CANCELLED",
+            ),
+            (
+                zk_db::run::EXIT_TIMEOUT,
+                interrupted,
+                ResultStatus::Partial,
+                "SUBAGENT_DEADLINE_EXCEEDED",
+            ),
+        ] {
+            let (runtime, session, root, root_run) = fixture().await;
+            let child = precreate_child(&runtime, &submission(&session, &root, &root_run)).await;
+            claim_task(&runtime.inner, &child.task.id, &child.run_id)
+                .await
+                .unwrap();
+            request_cancelling(
+                &runtime.inner,
+                &child.task.id,
+                reason,
+                "stop requested",
+                None,
+            )
+            .await
+            .unwrap();
+            let committed = commit_outcome(
+                &runtime.inner,
+                &child.task.id,
+                &child.run_id,
+                &outcome,
+                CleanupStatus::Confirmed,
+            )
+            .await;
+            let TerminalCommitResult::Committed {
+                result, content, ..
+            } = committed
+            else {
+                panic!("child result must be readable");
+            };
+            assert_eq!(result.status, status);
+            assert_eq!(result.error_code.as_deref(), Some(code));
+            assert_eq!(
+                content.contains("interrupted output"),
+                status == ResultStatus::Partial
+            );
+            let run = runtime
+                .db()
+                .find_run_by_id(&child.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.exit_reason.as_deref(), Some(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn output_deadline_poll_observes_results_committed_without_a_local_notification() {
+        let (runtime, session, root, root_run) = fixture().await;
+        let child = precreate_child(&runtime, &submission(&session, &root, &root_run)).await;
+        let request = TaskOutputRequest {
+            root_session_id: session,
+            task_id: child.task.id.clone(),
+            wait_ms: 100,
+            result_version: None,
+            cursor: 0,
+            max_bytes: 4096,
+        };
+        // Commit directly as another process would. The deadline poll is earlier
+        // than the runtime's 250 ms background poll.
+        let waiting = runtime.read_output(request);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            () = sleep(Duration::from_millis(20)) => {}
+            _ = &mut waiting => panic!("no result has been committed"),
+        }
+        let committed = commit_outcome(
+            &runtime.inner,
+            &child.task.id,
+            &child.run_id,
+            &TaskExecutionResult::complete("available"),
+            CleanupStatus::Confirmed,
+        )
+        .await;
+        assert!(matches!(committed, TerminalCommitResult::Committed { .. }));
+        let output = waiting.await.unwrap();
+        assert_eq!(output.result.unwrap().content, "available");
+        assert_eq!(output.task.status, DbTaskStatus::Succeeded);
+        assert!(!output.wait_expired);
+    }
+
+    #[tokio::test]
+    async fn idempotent_replay_reattaches_a_committed_queued_run_after_dispatch_crash() {
+        let (runtime, session, root, root_run_id) = fixture().await;
+        let request = submission(&session, &root, &root_run_id);
+        let committed = precreate_child(&runtime, &request).await;
         assert!(committed.created);
         assert_eq!(runtime.local_active_count(), 0);
 
@@ -4599,29 +5095,7 @@ mod tests {
     async fn replay_of_an_already_claimed_durable_run_is_observation_only() {
         let (runtime, _session, root, root_run_id) = fixture().await;
         let request = submission(&root.session_id, &root, &root_run_id);
-        let execution_config_json =
-            durable_submission_config(&request).expect("durable execution config");
-        let committed = runtime
-            .db()
-            .create_task_with_run(&CreateTaskWithRun {
-                task_id: id(),
-                run_id: id(),
-                root_session_id: request.root_session_id.clone(),
-                transcript_session_id: id(),
-                parent_task_id: Some(request.parent_task_id.clone()),
-                parent_run_id: Some(request.parent_run_id.clone()),
-                creator_tool_use_id: Some(request.creator_tool_use_id.clone()),
-                ordinal: request.ordinal,
-                description: request.description.clone(),
-                prompt: Some(request.prompt.clone()),
-                task_type: request.task_type.clone(),
-                model: request.model.clone(),
-                working_dir: request.working_dir.clone(),
-                execution_config_json,
-                startup_epoch: request.startup_epoch,
-            })
-            .await
-            .expect("committed child");
+        let committed = precreate_child(&runtime, &request).await;
         assert_eq!(
             runtime
                 .db()
@@ -4650,6 +5124,78 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(executions.load(Ordering::SeqCst), 0);
         assert_eq!(runtime.local_active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn queued_replay_losing_the_durable_claim_neither_runs_nor_finishes_the_owner() {
+        for stop_parent in [false, true] {
+            let (runtime, session, root, root_run) = fixture().await;
+            let request = submission(&session, &root, &root_run);
+            let child = precreate_child(&runtime, &request).await;
+            let permits = runtime
+                .inner
+                .global_slots
+                .acquire_many(u32::try_from(GLOBAL_AGENT_LIMIT).unwrap())
+                .await
+                .unwrap();
+            let started = Arc::new(AtomicBool::new(false));
+            let marker = Arc::clone(&started);
+            let receipt = runtime
+                .submit_child(request, move |_| {
+                    marker.store(true, Ordering::SeqCst);
+                    async { TaskExecutionResult::complete("duplicate") }
+                })
+                .await
+                .unwrap();
+            assert!(!receipt.created);
+            assert_eq!(
+                runtime
+                    .db()
+                    .claim_task_run_cas(&child.task.id, &child.run_id, child.task.version)
+                    .await
+                    .unwrap(),
+                CasOutcome::Applied
+            );
+            if stop_parent {
+                request_cancelling(
+                    &runtime.inner,
+                    &root.id,
+                    zk_db::run::EXIT_USER_CANCELLED,
+                    "outside stop",
+                    None,
+                )
+                .await
+                .unwrap();
+            } else {
+                drop(permits);
+            }
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while runtime.local_active_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(!started.load(Ordering::SeqCst));
+            assert_eq!(
+                runtime
+                    .get_owned(&session, &child.task.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                DbTaskStatus::Running
+            );
+            assert!(
+                runtime
+                    .db()
+                    .read_task_result(&child.task.id, None, 0, 1024)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]
@@ -4690,6 +5236,57 @@ mod tests {
             output.result.expect("original immutable result").content,
             "original"
         );
+    }
+
+    #[tokio::test]
+    async fn sibling_usage_loss_during_completion_settles_child_without_publishing_success() {
+        let (runtime, session, root, run_id) = fixture().await;
+        let db = runtime.db().clone();
+        let root_id = root.id.clone();
+        let child = runtime
+            .submit_child(submission(&session, &root, &run_id), move |_| async move {
+                // Reproduce the root projection after a sibling lost its stream,
+                // between our final provider check and the terminal transaction.
+                db.with_conn_blocking(move |conn| {
+                    Ok(conn.execute("UPDATE tasks SET usage_complete=0 WHERE id=?1", [root_id])?)
+                })
+                .unwrap();
+                TaskExecutionResult::complete("completed finding")
+            })
+            .await
+            .unwrap();
+        let output = runtime
+            .read_output(TaskOutputRequest {
+                root_session_id: session,
+                task_id: child.task.id.clone(),
+                wait_ms: 5_000,
+                result_version: None,
+                cursor: 0,
+                max_bytes: 1024,
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.task.status, DbTaskStatus::Partial);
+        let result = output.result.unwrap();
+        assert_eq!(result.content, "completed finding");
+        assert_eq!(
+            result.result.error_code.as_deref(),
+            Some("BUDGET_USAGE_INCOMPLETE")
+        );
+        let budget = runtime
+            .db()
+            .read_task_budget(&child.task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            budget.reservation.unwrap().status,
+            zk_db::BudgetReservationStatus::Settled
+        );
+        assert!(matches!(
+            runtime.db().assert_llm_usage_complete(&root.id, &run_id).await,
+            Err(zk_db::DbError::Invalid(code)) if code == "BUDGET_USAGE_INCOMPLETE"
+        ));
     }
 
     #[tokio::test]
@@ -4741,7 +5338,7 @@ mod tests {
                 .expect("result query")
                 .is_none()
         );
-        assert_eq!(sink.pushes.load(Ordering::SeqCst), 0);
+        assert!(sink.pushes.lock().unwrap().is_empty());
 
         let task_id = receipt.task.id.clone();
         let run_id = receipt.run_id.clone();
@@ -4811,7 +5408,10 @@ mod tests {
             .expect("terminal row counts");
         assert_eq!(results, 1);
         assert_eq!(assistant_messages, 1);
-        assert_eq!(sink.pushes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *sink.pushes.lock().unwrap(),
+            ["agent_completed", "task_update"]
+        );
     }
 
     #[tokio::test]
@@ -4867,7 +5467,10 @@ mod tests {
             .expect("run");
         assert_eq!(run.status, "interrupted");
         assert_eq!(run.exit_reason.as_deref(), Some("internalError"));
-        assert_eq!(sink.pushes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *sink.pushes.lock().unwrap(),
+            ["agent_failed", "task_update"]
+        );
     }
 
     #[tokio::test]
@@ -5005,6 +5608,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_before_timeout_persistence_preserves_interrupted_child_output() {
+        let (runtime, session, root, root_run) = fixture().await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let child = runtime
+            .submit_child(
+                submission(&session, &root, &root_run),
+                move |context| async move {
+                    started_tx.send(()).unwrap();
+                    context.cancel.cancelled().await;
+                    TaskExecutionResult::Partial {
+                        content: "finding available only to the executor".into(),
+                        code: "SUBAGENT_STOPPED_PARTIAL".into(),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+        // The token is signalled before the first cancellation write succeeds.
+        runtime
+            .inner
+            .cancellation_persist_failpoint
+            .remaining_failures
+            .store(3, Ordering::SeqCst);
+        let _ = runtime
+            .cancel_run_with_cause(&child.run_id, zk_db::run::EXIT_TIMEOUT, "timed out")
+            .await;
+        let output = wait_for_child(&runtime, session, child.task.id).await;
+        assert_eq!(output.task.reason.as_deref(), Some("timeout"));
+        assert_eq!(output.task.status, DbTaskStatus::Partial);
+        let result = output.result.unwrap();
+        assert_eq!(
+            result.result.error_code.as_deref(),
+            Some("SUBAGENT_DEADLINE_EXCEEDED")
+        );
+        assert!(
+            result
+                .content
+                .contains("finding available only to the executor")
+        );
+    }
+
+    #[tokio::test]
     async fn deadline_stops_locally_and_reconciles_intent_before_terminal_result() {
         let (runtime, session, root, root_run_id) = fixture().await;
         runtime
@@ -5014,11 +5660,14 @@ mod tests {
             .store(2, Ordering::SeqCst);
         let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
         let db = runtime.db().clone();
+        let consumer = runtime.clone();
         let mut request = submission(&session, &root, &root_run_id);
-        request.timeout = Duration::from_millis(50);
+        // Exercise a running executor, even when concurrent tests delay the claim.
+        request.timeout = Duration::from_secs(1);
         let receipt = runtime
             .submit_child(request, move |context| async move {
                 context.cancel.cancelled().await;
+                assert!(consumer.timeout_requested(&context.run_id).await);
                 let task = db
                     .find_runtime_task_by_id(&context.task_id)
                     .await
@@ -5292,6 +5941,10 @@ mod tests {
             .await
             .expect("cancel result");
         assert_eq!(output.task.status, DbTaskStatus::Cancelled);
+        assert_eq!(
+            output.result.unwrap().result.error_code.as_deref(),
+            Some("PARENT_CANCELLED")
+        );
         let run = runtime
             .db()
             .find_run_by_id(&child.run_id)
@@ -5665,6 +6318,127 @@ mod tests {
                 ResultStatus::Cancelled
             );
         }
+    }
+
+    /// Twelve calls in one response match the largest observed Agent batch.
+    #[tokio::test]
+    async fn twelve_attached_children_cancel_in_queue_or_execution_and_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("zk-task-batch-{}", id()));
+        let path = dir.join("runtime.sqlite3");
+        let (runtime, session, root, root_run) =
+            fixture_with_db(zk_db::Db::open(&path).unwrap(), Arc::new(NoopSink)).await;
+        let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let mut children = Vec::new();
+        for ordinal in 0..12 {
+            let mut request = submission(&session, &root, &root_run);
+            request.ordinal = ordinal;
+            request.creator_tool_use_id = format!("batch-{ordinal}");
+            request.execution_config_json = serde_json::json!({
+                "isolation":"readOnly", "lifecycle":"attached",
+                "budget":{"tokenLimit":50_000,"costLimitNanosUsd":50_000_000_000_i64},
+            })
+            .to_string();
+            let started = started.clone();
+            let receipt = runtime
+                .submit_child(request, move |context| async move {
+                    started.send(context.task_id).unwrap();
+                    context.cancel.cancelled().await;
+                    TaskExecutionResult::Cancelled {
+                        message: "parent stopped".to_owned(),
+                    }
+                })
+                .await
+                .unwrap();
+            children.push(receipt);
+        }
+        let mut running = Vec::new();
+        for _ in 0..ROOT_AGENT_LIMIT {
+            running.push(
+                tokio::time::timeout(Duration::from_secs(3), observed.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            runtime
+                .list_owned(&session, Some(DbTaskStatus::Queued))
+                .await
+                .unwrap()
+                .len(),
+            12 - ROOT_AGENT_LIMIT
+        );
+        runtime
+            .cancel_owned(&session, &root.id, "stop batch")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.local_active_count() > 0 || !runtime.inner.parent_resolvers.is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            observed.try_recv().is_err(),
+            "queued child started during cancellation"
+        );
+        assert!(runtime.inner.root_slots.is_empty());
+        assert!(runtime.inner.cancellation_fences.is_empty());
+        drop(runtime);
+
+        let db = zk_db::Db::open(&path).unwrap();
+        // Only the fixture parent was interrupted. Child results must stay immutable.
+        assert_eq!(
+            db.reconcile_runtime_after_restart()
+                .await
+                .unwrap()
+                .runs_interrupted,
+            1
+        );
+        let runtime = TaskRuntime::new(db, Arc::new(NoopSink));
+        for child in children {
+            let output = wait_for_child(&runtime, session.clone(), child.task.id).await;
+            assert_eq!(output.task.status, DbTaskStatus::Cancelled);
+            assert_eq!(
+                output.task.creator_run_id.as_deref(),
+                Some(root_run.as_str())
+            );
+            assert_eq!(
+                output.task.parent_task_id.as_deref(),
+                Some(root.id.as_str())
+            );
+            assert_eq!(
+                output.task.cleanup_status,
+                if running.contains(&output.task.id) {
+                    CleanupStatus::Confirmed
+                } else {
+                    CleanupStatus::NotRequired
+                }
+            );
+            let result = output.result.unwrap().result;
+            assert_eq!(result.run_id, child.run_id);
+            assert_eq!(result.result_version, 1);
+            assert_eq!(result.error_code.as_deref(), Some("PARENT_CANCELLED"));
+            let run = runtime
+                .db()
+                .find_run_by_id(&child.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.session_id, child.transcript_session_id);
+            assert_eq!(
+                run.exit_reason.as_deref(),
+                Some(zk_db::run::EXIT_PARENT_CANCELLED)
+            );
+        }
+        let budget = runtime.read_budget(&session, &root.id).await.unwrap();
+        assert_eq!(
+            (budget.reserved_tokens, budget.reserved_cost_nanos_usd),
+            (0, 0)
+        );
+        drop(runtime);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -6257,9 +7031,20 @@ mod tests {
         }
     }
     async fn shell_fixture(command: &str, deny: bool) -> (TaskRuntime, TaskOutputResponse, String) {
+        shell_fixture_with_service(command, deny, None).await
+    }
+
+    async fn shell_fixture_with_service(
+        command: &str,
+        deny: bool,
+        marker: Option<&std::path::Path>,
+    ) -> (TaskRuntime, TaskOutputResponse, String) {
         let (runtime, session, root, root_run_id) = fixture().await;
         let mut request = submission(&session, &root, &root_run_id);
         request.task_type = "shell".into();
+        if marker.is_some() {
+            request.execution_config_json = r#"{"waitMode":"background","temporaryService":true,"lifecycle":"attached","allowedTools":["Bash"]}"#.into();
+        }
         request.prompt = command.into();
         request.working_dir = std::env::temp_dir().to_string_lossy().into_owned();
         let mut tools = zk_tools::ToolRegistry::new();
@@ -6287,6 +7072,33 @@ mod tests {
             })
             .await
             .unwrap();
+        if let Some(marker) = marker {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while !marker.is_file() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("service actually launched");
+            assert!(!runtime.db().pending_team_work(&root_run_id).await.unwrap());
+            assert_eq!(
+                runtime
+                    .get_owned(&session, &root.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                DbTaskStatus::Running
+            );
+            runtime
+                .settle_attached_children(&root_run_id, false)
+                .await
+                .unwrap();
+            runtime
+                .settle_attached_children(&root_run_id, false)
+                .await
+                .unwrap();
+        }
         let output = runtime
             .read_output(TaskOutputRequest {
                 root_session_id: session,
@@ -6300,6 +7112,67 @@ mod tests {
             .unwrap();
         (runtime, output, child.run_id)
     }
+    #[tokio::test]
+    async fn early_parent_exit_settles_only_its_attached_background_work() {
+        let (runtime, session, root, run_id) = fixture().await;
+        let mut request = submission(&session, &root, &run_id);
+        request.execution_config_json =
+            r#"{"waitMode":"background","lifecycle":"attached"}"#.into();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let child = runtime
+            .submit_child(request, move |execution| async move {
+                let _ = ready.send(execution.cancel.clone());
+                execution.cancel.cancelled().await;
+                TaskExecutionResult::Cancelled {
+                    message: "stopped".into(),
+                }
+            })
+            .await
+            .unwrap();
+        let token = started.await.unwrap();
+        runtime
+            .settle_attached_children("another-run", true)
+            .await
+            .unwrap();
+        runtime
+            .settle_attached_children(&run_id, false)
+            .await
+            .unwrap();
+        assert!(!token.is_cancelled());
+        runtime
+            .settle_attached_children(&run_id, true)
+            .await
+            .unwrap();
+        assert!(token.is_cancelled());
+        let task = runtime
+            .get_owned(&session, &child.task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, DbTaskStatus::Cancelled);
+        assert_eq!(task.cleanup_status, zk_db::CleanupStatus::Confirmed);
+        let attempt = runtime
+            .db()
+            .find_run_by_id(&child.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            attempt.exit_reason.as_deref(),
+            Some(zk_db::run::EXIT_PARENT_CANCELLED)
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_shell_stops_on_parent_finish_after_real_process_launch() {
+        let marker = std::env::temp_dir().join(format!("zk-service-{}", uuid::Uuid::new_v4()));
+        let command = format!("printf ready > '{}' && exec sleep 30", marker.display());
+        let (_, output, _) = shell_fixture_with_service(&command, false, Some(&marker)).await;
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(output.task.status, DbTaskStatus::Cancelled);
+        assert_eq!(output.task.cleanup_status, zk_db::CleanupStatus::Confirmed);
+    }
+
     #[tokio::test]
     async fn shell_task_executes_once_and_commits_result_and_cleanup() {
         let (runtime, output, run_id) = shell_fixture("printf shell-ok", false).await;

@@ -367,6 +367,8 @@ impl CoordinatorService {
                 (
                     worker.worker_id.clone(),
                     WorkerSnapshot {
+                        run_id: None,
+                        anomaly_rules: Vec::new(),
                         worker_id: worker.worker_id,
                         status: worker_api_status.to_owned(),
                         current_task: None,

@@ -182,10 +182,10 @@ pub use task_tools::{
     TaskUpdateTool,
 };
 pub use tool::{
-    ChildToolAccess, DEFAULT_TOOL_TIMEOUT, ExecutionResourceAllocation, ExecutionResourceLease,
-    ExecutionResourceObserver, ExecutionResourceOwner, ExecutionResourceTerminal,
-    FileArtifactReceipt, MAX_TOOL_TIMEOUT, McpToolIdentity, Tool, ToolCleanupStatus, ToolContext,
-    ToolOutput, ToolSpec, ToolTimeoutPolicy,
+    BatchMode, ChildToolAccess, DEFAULT_TOOL_TIMEOUT, ExecutionResourceAllocation,
+    ExecutionResourceLease, ExecutionResourceObserver, ExecutionResourceOwner,
+    ExecutionResourceTerminal, FileArtifactReceipt, MAX_TOOL_TIMEOUT, McpToolIdentity, Tool,
+    ToolCleanupStatus, ToolContext, ToolOutput, ToolSpec, ToolTimeoutPolicy,
 };
 // Batch 7 re-exports
 pub use ctx_inspect::{ContextInfo, ContextInfoPort, CtxInspectTool};

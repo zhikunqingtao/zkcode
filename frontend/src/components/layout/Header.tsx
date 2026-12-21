@@ -23,6 +23,7 @@ import { clearSessionSelection } from '@/services/sessionActivation';
 import { McpIcon } from '@/components/mcp/McpIcon';
 import { MemoryIcon } from '@/components/memory/MemoryIcon';
 import { SkillIcon } from '@/components/skills/SkillIcon';
+import { UsageSummary } from '@/components/status/UsageSummary';
 import { SessionStatusCapsule } from '@/components/status/SessionStatusCapsule';
 import { DriftSyncBadge } from '@/components/theme/DriftSyncBadge';
 
@@ -58,6 +59,22 @@ export function Header({ onMenuClick, showMenuButton = false }: HeaderProps) {
         ? '费用未知／参考费用不完整' : status === 'known' ? '' : '费用未确认';
     const sessionPricingNotice = pricingNotice(sessionPricingStatus);
     const totalPricingNotice = pricingNotice(totalPricingStatus);
+    const hasMessages = useMessageStore(s => s.messages.length > 0);
+    const showSummary = sessionId && purpose === 'chat' && hasMessages;
+    const usd = <>
+        <span className="inline-flex items-center gap-1 tabular-nums" title={`当前会话成本${sessionPricingNotice ? `：${sessionPricingNotice}` : ''}`}>
+            <Coins className="w-3.5 h-3.5 text-t3" aria-hidden />
+            {sessionPricingNotice
+                ? <span className="text-warn">{sessionPricingStatus === 'unknown' ? '费用未知' : '费用未确认'}</span>
+                : `$${sessionCost.toFixed(3)}`}
+        </span>
+        <MetricDivider />
+        <span className="tabular-nums" title={`全局累计${totalPricingNotice ? `：${totalPricingNotice}` : ''}`}>
+            ∑ {totalPricingNotice
+                ? <span className="text-warn">{totalPricingStatus === 'unknown' ? '费用未知' : '费用未确认'}</span>
+                : `$${totalCost.toFixed(3)}`}
+        </span>
+    </>;
     const { bridgeStatus } = useBridgeStore();
     const { openDialog } = useDialogStore();
     const { theme, setTheme } = useConfigStore();
@@ -118,13 +135,12 @@ export function Header({ onMenuClick, showMenuButton = false }: HeaderProps) {
             : 'border-accent2-ring bg-accent2-soft text-accent2-ink';
 
     return (
-        <header className="app-header glass-surface relative h-14 border-b border-hairline bg-surface2 flex items-center px-2 md:px-4 shrink-0">
+        <header className="app-header glass-surface relative min-h-14 max-xl:flex-wrap border-b border-hairline bg-surface2 flex items-center px-2 md:px-4 shrink-0">
             <GlassMaterial interactive />
-            <div className="flex md:hidden min-w-0 w-full items-center gap-3 px-1" aria-label="当前会话信息">
+            <div className="flex md:hidden min-h-14 min-w-0 w-full items-center gap-3 px-1" aria-label="当前会话信息">
                 <button type="button" onClick={onMenuClick} aria-label="打开会话列表" title="打开会话列表" className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-[10px] text-t2 hover:bg-hover2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent2-ink"><Menu size={20} /></button>
-                <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium text-t1" title={sessionTitle}>{sessionTitle}</div>
-                    <div className="mt-0.5 flex min-w-0 items-center gap-2">
+                <SessionTitle key={sessionId} title={sessionTitle} sessionId={sessionId} showTask={purpose === 'chat'} mobileStatus={
+                    <span className="mt-0.5 flex min-w-0 items-center gap-2">
                         <span className="truncate text-[13px] text-t2" title={currentModelName}>{purpose === 'mcp' ? 'MCP 专用会话' : compactModelName || '模型加载中'}</span>
                         {mobileStatus && (
                             <span role="status" className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[13px] font-medium leading-5 ${mobileStatusTone}`}>
@@ -134,8 +150,8 @@ export function Header({ onMenuClick, showMenuButton = false }: HeaderProps) {
                                 {mobileStatus}
                             </span>
                         )}
-                    </div>
-                </div>
+                    </span>
+                } />
                 <button type="button" onClick={returnHome} aria-label="返回首页" title="返回首页"
                     className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-[10px] hover:bg-hover2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent2-ink">
                     <BrandLogo className="h-8 w-8" />
@@ -163,18 +179,20 @@ export function Header({ onMenuClick, showMenuButton = false }: HeaderProps) {
 
             {/* Center: Session Title */}
             <div className="hidden md:flex flex-1 items-center justify-center gap-1.5 md:gap-3 min-w-0">
-                <SessionTitle title={sessionTitle} sessionId={sessionId} connection={bridgeStatus === 'connected' ? '已连接' : ({disconnected: '连接已断开', reconnecting: '连接中', error: '连接异常'}[bridgeStatus])} />
+                <SessionTitle key={sessionId} showTask={purpose === 'chat'} title={sessionTitle} sessionId={sessionId} connection={bridgeStatus === 'connected' ? '已连接' : ({disconnected: '连接已断开', reconnecting: '连接中', error: '连接异常'}[bridgeStatus])} />
             </div>
 
+            {showSummary && <UsageSummary key={sessionId} sessionId={sessionId} />}
+
             {/* Right: SessionStatus + Metrics + Theme + New Session + MCP + Shortcuts */}
-            <div className="hidden md:flex items-center gap-2">
+            <div className="hidden md:flex min-h-14 items-center gap-2">
                 {/* 会话状态 + 用量指标（自底部状态栏右簇上移；指标细节 ≥lg 展示，空间不足时让位） */}
                 <div className="flex items-center gap-2.5 pr-1 text-[13px] font-mono tabular-nums text-t3">
                     <SessionStatusCapsule />
                     {/* 星舰 HUD 事件特效：streaming 时呈现 DRIFT SYNCED 徽章（内部三重门控，其他主题返回 null） */}
                     <DriftSyncBadge />
-                    <MetricDivider className="hidden lg:block" />
-                    <div className="hidden lg:flex items-center gap-2 tabular-nums">
+                    {!showSummary && <div className="hidden lg:flex items-center gap-2 tabular-nums">
+                        <MetricDivider />
                         <span title="输入 Tokens">↑ {usage.inputTokens.toLocaleString()}</span>
                         <span title="输出 Tokens">↓ {usage.outputTokens.toLocaleString()}</span>
                         {usage.cacheReadInputTokens > 0 && (
@@ -182,16 +200,9 @@ export function Header({ onMenuClick, showMenuButton = false }: HeaderProps) {
                                 ⚡ {usage.cacheReadInputTokens.toLocaleString()}
                             </span>
                         )}
-                    </div>
-                    <MetricDivider className="hidden lg:block" />
-                    <div className="hidden lg:flex items-center gap-1 tabular-nums" title={`当前会话成本${sessionPricingNotice ? `：${sessionPricingNotice}` : ''}`}>
-                        <Coins className="w-3.5 h-3.5 text-t3" />
-                        <span>${sessionCost.toFixed(3)}{sessionPricingNotice && <span className="ml-1 text-warn">{sessionPricingStatus === 'unknown' ? '费用未知' : '费用未确认'}</span>}</span>
-                    </div>
-                    <MetricDivider className="hidden lg:block" />
-                    <span className="hidden lg:block tabular-nums" title={`全局累计: $${totalCost.toFixed(3)}${totalPricingNotice ? `；${totalPricingNotice}` : ''}`}>
-                        ∑ ${totalCost.toFixed(3)}{totalPricingNotice && <span className="ml-1 text-warn">{totalPricingStatus === 'unknown' ? '费用未知' : '费用未确认'}</span>}
-                    </span>
+                        <MetricDivider />
+                        {usd}
+                    </div>}
                 </div>
 
                 {/* 波次3② 闭关令旗（ink 双主题限定）：挂匾收起装饰专注书写 / 摘匾装饰回归；

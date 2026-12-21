@@ -101,6 +101,7 @@ fn server_samples() -> Vec<ServerEnvelope> {
                 output_tokens: 50,
                 cache_read_input_tokens: 0,
                 cache_creation_input_tokens: 0,
+                ..Usage::default()
             },
             stop_reason: Some("end_turn".into()),
             session_id: None,
@@ -169,6 +170,7 @@ fn server_samples() -> Vec<ServerEnvelope> {
                 output_tokens: 2,
                 cache_read_input_tokens: 3,
                 cache_creation_input_tokens: 4,
+                ..Usage::default()
             }),
         }),
         env(ServerMessage::RateLimit {
@@ -218,6 +220,7 @@ fn server_samples() -> Vec<ServerEnvelope> {
                 content: vec![ContentBlock::Text { text: "hi".into() }],
             }],
             metadata: SessionMetadata {
+                working_directory: Some("/tmp/project".into()),
                 purpose: zk_protocol::SessionPurpose::Chat,
                 session_id: "s1".into(),
                 model: "qwen3-coder".into(),
@@ -233,6 +236,7 @@ fn server_samples() -> Vec<ServerEnvelope> {
             server_now: Some(TS),
             run_snapshot: None,
             task_tree: json!([]),
+            task_dependencies: json!([]),
             snapshot_event_seq: None,
             active_tool_calls: None,
             cost_summary: None,
@@ -298,6 +302,8 @@ fn server_samples() -> Vec<ServerEnvelope> {
             workers: [(
                 "w1".to_owned(),
                 WorkerSnapshot {
+                    run_id: None,
+                    anomaly_rules: Vec::new(),
                     worker_id: "w1".into(),
                     status: "WORKING".into(),
                     current_task: Some("task-a".into()),
@@ -702,6 +708,7 @@ fn shape_assertions_on_activation_set() {
             env(ServerMessage::SessionRestored {
                 messages: vec![],
                 metadata: SessionMetadata {
+                    working_directory: None,
                     purpose: zk_protocol::SessionPurpose::Chat,
                     session_id: "s1".into(),
                     model: "m".into(),
@@ -717,6 +724,7 @@ fn shape_assertions_on_activation_set() {
                 server_now: None,
                 run_snapshot: None,
                 task_tree: json!([]),
+                task_dependencies: json!([]),
                 snapshot_event_seq: None,
                 active_tool_calls: None,
                 cost_summary: None,
@@ -726,6 +734,7 @@ fn shape_assertions_on_activation_set() {
                 "messages",
                 "metadata",
                 "taskTree",
+                "taskDependencies",
                 "protocolVersion",
                 "bindRequestId",
                 "bindingEpoch",
@@ -863,7 +872,7 @@ fn real_world_samples_parse_and_reemit_equal() {
         // dispatch.test.ts L74-77
         r#"{"type":"error","ts":1,"message":"Rate limited","code":"RATE_LIMIT","retryable":true}"#,
         // dispatch.test.ts L48-53（session_restored 恢复门形状）
-        r#"{"type":"session_restored","ts":1,"bindRequestId":"br-1","protocolVersion":4,"bindingEpoch":1,"messages":[{"type":"user","uuid":"1","timestamp":1,"content":[{"type":"text","text":"hi"}]}],"metadata":{"sessionId":"s1","model":"gpt-4o","permissionMode":"AUTO_APPROVE","status":"idle","purpose":"chat"},"taskTree":[]}"#,
+        r#"{"type":"session_restored","ts":1,"bindRequestId":"br-1","protocolVersion":4,"bindingEpoch":1,"messages":[{"type":"user","uuid":"1","timestamp":1,"content":[{"type":"text","text":"hi"}]}],"metadata":{"sessionId":"s1","model":"gpt-4o","permissionMode":"AUTO_APPROVE","status":"idle","purpose":"chat"},"taskTree":[],"taskDependencies":[]}"#,
         // dispatch.test.ts L135-140
         r#"{"type":"permission_mode_changed","mode":"AUTO_APPROVE","previous":"DEFAULT","ts":1}"#,
         // dispatch.test.ts L121

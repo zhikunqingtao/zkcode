@@ -283,6 +283,7 @@ impl ConversationService {
             output_tokens: run.output_tokens,
             cache_read_input_tokens: run.cache_read_tokens,
             cache_creation_input_tokens: run.cache_create_tokens,
+            ..Usage::default()
         };
         let error = match self.db.read_task_result(&run.task_id, None, 0, 1).await {
             Ok(Some(result)) if result.result.run_id == run_id => {
@@ -323,37 +324,39 @@ impl ConversationService {
         let mut result = String::new();
         let mut stop_reason = None;
         let mut tool_calls = Vec::new();
+        let mut pending = HashMap::<&str, usize>::new();
         for message in messages {
-            if message.role == MessageRole::Assistant {
+            let assistant = message.role == MessageRole::Assistant;
+            if assistant {
                 stop_reason.clone_from(&message.stop_reason);
-                // The result is the final assistant segment, not a concatenation
-                // of intermediate narration and the final answer.
+                // Only the last assistant segment is the final answer.
                 result.clear();
-                for block in &message.content {
-                    match block {
-                        StoredBlock::Text { text } => result.push_str(text),
-                        StoredBlock::ToolUse { id, name, input } => {
-                            let tool_result = messages
-                                .iter()
-                                .flat_map(|item| &item.content)
-                                .find_map(|candidate| match candidate {
-                                    StoredBlock::ToolResult {
-                                        tool_use_id,
-                                        content,
-                                        is_error,
-                                        ..
-                                    } if tool_use_id == id => Some((content.clone(), *is_error)),
-                                    _ => None,
-                                });
-                            tool_calls.push(ConversationToolCall {
-                                tool: name.clone(),
-                                input: input.clone(),
-                                output: tool_result.as_ref().map(|(output, _)| output.clone()),
-                                is_error: tool_result.is_some_and(|(_, is_error)| is_error),
-                            });
-                        }
-                        _ => {}
+            }
+            for block in &message.content {
+                match block {
+                    StoredBlock::Text { text } if assistant => result.push_str(text),
+                    StoredBlock::ToolUse { id, name, input } if assistant => {
+                        pending.insert(id, tool_calls.len());
+                        tool_calls.push(ConversationToolCall {
+                            tool: name.clone(),
+                            input: input.clone(),
+                            output: None,
+                            is_error: false,
+                        });
                     }
+                    StoredBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } => {
+                        if let Some(index) = pending.remove(tool_use_id.as_str()) {
+                            let call = &mut tool_calls[index];
+                            call.output = Some(content.clone());
+                            call.is_error = *is_error;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -383,5 +386,64 @@ impl ConversationService {
     /// Cancel the active run for a transport-owned session.
     pub fn interrupt(&self, session_id: &str, reason: &'static str) {
         self.engine.interrupt(session_id, reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zk_db::model::MessageRecord;
+
+    #[test]
+    fn parallel_results_bind_once_in_start_order_including_reused_ids() {
+        let message = |role, content| MessageRecord {
+            id: String::new(),
+            session_id: String::new(),
+            role,
+            content,
+            meta: None,
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            seq_num: 0,
+            created_at: 0,
+        };
+        let call = |id: &str| StoredBlock::ToolUse {
+            id: id.to_owned(),
+            name: "Read".into(),
+            input: serde_json::json!({"id":id}),
+        };
+        let reply = |id: &str, content: &str, is_error| StoredBlock::ToolResult {
+            tool_use_id: id.to_owned(),
+            content: content.to_owned(),
+            is_error,
+            metadata: None,
+        };
+        let (_, _, calls) = ConversationService::project_messages(&[
+            message(MessageRole::User, vec![reply("a", "stale", true)]),
+            message(MessageRole::Assistant, vec![call("a"), call("b")]),
+            message(
+                MessageRole::User,
+                vec![
+                    reply("b", "second", true),
+                    reply("a", "first", false),
+                    reply("a", "duplicate", true),
+                ],
+            ),
+            message(MessageRole::Assistant, vec![call("a"), call("c")]),
+            message(MessageRole::User, vec![reply("a", "third", false)]),
+        ]);
+        assert_eq!(
+            calls
+                .iter()
+                .map(|c| (c.output.as_deref(), c.is_error))
+                .collect::<Vec<_>>(),
+            [
+                (Some("first"), false),
+                (Some("second"), true),
+                (Some("third"), false),
+                (None, false)
+            ]
+        );
     }
 }

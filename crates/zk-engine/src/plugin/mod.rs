@@ -1,16 +1,6 @@
-//! Plugin 系统（Batch 8G）：从 `.zk/plugins/` 扫描 `manifest.toml` 加载插件。
-//!
-//! 对照旧 `com.aicodeassistant.plugin` 包（15 文件，1405L）。
-//!
-//! # 与旧实现的刻意差异（留痕）
-//!
-//! - **PG-01 加载模型**：旧端用 `URLClassLoader` + SPI（`PluginExtension`）加载 JAR；
-//!   本端改为 **manifest-only** 模型——每个插件目录含 `manifest.toml`，无字节码
-//!   加载（Rust 无类 JVM 的热加载 `ClassLoader` 概念）。插件的「行为」通过声明
-//!   hooks（接入已有 [`crate::hook::HookService`]）和 MCP servers 实现。
-//! - **PG-02 简化范围**：旧 `PluginExtension` 可提供 commands / tools / hooks /
-//!   MCP servers / LSP 五种组件；本端仅建模 hooks + MCP servers 声明（commands /
-//!   tools 注册属后续 Phase，与旧 Java 的 SPI 动态发现语义等价但载体不同）。
+//! Only read local declarative plugin metadata. Hook names in metadata do
+//! not enable execution. Project skills, hook rules and MCP services retain
+//! their own loaders, scopes and permission policies.
 
 pub mod loader;
 pub mod manager;

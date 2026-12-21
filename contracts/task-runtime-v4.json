@@ -124,6 +124,29 @@
         "partial": { "type": "boolean" },
         "resultRef": { "type": ["string", "null"] },
         "usageSummary": { "type": "object", "additionalProperties": true },
+        "workspaceChanges": {
+          "type": "object",
+          "description": "First result page only. Last registered shared-workspace write per file for this run. Paths are workspace-relative. Empty means no matching registered writes.",
+          "required": ["scope", "runId", "manifestId", "files"],
+          "properties": {
+            "scope": { "const": "lastRegisteredWritePerPath" },
+            "runId": { "type": "string" },
+            "manifestId": { "type": ["string", "null"] },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["path", "operation", "artifactId", "producerInvocationId"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "operation": { "enum": ["created", "modified"] },
+                  "artifactId": { "type": "string" },
+                  "producerInvocationId": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
         "cleanupStatus": { "$ref": "#/statuses/cleanupStatus" },
         "waitExpired": { "type": "boolean" },
         "displayOutput": { "type": ["string", "null"], "description": "Mutable advisory display text; never replaces the immutable TaskResult or error" }
@@ -189,6 +212,14 @@
             "enum": ["readOnly", "worktree", "sharedWorkspace"],
             "default": "readOnly",
             "description": "Filesystem isolation; sharedWorkspace is capability-gated"
+          },
+          "writePaths": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "minItems": 1,
+            "maxItems": 32,
+            "uniqueItems": true,
+            "description": "Only for sharedWorkspace. Exact authorized workspace-relative files (e.g. src/lib.rs). No directories, globs, links or traversal. Edit/Write only. Omit for read-only delegation."
           }
         },
         "required": ["prompt"]

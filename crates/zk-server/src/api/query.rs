@@ -464,13 +464,10 @@ async fn prepare(
     if let Some(name) = request.name.as_deref() {
         state.db.update_session_title(&session_id, name).await?;
     }
-    let deadline = request
-        .timeout_seconds
-        .map_or(
-            state.config.root_task_budget_policy.deadline,
-            Duration::from_secs,
-        )
-        .min(state.config.root_task_budget_policy.deadline);
+    let deadline = state
+        .config
+        .root_task_budget_policy
+        .duration_for(request.timeout_seconds.map(Duration::from_secs));
     let notify_session_start = request.session_id.is_none() || request.fork_session;
     let deadline_at_ms =
         accepted_at_ms.saturating_add(i64::try_from(deadline.as_millis()).unwrap_or(i64::MAX));
@@ -529,7 +526,7 @@ fn validate_model_options(
         && request.effort.is_some()
         && registry
             .resolve_provider(&model)
-            .is_some_and(|provider| zk_llm::request_options::kimi_always_thinks(provider, &model))
+            .is_some_and(|provider| zk_llm::request_options::always_thinks(provider, &model))
     {
         thinking = Some(zk_llm::ThinkingMode::Enabled);
     }
@@ -587,10 +584,11 @@ fn build_run_options(
     }
     let mut options = ConversationRunOptions {
         model_override: None,
-        max_turns: request.max_turns.map_or_else(
-            || ConversationRunOptions::default().max_turns,
-            |value| value as usize,
-        ),
+        max_turns: request
+            .max_turns
+            .map_or(ConversationRunOptions::default().max_turns, |value| {
+                (value as usize).min(ConversationRunOptions::default().max_turns)
+            }),
         system_prompt: request.system_prompt,
         append_system_prompt: request.append_system_prompt,
         allowed_tools,

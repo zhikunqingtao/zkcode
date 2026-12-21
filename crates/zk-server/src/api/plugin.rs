@@ -36,7 +36,10 @@ pub(crate) async fn install_plugin(
     Json(body): Json<InstallRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let path = PathBuf::from(&body.path);
-    match state.plugin_manager.install(&path) {
+    let outcome = tokio::task::spawn_blocking(move || state.plugin_manager.install(&path))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    match outcome {
         Ok(info) => Ok(Json(json!({
             "status": "installed",
             "plugin": info
@@ -64,10 +67,12 @@ pub(crate) async fn uninstall_plugin(
 }
 
 /// `POST /api/plugins/reload`——全量重载。
-pub(crate) async fn reload_plugins(State(state): State<AppState>) -> Json<Value> {
-    state.plugin_manager.reload();
-    let count = state.plugin_manager.count();
-    Json(json!({ "status": "reloaded", "count": count }))
+pub(crate) async fn reload_plugins(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let count = tokio::task::spawn_blocking(move || state.plugin_manager.reload())
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(|_| ApiError::validation("plugin scan failed or duplicate names"))?;
+    Ok(Json(json!({ "status": "reloaded", "count": count })))
 }
 
 #[cfg(test)]

@@ -64,8 +64,10 @@ export function FileChangesDashboard({ sessionId }: { sessionId: string }) {
     };
     if (loadedFor !== sessionId) return <p role="status" className="p-4 text-sm text-t2">正在读取文件检查点…</p>;
     const files = [...new Set(turns.flatMap(turn => turn.trackedFiles))];
-    const fileList = <div className={isMobile ? '' : 'w-64 shrink-0 overflow-auto border-r border-hairline'}>
+    const fileList = <div className={isMobile ? 'min-h-0 flex-1 overflow-auto' : 'w-40 shrink-0 overflow-auto border-r border-hairline'}>
         <h3 className="p-3 text-base font-semibold">检查点文件（{files.length}）</h3>
+        {isMobile && error && <p role="alert" className="p-3 text-sm text-err">{error}</p>}
+        {isMobile && !files.length && !error && <p className="p-3 text-sm text-t2">该会话暂无已保存的检查点文件。</p>}
         {files.map(path => <button type="button" key={path} className={`panel-control flex w-full items-center gap-2 px-3 py-2 text-left text-sm ${selected === path ? 'bg-accent2-soft text-accent2-ink' : 'text-t2'}`}
             onClick={() => { resetComparison(); setSelected(path); const candidates = turns.filter(turn => turn.trackedFiles.includes(path)); setFrom(candidates[0]?.messageId ?? ''); setTo(candidates.at(-1)?.messageId ?? ''); setTab('diff'); }}>
             <FileText size={14} /><span className="truncate" title={path}>{path.split('/').pop()}</span></button>)}
@@ -74,15 +76,15 @@ export function FileChangesDashboard({ sessionId }: { sessionId: string }) {
         <p>比较两个已保存检查点的全部文件，不代表当前工作区或 Git 变更。</p>
         {selected && <p className="break-all">已按文件筛选初始检查点：{selected}</p>}
         {turns.length < 2 ? <p>至少需要两个文件检查点才能比较。</p> : <>
-            <label className="block">起点检查点<select aria-label="起点检查点" value={from} onChange={event => { resetComparison(); setFrom(event.target.value); }} className="ml-2 rounded border border-hairline bg-surfacev2 p-2 text-t1">{turns.map(turn => <option key={turn.messageId} value={turn.messageId}>{turn.timestamp} · {turn.messageId}</option>)}</select></label>
-            <label className="block">终点检查点<select aria-label="终点检查点" value={to} onChange={event => { resetComparison(); setTo(event.target.value); }} className="ml-2 rounded border border-hairline bg-surfacev2 p-2 text-t1">{turns.map(turn => <option key={turn.messageId} value={turn.messageId}>{turn.timestamp} · {turn.messageId}</option>)}</select></label>
+            <label className="block">起点检查点<select aria-label="起点检查点" value={from} onChange={event => { resetComparison(); setFrom(event.target.value); }} className="block w-full min-w-0 rounded border border-hairline bg-surfacev2 p-2 text-t1">{turns.map(turn => <option key={turn.messageId} value={turn.messageId}>{turn.timestamp} · {turn.messageId}</option>)}</select></label>
+            <label className="block">终点检查点<select aria-label="终点检查点" value={to} onChange={event => { resetComparison(); setTo(event.target.value); }} className="block w-full min-w-0 rounded border border-hairline bg-surfacev2 p-2 text-t1">{turns.map(turn => <option key={turn.messageId} value={turn.messageId}>{turn.timestamp} · {turn.messageId}</option>)}</select></label>
             <button type="button" onClick={() => void compare()} disabled={busy || !from || !to || from === to} className="panel-control rounded border border-hairline p-2 disabled:opacity-50">{busy ? '正在比较…' : '比较检查点'}</button>
         </>}
         {error && <p role="alert" className="text-err">{error}</p>}
         {result && <div><p>新增 {result.filesAdded} · 修改 {result.filesModified} · 删除 {result.filesDeleted}</p><ul>{result.changedFiles.map(path => <li key={path} className="break-all font-mono">{path}</li>)}</ul></div>}
     </div>;
     return <div className={`flex h-full ${isMobile ? 'flex-col' : ''}`}>
-        {isMobile && <div className="flex border-b border-hairline"><button className="panel-control flex-1 p-2" onClick={() => setTab('files')}>文件列表</button><button className="panel-control flex-1 p-2" onClick={() => setTab('diff')}>检查点比较</button></div>}
+        {isMobile && <div className="flex border-b border-hairline"><button type="button" className="panel-control flex-1 p-2" onClick={() => setTab('files')}>文件列表</button><button type="button" className="panel-control flex-1 p-2" onClick={() => setTab('diff')}>检查点比较</button></div>}
         {(!isMobile || tab === 'files') && fileList}{(!isMobile || tab === 'diff') && detail}
     </div>;
 }

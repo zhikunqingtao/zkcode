@@ -65,10 +65,16 @@ pub struct TaskSnapshot {
     pub partial: bool,
     /// Opaque durable result reference. This is never a filesystem path.
     pub result_ref: Option<String>,
+    /// Byte offset for `TaskOutput` on the same immutable result version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     /// Resource cleanup projection.
     pub cleanup_status: String,
     /// Direct/subtree usage projection; incomplete usage remains explicit.
     pub usage_summary: Value,
+    /// Run-scoped last registered writes, attached only to the first result page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_changes: Option<Value>,
     /// False for ordinary reads/submissions; `TaskOutput` sets this when its wait expires.
     pub wait_expired: bool,
     /// 创建时间（epoch 毫秒）。
@@ -79,13 +85,17 @@ pub struct TaskSnapshot {
 
 impl TaskSnapshot {
     pub(crate) fn structured_result(&self) -> Value {
-        serde_json::to_value(self).unwrap_or_else(|_| {
+        let mut result = serde_json::to_value(self).unwrap_or_else(|_| {
             json!({
                 "taskId": self.task_id,
                 "status": self.status,
                 "reason": "snapshotSerializationFailed"
             })
-        })
+        });
+        if self.result_version.is_some() {
+            result["truncated"] = json!(self.next_cursor.is_some());
+        }
+        result
     }
 
     pub(crate) fn render(&self) -> String {
@@ -140,6 +150,8 @@ pub struct TaskInvocation {
     pub task_type: String,
     /// Explicit lifecycle, attached unless selected by the caller.
     pub lifecycle: String,
+    /// Explicitly scoped development service. Ordinary jobs require a result.
+    pub temporary_service: bool,
     /// Exact shell command, present only for shell tasks.
     pub command: Option<String>,
     /// Optional smaller shell deadline; `TaskRuntime` still bounds it by the parent budget.
@@ -185,9 +197,6 @@ pub struct TaskOutputPage {
     /// UTF-8 result content for this page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    /// Cursor for the next page.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
 }
 
 /// Keep the structured contract intact while avoiding duplicate report text in
@@ -313,6 +322,26 @@ fn snapshot_output(snapshot: &TaskSnapshot) -> ToolOutput {
         is_error: false,
         metadata: Some(json!({"structuredResult": structured})),
     }
+}
+
+/// Shared by task submission tools. A valid receipt may already report a
+/// terminal failure. A pending background task is still a valid submission.
+pub(crate) fn failed_submission(output: &ToolOutput) -> bool {
+    let Some(receipt) = output
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("structuredResult"))
+    else {
+        return false;
+    };
+    (receipt.get("taskId").is_some()
+        && matches!(
+            receipt["status"].as_str(),
+            Some("failed" | "cancelled" | "needsAttention" | "partial")
+        ))
+        || (output.is_error
+            && (receipt["effectState"] == "UNKNOWN"
+                || receipt["code"] == "AGENT_TASK_NEEDS_ATTENTION"))
 }
 
 fn stop_output(receipt: &TaskStopReceipt) -> ToolOutput {
@@ -455,6 +484,10 @@ impl Tool for TaskCreateTool {
         TASK_TIMEOUT
     }
 
+    fn stops_batch(&self, output: &ToolOutput) -> bool {
+        failed_submission(output)
+    }
+
     fn uses_execution_slot(&self) -> bool {
         false
     }
@@ -531,6 +564,7 @@ impl Tool for TaskCreateTool {
                     task_type,
                     lifecycle,
                     command,
+                    temporary_service: false,
                     timeout_ms: None,
                     authorized_shell_cwd: None,
                     parent_run_id,
@@ -755,6 +789,10 @@ impl Tool for TaskListTool {
         task_list_input_schema()
     }
 
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Task
+    }
+
     fn uses_execution_slot(&self) -> bool {
         false
     }
@@ -829,6 +867,10 @@ impl Tool for TaskGetTool {
         task_get_input_schema()
     }
 
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Task
+    }
+
     fn uses_execution_slot(&self) -> bool {
         false
     }
@@ -888,6 +930,10 @@ impl Tool for TaskOutputTool {
 
     fn parameters(&self) -> Value {
         task_output_input_schema()
+    }
+
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Task
     }
 
     fn uses_execution_slot(&self) -> bool {
@@ -973,11 +1019,12 @@ impl Tool for TaskOutputTool {
             };
             match port.read_output(query).await {
                 Ok(page) => {
-                    let structured = serde_json::to_value(&page).unwrap_or_else(|_| {
+                    let mut structured = serde_json::to_value(&page).unwrap_or_else(|_| {
                         json!({
                             "code": "TASK_OUTPUT_SERIALIZATION_FAILED"
                         })
                     });
+                    structured["truncated"] = json!(page.task.next_cursor.is_some());
                     ToolOutput {
                         content: task_output_model_text(&structured),
                         is_error: false,
@@ -1079,8 +1126,10 @@ mod tests {
             result_version: None,
             partial: false,
             result_ref: None,
+            next_cursor: None,
             cleanup_status: "notRequired".into(),
             usage_summary: json!({"complete": true}),
+            workspace_changes: None,
             wait_expired: false,
             created_at: 0,
             child_count: 0,
@@ -1163,7 +1212,6 @@ mod tests {
                         ..snapshot("running")
                     },
                     content: None,
-                    next_cursor: None,
                 })
             })
         }
@@ -1176,6 +1224,22 @@ mod tests {
             .with_run_id("run-1")
             .with_tool_use_id("tool-use-1")
             .with_working_dir("/tmp")
+    }
+
+    #[test]
+    fn task_mutations_finish_before_following_reads() {
+        use crate::BatchMode::{Serial, Task};
+        let port = std::sync::Arc::new(StubPort);
+        let input = json!({});
+        let create = TaskCreateTool::new(port.clone());
+        assert_eq!(create.batch_mode(&input), Serial);
+        assert!(create.stops_batch(&snapshot_output(&snapshot("failed"))));
+        assert!(!create.stops_batch(&snapshot_output(&snapshot("queued"))));
+        assert_eq!(TaskUpdateTool::new(port.clone()).batch_mode(&input), Serial);
+        assert_eq!(TaskStopTool::new(port.clone()).batch_mode(&input), Serial);
+        assert_eq!(TaskListTool::new(port.clone()).batch_mode(&input), Task);
+        assert_eq!(TaskGetTool::new(port.clone()).batch_mode(&input), Task);
+        assert_eq!(TaskOutputTool::new(port).batch_mode(&input), Task);
     }
 
     #[tokio::test]

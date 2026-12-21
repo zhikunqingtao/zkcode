@@ -41,9 +41,13 @@ limits, and dynamic capability registration fail closed.
 
 ## 7. Persistence
 
-SQLite repositories are authoritative. Restoration and rewind operations are
-transactional and idempotent. Restart marks active work interrupted rather than
-silently resuming execution.
+SQLite stores durable file checkpoints grouped by assistant message. A restart
+marks active work interrupted and clears the in-process undo stack. Use
+`/rewind` to preview a saved checkpoint and explicitly restore selected files.
+`/undo` accepts no arguments and checks the latest batch against the files it
+wrote. It preserves new files and conversation history. Both commands check the
+batch and back up existing files before writing. Each file is replaced separately
+with a content check. A later write failure can leave a partial result.
 
 ## 8. Authorization and interaction
 

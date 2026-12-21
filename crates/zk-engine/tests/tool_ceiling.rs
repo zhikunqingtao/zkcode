@@ -103,6 +103,71 @@ fn directory() -> std::path::PathBuf {
     std::fs::create_dir_all(&path).unwrap();
     path.canonicalize().unwrap()
 }
+
+struct RemoteTool(zk_tools::McpToolIdentity);
+impl zk_tools::Tool for RemoteTool {
+    fn name(&self) -> &'static str {
+        "mcp__gone__inspect"
+    }
+    fn description(&self) -> &'static str {
+        "Later registration of an unrelated remote endpoint"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type":"object"})
+    }
+    fn mcp_identity(&self) -> Option<&zk_tools::McpToolIdentity> {
+        Some(&self.0)
+    }
+    fn execute(
+        &self,
+        _: serde_json::Value,
+        _: zk_tools::ToolContext,
+    ) -> BoxFuture<'_, zk_tools::ToolOutput> {
+        unreachable!("absent or conflicting tool identity cannot execute")
+    }
+}
+
+#[tokio::test]
+async fn fallback_rechecks_late_mcp_bindings_and_cannot_substitute_a_same_named_endpoint() {
+    let db = Db::open_in_memory().unwrap();
+    let session = db.create_session(MODEL, "/tmp").await.unwrap().id;
+    let run = uuid::Uuid::new_v4().to_string();
+    db.start_conversation_run_with_policy(
+        &run,
+        &session,
+        MODEL,
+        None,
+        0,
+        &ToolCeiling {
+            allowed: Some(BTreeSet::from(["mcp__gone__inspect".into(), "Bash".into()])),
+            denied: BTreeSet::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let host = Arc::new(ToolRegistry::new());
+    let fallback =
+        zk_engine::run_tool_scopes::RunToolScopes::restrict_fallback(&db, &run, host.clone())
+            .await
+            .unwrap();
+    assert!(fallback.is_empty());
+    let adapter = Arc::new(RemoteTool(zk_tools::McpToolIdentity {
+        server_id: "gone".into(),
+        server_name: "gone".into(),
+        tool_name: "inspect".into(),
+        capability_id: None,
+        resource_scope: None,
+        domain_scope: None,
+        config_hash: "different-host".into(),
+    }));
+    assert!(host.replace_mcp_server_tools("gone", vec![adapter]));
+    host.register_dynamic(Arc::new(BashTool));
+    let binding = host.resolve("mcp__gone__inspect").unwrap();
+    assert!(host.is_binding_current(&binding));
+    assert!(!fallback.is_binding_current(&binding));
+    assert!(fallback.resolve("mcp__gone__inspect").is_none());
+    assert_eq!(fallback.names(), ["Bash"]);
+}
 async fn parent(db: &Db, session: &str, denied: bool) -> String {
     let run = uuid::Uuid::new_v4().to_string();
     db.start_conversation_run_with_policy(
@@ -263,6 +328,26 @@ async fn shell_child_intersection_blocks_real_process_and_preserves_normal_allow
 }
 #[tokio::test]
 async fn child_provider_cannot_expand_parent_policy_even_with_unrestricted_engine_directory() {
+    Box::pin(check_child_batch(true, command())).await;
+}
+
+#[tokio::test]
+async fn failed_child_shell_skips_later_write_without_hiding_the_receipt() {
+    let mut batch = vec![
+        ProviderEvent::ToolUseStart {
+            id: "fail".into(),
+            name: "Bash".into(),
+        },
+        ProviderEvent::ToolInputDelta {
+            id: "fail".into(),
+            delta: json!({"command":"false"}).to_string(),
+        },
+    ];
+    batch.extend(command());
+    Box::pin(check_child_batch(false, batch)).await;
+}
+
+async fn check_child_batch(denied: bool, batch: Vec<ProviderEvent>) {
     let dir = directory();
     let db = Db::open_in_memory().unwrap();
     let session = db
@@ -270,7 +355,7 @@ async fn child_provider_cannot_expand_parent_policy_even_with_unrestricted_engin
         .await
         .unwrap()
         .id;
-    let root = parent(&db, &session, true).await;
+    let root = parent(&db, &session, denied).await;
     let child = db
         .create_task_with_run(&zk_db::CreateTaskWithRun {
             task_id: uuid::Uuid::new_v4().to_string(),
@@ -295,7 +380,7 @@ async fn child_provider_cannot_expand_parent_policy_even_with_unrestricted_engin
     db.claim_task_run_cas(&child.task.id, &child.run_id, child.task.version)
         .await
         .unwrap();
-    let (engine, provider) = engine(&db, vec![command(), reply()]);
+    let (engine, provider) = engine(&db, vec![batch, reply()]);
     let (_tx, mailbox) = tokio::sync::mpsc::unbounded_channel();
     let outcome = engine
         .run_sub_agent(
@@ -323,16 +408,35 @@ async fn child_provider_cannot_expand_parent_policy_even_with_unrestricted_engin
         !outcome.has_error,
         "child execution must remain successful after a rejected tool attempt"
     );
-    assert!(
-        provider
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|request| request.tools.is_empty())
-    );
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.tools.is_empty() == denied));
+        if !denied {
+            assert!(
+                requests[1]
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("TOOL_NOT_STARTED"))
+            );
+        }
+    }
     assert!(!dir.join("side-effect").exists());
-    assert_eq!(resource_count(&db, &child.run_id).await, 0);
+    if denied {
+        assert_eq!(resource_count(&db, &child.run_id).await, 0);
+    } else {
+        let skipped: bool = db
+            .with_conn_blocking(|conn| {
+                Ok(conn.query_row(
+                    "SELECT started_at IS NULL AND error_code='TOOL_NOT_STARTED' AND status='cancelled'
+                     FROM tool_invocations WHERE run_id=?1 AND tool_use_id='attempt'",
+                    [&child.run_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(skipped);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -380,6 +484,15 @@ async fn only_exact_native_skill_binding_can_change_model_or_persist_tool_direct
             },
             ProviderEvent::ToolInputDelta {
                 id: "skill-call".into(),
+                delta: "{}".into(),
+            },
+            // The second call was already declared when the first one narrowed the ceiling.
+            ProviderEvent::ToolUseStart {
+                id: "skill-repeat".into(),
+                name: "Skill".into(),
+            },
+            ProviderEvent::ToolInputDelta {
+                id: "skill-repeat".into(),
                 delta: "{}".into(),
             },
             finish(FinishReason::ToolUse),
@@ -431,6 +544,17 @@ async fn only_exact_native_skill_binding_can_change_model_or_persist_tool_direct
         let ceiling = db.run_tool_ceiling(&run.id).await.unwrap();
         assert!(ceiling.allows("Bash"));
         assert_eq!(ceiling.allows("Skill"), !trusted_native);
+        let repeat_started: bool = db
+            .with_conn_blocking(|conn| {
+                Ok(conn.query_row(
+                    "SELECT started_at IS NOT NULL FROM tool_invocations
+                     WHERE run_id=?1 AND tool_use_id='skill-repeat'",
+                    [&run.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(repeat_started, !trusted_native);
         assert_eq!(resource_count(&db, &run.id).await, 0);
     }
 }

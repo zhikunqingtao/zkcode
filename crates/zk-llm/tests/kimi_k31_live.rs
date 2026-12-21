@@ -149,7 +149,9 @@ async fn collect(
                         .arguments
                         .push_str(&delta);
                 }
-                ProviderEvent::UsageUpdate { usage } => response.usage = Some(usage),
+                ProviderEvent::PartialUsage { usage } | ProviderEvent::UsageUpdate { usage } => {
+                    response.usage = Some(usage);
+                }
                 ProviderEvent::Finish {
                     finish_reason,
                     usage,

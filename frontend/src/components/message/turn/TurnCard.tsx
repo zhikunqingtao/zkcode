@@ -89,7 +89,7 @@ const TurnCard: React.FC<TurnCardProps> = ({
     const running = turn.status === 'active' && isRunActive;
     const answerStreaming = layers.answer !== null
         && layers.answer.uuid === streamingMessageId;
-    const files = useMemo(() => projectTurnFileChanges(turn.messages, activeToolCalls), [turn.messages, activeToolCalls]);
+    const files = useMemo(() => projectTurnFileChanges(turn.messages), [turn.messages]);
     const answerContent = layers.answer && renderMessageContent(layers.answer, {
         embeddedAssistant: true,
         hideAssistantActions: files.length > 0,

@@ -38,6 +38,7 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "$FIXTURE_ROOT/workspace" "$FIXTURE_ROOT/snapshots"
 printf 'isolated-theme-evidence\n' > "$FIXTURE_ROOT/workspace/theme-evidence.txt"
+printf 'checkpoint-before\r\n' > "$FIXTURE_ROOT/workspace/checkpoint.txt"
 
 if [ "${ZK_E2E_SERVER_BINARY+x}" = x ]; then
   SERVER_BINARY=$ZK_E2E_SERVER_BINARY
@@ -70,12 +71,15 @@ ZK_PORT="$SERVER_PORT" \
 ZK_DB_PATH="$FIXTURE_ROOT/runtime.sqlite3" \
 ZK_DEMO_CREDENTIAL_DB="$ROOT_DIR/configuration/bootstrap/demo-credentials.db" \
 ZK_DEV_ALLOW_DEMO_CREDENTIAL=0 \
-ZK_DEFAULT_MODEL=qwen3.8-max-0902 \
+ZK_DEFAULT_MODEL=dashscope/qwen4-max \
 ZK_LLM_BASE_URL="http://127.0.0.1:$PROVIDER_PORT/v1" \
 ZK_LLM_API_KEY=local-fixture-token \
 LLM_PROVIDER_DASHSCOPE_API_KEY=local-fixture-token \
 LLM_PROVIDER_DASHSCOPE_BASE_URL="http://127.0.0.1:$PROVIDER_PORT/v1" \
-LLM_PROVIDER_DASHSCOPE_MODELS=qwen3.8-max-0902,qwen3.8-flash \
+LLM_PROVIDER_DASHSCOPE_MODELS=dashscope/qwen4-max \
+LLM_PROVIDER_DASHSCOPE_TOKEN_PLAN_API_KEY=local-fixture-token \
+LLM_PROVIDER_DASHSCOPE_TOKEN_PLAN_BASE_URL="http://127.0.0.1:$PROVIDER_PORT/v1" \
+LLM_PROVIDER_DASHSCOPE_TOKEN_PLAN_MODELS=qwen4-max \
 LLM_PROVIDER_DEEPSEEK_API_KEY=local-fixture-token \
 LLM_PROVIDER_DEEPSEEK_BASE_URL="http://127.0.0.1:$PROVIDER_PORT/v1" \
 LLM_PROVIDER_DEEPSEEK_MODELS=deepseek-flash \

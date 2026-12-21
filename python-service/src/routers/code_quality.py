@@ -13,7 +13,7 @@ router = APIRouter(tags=["Code Quality"])
 class ComplexityRequest(AnalysisControl):
     project_root: str
     target_path: Optional[str] = None
-    languages: Optional[list[Literal["python", "java", "typescript", "javascript"]]] = Field(None, max_length=4)
+    languages: Optional[list[Literal["python", "java", "typescript", "javascript", "rust"]]] = Field(None, max_length=5)
 
 
 @router.get("/health")

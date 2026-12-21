@@ -50,7 +50,7 @@ base64 = { workspace = true }
 # STDIO 传输关闭序列的进程组信号（killpg SIGTERM→5s→SIGKILL），与
 # zk-tools/src/process.rs 同一范式——workspace `unsafe_code = "forbid"`，
 # 故不用 libc 裸调用。
-nix = { workspace = true }
+nix = { workspace = true, features = ["fs", "user"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already pinned transitively by native-tls; use the safe native Keychain API.

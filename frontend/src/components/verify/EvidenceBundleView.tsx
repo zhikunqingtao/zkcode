@@ -11,18 +11,26 @@
 
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { useSessionStore } from '@/store/sessionStore';
-import { useEvidenceStore } from '@/store/evidenceStore';
+import { isEvidenceBundle, isFailedJourney, useEvidenceStore, type VerifyAttention } from '@/store/evidenceStore';
 import type { EvidenceBundle, EvidenceItem } from '@/store/evidenceStore';
 
 const EvidenceSessionContext = createContext<string | null>(null);
 
 interface EvidenceBundleViewProps {
     bundleId: string;
+    attention?: VerifyAttention;
+    /** Activity cards require a fresh, Run-bound read, independent of the shared viewer. */
+    expectedRunId?: string;
 }
 
 const ITEM_TYPE_LABELS: Record<string, string> = {
     screenshot: 'Screenshots',
+    browser_journey_step: '网页步骤',
+    http_journey_step: '接口步骤',
+    semantic_snapshot: '页面快照',
+    journey_recording: '录制记录',
     command: 'Commands',
+    engineering_check: '工程检查',
     console: 'Console',
     test: 'Tests',
     video: 'Videos',
@@ -30,19 +38,25 @@ const ITEM_TYPE_LABELS: Record<string, string> = {
     diff: 'Diffs',
 };
 
-export const EvidenceBundleView: React.FC<EvidenceBundleViewProps> = ({ bundleId }) =>
-    bundleId ? <EvidenceBundleLoader key={bundleId} bundleId={bundleId} /> : null;
+export function EvidenceBundleView({ bundleId, attention, expectedRunId }: EvidenceBundleViewProps) {
+    const sessionId = useSessionStore(state => state.sessionId);
+    const revision = useEvidenceStore(state => state.revision);
+    if (!sessionId || !bundleId || bundleId === '.' || bundleId === '..') return null;
+    if (attention && (attention.sessionId !== sessionId || attention.bundleId !== bundleId)) return null;
+    return <EvidenceBundleLoader key={JSON.stringify([revision, sessionId, bundleId, attention?.runId, expectedRunId])}
+        sessionId={sessionId} bundleId={bundleId} attention={attention} expectedRunId={expectedRunId} />;
+}
 
 type EvidenceLoadState =
     | { status: 'loading' }
     | { status: 'success'; bundle: EvidenceBundle }
     | { status: 'error'; message: string };
 
-const EvidenceBundleLoader: React.FC<EvidenceBundleViewProps> = ({ bundleId }) => {
+const EvidenceBundleLoader = ({ sessionId, bundleId, attention, expectedRunId }: EvidenceBundleViewProps & { sessionId: string }) => {
     // Freeze one cache snapshot for this mount; shared cache updates must not affect this viewer.
     const [cachedBundle] = useState(() => {
         const cached = useEvidenceStore.getState().currentBundle;
-        return cached?.bundleId === bundleId ? cached : null;
+        return !expectedRunId && !attention && cached?.bundleId === bundleId && cached.sessionId === sessionId ? cached : null;
     });
     const [state, setState] = useState<EvidenceLoadState>(() => cachedBundle
         ? { status: 'success', bundle: cachedBundle }
@@ -52,34 +66,53 @@ const EvidenceBundleLoader: React.FC<EvidenceBundleViewProps> = ({ bundleId }) =
         if (cachedBundle) return;
         const controller = new AbortController();
         let active = true;
+        const timer = window.setTimeout(() => {
+            active = false;
+            controller.abort();
+            setState({ status: 'error', message: '请求超时，请收起后重新查看。' });
+        }, 15000);
         void (async () => {
             try {
                 const response = await fetch(`/api/evidence/${encodeURIComponent(bundleId)}`, {
-                    signal: controller.signal,
-                    headers: { 'X-Session-Id': useSessionStore.getState().sessionId ?? '' },
+                    signal: controller.signal, cache: 'no-store', redirect: 'error',
+                    headers: { 'X-Session-Id': sessionId },
                 });
                 if (!active) return;
-                if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                const data: unknown = await response.json();
+                if (!response.ok) {
+                    if (attention && response.status === 403) throw new Error('当前会话无权读取此证据。');
+                    if (attention && response.status === 404) throw new Error('这份证据已不可用。');
+                    throw new Error(`HTTP ${response.status}`);
+                }
+                // JSON parse errors can contain a raw fragment of the response.
+                const data: unknown = await response.json().catch(() => { throw new Error('证据格式无效。'); });
                 if (!active) return;
-                if (data === null || typeof data !== 'object'
-                    || !('bundleId' in data) || data.bundleId !== bundleId) {
+                if (useSessionStore.getState().sessionId !== sessionId) return;
+                if (!isEvidenceBundle(data, sessionId) || data.bundleId !== bundleId) {
                     throw new Error('Evidence bundle identity mismatch');
                 }
-                setState({ status: 'success', bundle: data as EvidenceBundle });
-                useEvidenceStore.setState({ currentBundle: data as EvidenceBundle });
+                if (expectedRunId && (data.runId !== expectedRunId || data.origin !== 'machine')) {
+                    throw new Error('证据与此运行记录不匹配。');
+                }
+                if (attention && (data.runId !== attention.runId || !isFailedJourney(data))) {
+                    throw new Error('提醒已失效或证据归属、判定已变化。');
+                }
+                setState({ status: 'success', bundle: data });
+                if (!expectedRunId && !attention) useEvidenceStore.setState({ currentBundle: data });
             } catch (error) {
                 if (active) {
                     setState({ status: 'error', message: error instanceof Error
                         ? error.message : 'Failed to load evidence bundle' });
                 }
+            } finally {
+                window.clearTimeout(timer);
             }
         })();
         return () => {
+            window.clearTimeout(timer);
             active = false;
             controller.abort();
         };
-    }, [bundleId, cachedBundle]);
+    }, [sessionId, bundleId, cachedBundle, attention, expectedRunId]);
 
     const currentBundle = state.status === 'success' ? state.bundle : null;
     const grouped = useMemo(() => groupByType(currentBundle?.items ?? []), [currentBundle]);
@@ -98,8 +131,8 @@ const EvidenceBundleLoader: React.FC<EvidenceBundleViewProps> = ({ bundleId }) =
 
     if (state.status === 'error') {
         return (
-            <div className="evidence-bundle-view border rounded-[14px] p-4 mt-2 text-[13px] text-err bg-errsoft">
-                Failed to load evidence bundle: {state.message}
+            <div role="alert" className="evidence-bundle-view border rounded-[14px] p-4 mt-2 text-[13px] text-err bg-errsoft">
+                {attention ? '验证记录暂不可用 · ' : 'Failed to load evidence bundle: '}{state.message}
             </div>
         );
     }
@@ -129,7 +162,7 @@ const EvidenceBundleLoader: React.FC<EvidenceBundleViewProps> = ({ bundleId }) =
                                         : 'text-t2 hover:bg-surface2')
                                 }
                             >
-                                {(ITEM_TYPE_LABELS[key] ?? capitalize(key))}
+                                {(Object.prototype.hasOwnProperty.call(ITEM_TYPE_LABELS, key) ? ITEM_TYPE_LABELS[key] : capitalize(key))}
                                 <span className="ml-1 text-t2">
                                     ({grouped[key].length})
                                 </span>
@@ -177,11 +210,12 @@ const Header: React.FC<{ bundle: EvidenceBundle }> = ({ bundle }) => (
 function scopeNote(bundle: EvidenceBundle): string | null {
     const v = (bundle.verdict || '').toLowerCase();
     if (v === 'verified' || v === 'passed') {
-        return bundle.kind === 'journey' && bundle.items?.length > 0
+        return ['journey', 'browser_journey', 'http_journey'].includes(bundle.kind) && bundle.items?.length > 0
             ? '范围有限：仅表示所列步骤在该次执行中通过'
             : '该记录标记为通过；检查覆盖范围未知';
     }
     if (v === 'unavailable') return '该次检查未执行，不能据此判定通过';
+    if (v === 'stale') return '证据已过期，不能据此判定当前工作区通过';
     if (v === 'inconclusive') return '结论不确定，不能据此判定通过';
     if (v === 'failed') return null;
     return '范围未知，不能据此判定通过';
@@ -198,6 +232,9 @@ const VerdictBadge: React.FC<{ verdict: string }> = ({ verdict }) => {
     if (v === 'inconclusive') {
         return <span className="px-2 py-0.5 text-[13px] rounded-sm bg-warnsoft text-warn">Inconclusive</span>;
     }
+    if (v === 'stale') {
+        return <span className="px-2 py-0.5 text-[13px] rounded-sm bg-warnsoft text-warn">Stale</span>;
+    }
     if (v === 'unavailable') {
         return <span className="px-2 py-0.5 text-[13px] rounded-sm bg-warnsoft text-warn">Unavailable</span>;
     }
@@ -211,6 +248,22 @@ const ItemGroupRenderer: React.FC<{ type: string; items: EvidenceItem[] }> = ({ 
         return <div className="text-[13px] text-t2">No items.</div>;
     }
     switch (type) {
+        case 'browser_journey_step':
+            return <div className="space-y-2">{items.map(item => item.blobSha256
+                ? <ScreenshotCard key={item.id} item={item} />
+                : <div key={item.id} className="rounded border border-hairline p-2 text-sm">
+                    <p>{item.summary ?? shortId(item.id)}</p>
+                    <StepEvidenceDetails item={item} />
+                    {nonEmptyString(item.meta?.screenshot_archive_error) &&
+                        <p className="text-warn">截图未能归档 · {nonEmptyString(item.meta?.screenshot_archive_error)}</p>}
+                </div>)}</div>;
+        case 'http_journey_step':
+        case 'semantic_snapshot':
+        case 'journey_recording':
+            return <ul className="space-y-2 text-sm">{items.map(item => <li key={item.id}>
+                <p>{item.summary ?? shortId(item.id)}</p>
+                {item.blobSha256 && <EvidenceBlobDownload sha={item.blobSha256} />}
+            </li>)}</ul>;
         case 'screenshot':
             return <ScreenshotGrid items={items} />;
         case 'command':
@@ -246,7 +299,7 @@ const ScreenshotCard: React.FC<{ item: EvidenceItem }> = ({ item }) => {
         if (!candidate?.startsWith('/api/evidence/')) return;
         const controller = new AbortController(); let url: string | null = null; let active = true;
         setAuthorizedSrc(null); setPreviewError(false);
-        void fetch(candidate, { signal: controller.signal, headers: { 'X-Session-Id': sessionId ?? '' } })
+        void fetch(candidate, { signal: controller.signal, cache: 'no-store', redirect: 'error', headers: { 'X-Session-Id': sessionId ?? '' } })
             .then(async response => {
                 if (!response.ok) throw new Error('Screenshot unavailable');
                 const blob = await response.blob();
@@ -322,8 +375,8 @@ const CommandList: React.FC<{ items: EvidenceItem[] }> = ({ items }) => (
     <div className="space-y-2">
         {items.map((item) => {
             const exitCode = typeof item.meta?.exitCode === 'number' ? item.meta.exitCode : null;
-            const cmd = (item.meta?.command as string | undefined) ?? item.summary ?? '';
-            const stdout = (item.meta?.stdout as string | undefined) ?? '';
+            const cmd = nonEmptyString(item.meta?.command) ?? item.summary ?? '';
+            const stdout = nonEmptyString(item.meta?.stdout) ?? '';
             return (
                 <div key={item.id} className="border rounded-sm">
                     <div className="flex items-center justify-between px-2 py-1 bg-surface2 border-b text-[13px]">
@@ -357,7 +410,7 @@ const CommandList: React.FC<{ items: EvidenceItem[] }> = ({ items }) => (
 const ConsoleList: React.FC<{ items: EvidenceItem[] }> = ({ items }) => (
     <div className="space-y-1">
         {items.map((item) => {
-            const level = (item.meta?.level as string | undefined) ?? 'error';
+            const level = nonEmptyString(item.meta?.level) ?? 'error';
             const isError = level === 'error' || level === 'severe';
             return (
                 <div
@@ -392,7 +445,7 @@ const TestList: React.FC<{ items: EvidenceItem[] }> = ({ items }) => (
                         {ok ? '✓' : fail ? '✗' : '·'}
                     </span>
                     <span className="font-mono truncate">
-                        {item.summary ?? (item.meta?.name as string | undefined) ?? shortId(item.id)}
+                        {item.summary ?? nonEmptyString(item.meta?.name) ?? shortId(item.id)}
                     </span>
                     {typeof item.meta?.durationMs === 'number' && (
                         <span className="text-t2 ml-auto">{item.meta.durationMs}ms</span>
@@ -408,17 +461,29 @@ const EvidenceBlobDownload: React.FC<{ sha: string }> = ({ sha }) => {
     const sessionId = useContext(EvidenceSessionContext);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const pending = React.useRef<AbortController | null>(null);
+    useEffect(() => () => { pending.current?.abort(); }, [sessionId, sha]);
     const download = async () => {
-        if (busy) return;
+        if (busy || !sessionId || pending.current || !validBlobPath(sha)) return;
+        const request = new AbortController();
+        pending.current = request;
         setBusy(true); setError(null);
         try {
-            const response = await fetch(`/api/evidence/blob/${encodeURIComponent(sha)}`, { headers: { 'X-Session-Id': sessionId ?? '' } });
+            const response = await fetch(`/api/evidence/blob/${encodeURIComponent(sha)}`, {
+                headers: { 'X-Session-Id': sessionId }, cache: 'no-store', redirect: 'error', signal: request.signal,
+            });
             if (!response.ok) throw new Error(`下载失败（HTTP ${response.status}）`);
-            const url = URL.createObjectURL(await response.blob());
+            const blob = await response.blob();
+            if (request.signal.aborted || sessionId !== useSessionStore.getState().sessionId) return;
+            const url = URL.createObjectURL(blob);
             const link = document.createElement('a'); link.href = url; link.download = `evidence-${sha}`; link.click();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
-        } catch (failure) { setError(failure instanceof Error ? failure.message : '下载失败'); }
-        finally { setBusy(false); }
+        } catch {
+            if (!request.signal.aborted) setError('下载证据失败');
+        } finally {
+            pending.current = null;
+            if (!request.signal.aborted) setBusy(false);
+        }
     };
     return <><button disabled={busy} onClick={() => void download()} className="text-accent2-ink underline">下载证据</button>{error && <p role="alert">{error}</p>}</>;
 };
@@ -427,15 +492,12 @@ const EvidenceBlobDownload: React.FC<{ sha: string }> = ({ sha }) => {
 const VideoList: React.FC<{ items: EvidenceItem[] }> = ({ items }) => (
     <div className="space-y-2">
         {items.map((item) => {
-            const url = (item.meta?.url as string | undefined) ?? pickBlobHref(item);
             return (
                 <div key={item.id} className="border rounded-sm p-2 text-[13px]">
                     <div className="text-t2 mb-1 truncate">
                         {item.summary ?? shortId(item.id)}
                     </div>
-                    {item.blobSha256 ? <EvidenceBlobDownload sha={item.blobSha256} /> : url ? (
-                        <video controls src={url} className="w-full max-h-48 bg-black rounded-sm" />
-                    ) : (
+                    {item.blobSha256 ? <EvidenceBlobDownload sha={item.blobSha256} /> : (
                         <span className="text-t2">no source</span>
                     )}
                 </div>
@@ -457,9 +519,9 @@ const HarTable: React.FC<{ items: EvidenceItem[] }> = ({ items }) => (
             </thead>
             <tbody>
                 {items.map((item) => {
-                    const method = (item.meta?.method as string | undefined) ?? 'GET';
-                    const url = (item.meta?.url as string | undefined) ?? item.summary ?? '';
-                    const status = item.meta?.status as number | undefined;
+                    const method = nonEmptyString(item.meta?.method) ?? 'GET';
+                    const url = nonEmptyString(item.meta?.url) ?? item.summary ?? '';
+                    const status = typeof item.meta?.status === 'number' ? item.meta.status : undefined;
                     const ok = typeof status === 'number' && status >= 200 && status < 400;
                     return (
                         <tr key={item.id} className="border-b last:border-b-0">
@@ -489,7 +551,7 @@ const HarTable: React.FC<{ items: EvidenceItem[] }> = ({ items }) => (
 const DiffList: React.FC<{ items: EvidenceItem[] }> = ({ items }) => (
     <div className="space-y-2">
         {items.map((item) => {
-            const patch = (item.meta?.patch as string | undefined) ?? item.summary ?? '';
+            const patch = nonEmptyString(item.meta?.patch) ?? item.summary ?? '';
             return (
                 <div key={item.id} className="border rounded-sm">
                     {item.meta?.path ? (
@@ -544,7 +606,7 @@ function groupByType(items: EvidenceItem[]): Record<string, EvidenceItem[]> {
         const key = item.type || 'other';
         (acc[key] ??= []).push(item);
         return acc;
-    }, {});
+    }, Object.create(null));
 }
 
 function shortId(id: string | null | undefined): string {
@@ -586,25 +648,17 @@ function screenshotReasonLabel(reason: string | null): string {
     }
 }
 
-function pickImageSrc(item: EvidenceItem): string | null {
-    const meta = item.meta ?? {};
-    if (typeof meta.dataUrl === 'string' && meta.dataUrl.length > 0) return meta.dataUrl;
-    if (typeof meta.url === 'string' && meta.url.length > 0) return meta.url;
-    if (typeof meta.base64 === 'string' && meta.base64.length > 0) {
-        const mime = (meta.mime as string | undefined) ?? 'image/png';
-        return `data:${mime};base64,${meta.base64}`;
-    }
-    if (item.blobSha256) {
-        return `/api/evidence/blob/${encodeURIComponent(item.blobSha256)}?preview=true`;
-    }
-    return null;
+function validBlobPath(id: string) {
+    return !!id && id !== '.' && id !== '..';
 }
 
-function pickBlobHref(item: EvidenceItem): string | null {
-    if (item.blobSha256) {
-        return `/api/evidence/blob/${encodeURIComponent(item.blobSha256)}`;
-    }
-    return null;
+function pickImageSrc(item: EvidenceItem): string | null {
+    // Never issue a media request to a URL supplied by an evidence item.
+    if (item.blobSha256 && validBlobPath(item.blobSha256)) return `/api/evidence/blob/${encodeURIComponent(item.blobSha256)}?preview=true`;
+    const meta = item.meta ?? {};
+    const data = typeof meta.dataUrl === 'string' ? meta.dataUrl
+        : typeof meta.base64 === 'string' ? `data:${nonEmptyString(meta.mime) ?? 'image/png'};base64,${meta.base64}` : '';
+    return /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/i.test(data) ? data : null;
 }
 
 function safeJsonStringify(v: unknown): string {

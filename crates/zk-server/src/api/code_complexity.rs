@@ -27,14 +27,14 @@ pub(crate) async fn complexity(
     let binding = bind(&state, &headers, &request.scope).await?;
     if request.languages.as_ref().is_some_and(|languages| {
         languages.is_empty()
-            || languages.len() > 4
+            || languages.len() > 5
             || languages.iter().any(|lang| {
-                !["python", "java", "typescript", "javascript"].contains(&lang.as_str())
+                !["python", "java", "typescript", "javascript", "rust"].contains(&lang.as_str())
             })
     }) {
         return Err(ApiError::validation_with_code(
             "ANALYSIS_LANGUAGE_UNSUPPORTED",
-            "Select Python, Java, TypeScript or JavaScript",
+            "Select Rust, Python, Java, TypeScript or JavaScript",
         ));
     }
     let target = request

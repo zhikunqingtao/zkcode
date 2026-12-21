@@ -37,6 +37,7 @@ type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 struct RecordingEngine {
     /// 已收到的上行消息（按到达序）。
     seen: Mutex<Vec<ClientMessage>>,
+    skills: Mutex<Vec<zk_engine::ConversationRunOptions>>,
 }
 
 impl RecordingEngine {
@@ -47,6 +48,24 @@ impl RecordingEngine {
 }
 
 impl EngineHook for RecordingEngine {
+    fn try_on_skill(
+        &self,
+        session_id: &str,
+        text: String,
+        options: zk_engine::ConversationRunOptions,
+    ) -> Option<zk_protocol::ServerMessage> {
+        self.skills.lock().unwrap().push(options);
+        self.on_client_message(
+            session_id,
+            ClientMessage::UserMessage {
+                text,
+                attachments: None,
+                references: None,
+            },
+        );
+        None
+    }
+
     fn on_client_message(&self, _session_id: &str, message: ClientMessage) {
         self.seen.lock().expect("engine log lock").push(message);
     }
@@ -225,6 +244,42 @@ async fn skill_command_substitutes_declared_arguments() {
     );
 }
 
+#[tokio::test]
+async fn skill_command_preserves_complete_literal_instructions_after_named_parameters() {
+    let (addr, session_id, engine) = spawn_bound().await;
+    let mut ws = connect_bound(addr, &session_id).await;
+    let args = "first scope=one scope=two  \"src/a b.rs\"\nC:\\repo {{scope}} $text  ";
+    send_json(
+        &mut ws,
+        &slash_frame("skill", &format!("\"/VERIFY\"   {args}")),
+    )
+    .await;
+    assert_eq!(next_json(&mut ws).await["resultType"], "prompt");
+    let seen = wait_for_engine(&engine, 1).await;
+    let ClientMessage::UserMessage { text, .. } = &seen[0] else {
+        panic!("expected user_message injection");
+    };
+    let skill = zk_server::skill::SkillRegistry::with_builtin_skills()
+        .resolve("verify")
+        .unwrap();
+    assert_eq!(text, &skill.render_prompt(args));
+    let calls = engine.skills.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].allowed_tools,
+        Some(
+            ["Bash", "Read", "Grep", "Glob"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        )
+    );
+    assert!(calls[0].model_override.is_none());
+    let (body, instructions) = text.split_once("## 本次用户补充说明").unwrap();
+    assert!(body.contains("two"));
+    assert!(instructions.ends_with(args));
+}
+
 // ── 场景 3/4：错误路径（未知技能 / 空参数）→ COMMAND_ERROR ─────────────────
 
 #[tokio::test]
@@ -286,6 +341,42 @@ async fn registered_slash_command_executes_locally() {
     // 旧 L1428-1431：命令可能改动会话列表，成功后追推刷新信号。
     let follow = next_json(&mut ws).await;
     assert_eq!(follow["type"], "session_list_updated");
+    assert!(engine.snapshot().is_empty());
+}
+
+/// Exercise the actual HTTP preference and WS command routes on one server.
+#[tokio::test]
+async fn allowed_tools_reflects_session_switches_but_permissions_stays_separate() {
+    let (addr, session_id, engine) = spawn_bound().await;
+    let mut ws = connect_bound(addr, &session_id).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for enabled in [false, true] {
+        let changed = client
+            .patch(format!("http://{addr}/api/tools/Read"))
+            .header("Origin", "http://127.0.0.1:5273")
+            .json(&serde_json::json!({"sessionId": session_id, "enabled": enabled}))
+            .send()
+            .await
+            .unwrap();
+        assert!(changed.status().is_success());
+        send_json(&mut ws, &slash_frame("allowed-tools", "")).await;
+        let frame = next_json(&mut ws).await;
+        assert_eq!(frame["type"], "command_result");
+        assert_eq!(frame["resultType"], "text");
+        let output = frame["output"].as_str().unwrap();
+        assert_eq!(output.contains("- Read · "), enabled);
+        assert!(output.contains("- Bash · "));
+        assert_eq!(next_json(&mut ws).await["type"], "session_list_updated");
+    }
+    send_json(&mut ws, &slash_frame("permissions", "")).await;
+    let result = next_json(&mut ws).await;
+    assert_eq!(result["type"], "command_result");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("Permission Settings:")
+    );
     assert!(engine.snapshot().is_empty());
 }
 

@@ -198,7 +198,7 @@ mod tests {
         };
         assert_eq!(data["action"], "helpCommandList");
         // Hidden account/remote commands remain excluded from the visible catalog.
-        assert_eq!(data["total"], 44);
+        assert_eq!(data["total"], 52);
         let groups = data["groups"].as_array().expect("groups array");
         let titles: Vec<&str> = groups
             .iter()
@@ -222,6 +222,7 @@ mod tests {
         assert_eq!(
             local,
             [
+                "allowed-tools",
                 "browser-snapshot",
                 "clear",
                 "compact",
@@ -246,8 +247,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            groups[0]["commands"][0]["aliases"],
-            serde_json::json!(["/snapshot"])
+            groups[0]["commands"][1]["aliases"],
+            serde_json::json!(["/snapshot", "/snap"])
         );
         let prompt: Vec<&str> = groups[2]["commands"]
             .as_array()
@@ -255,7 +256,22 @@ mod tests {
             .iter()
             .map(|item| item["name"].as_str().expect("name"))
             .collect();
-        assert_eq!(prompt, ["code-search", "git-review", "init", "retry"]);
+        assert_eq!(
+            prompt,
+            [
+                "advisor",
+                "blame",
+                "bug-hunter",
+                "code-search",
+                "explain",
+                "git-review",
+                "init",
+                "pr-review",
+                "retry",
+                "security-scan",
+                "symbols"
+            ]
+        );
     }
 
     /// 有参命中 → 详情块逐字（别名行仅在非空时出现）。
@@ -302,7 +318,7 @@ mod tests {
         };
         assert_eq!(
             message,
-            "Unknown command: /claer. Did you mean: /clear, /plan?"
+            "Unknown command: /claer. Did you mean: /clear, /blame, /plan?"
         );
     }
 }

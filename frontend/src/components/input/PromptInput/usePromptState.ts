@@ -38,6 +38,7 @@ import { useVimInput } from '@/hooks/useVimInput';
 import { useKeybinding, useRegisterKeybindingContext, type KeyBinding } from '@/hooks/useKeybinding';
 import { effectiveShortcuts, SHORTCUT_ACTIONS, type ShortcutAction } from '@/keyboard/shortcuts';
 import { useEditorPreferencesStore } from '@/store/editorPreferencesStore';
+import { useCommandStore } from '@/store/commandStore';
 import { useDialogStore } from '@/store/dialogStore';
 import { usePermissionStore } from '@/store/permissionStore';
 import { useAppUiStore } from '@/store/appUiStore';
@@ -242,6 +243,13 @@ export function usePromptState({
     ]);
 
     const editorPreferences = useEditorPreferencesStore(state => state.preferences);
+    const catalog = useCommandStore(state => state.commands);
+    // The inline palette is a sibling of the focused textarea. Only a fully
+    // typed local command may use the submit binding while suggestions are open.
+    const commandName = showCommands && input.startsWith('/') ? input.slice(1).toLowerCase() : '';
+    const exactLocalCommand = commandName !== '' && !localFiles.length && !attachments.length
+        && catalog.some(item => (item.commandType === 'LOCAL' || item.commandType === 'LOCAL_JSX')
+            && (item.name === commandName || item.aliases?.includes(commandName)));
     const activeDialog = useDialogStore(state => state.activeDialog);
     const permissionPending = usePermissionStore(state => state.pendingPermissions.length > 0);
     const elicitationPending = useAppUiStore(state => !!state.elicitationDialog);
@@ -256,7 +264,7 @@ export function usePromptState({
     const { pendingChord } = useKeybinding(SHORTCUT_ACTIONS.flatMap(action => effectiveShortcuts(editorPreferences, action.id).map(key => ({
         key, action: action.id, context: action.context, handler: actions[action.id], allowInInput: true,
         enabled: !activeDialog && !permissionPending && !elicitationPending && !disabled
-            && (action.id !== 'chat:submit' || (!showCommands && !showGlobalPalette && !showFileComplete))
+            && (action.id !== 'chat:submit' || ((!showCommands || exactLocalCommand) && !showGlobalPalette && !showFileComplete))
             && (action.id !== 'chat:commandPalette' || (!runActive && !compacting)),
         when: action.id === 'chat:submit' ? event => event.target === textareaRef.current : undefined,
     } satisfies KeyBinding))));

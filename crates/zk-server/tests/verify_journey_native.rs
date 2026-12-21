@@ -1,5 +1,6 @@
 //! Native Rust -> Unix socket -> Python -> real Chromium / HTTP verification gate.
 //! Run after `./dev sync`: `cargo test -p zk-server --test verify_journey_native -- --ignored`.
+mod common;
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -43,6 +44,18 @@ impl Drop for Sidecar {
     }
 }
 
+fn python(root: &std::path::Path) -> tokio::process::Command {
+    let executable = std::env::var_os("ZK_ANALYSIS_TEST_PYTHON").map_or_else(
+        || root.join("python-service/.venv/bin/python"),
+        PathBuf::from,
+    );
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .env("PYTHONPATH", root.join("python-service/src"))
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    command
+}
+
 async fn start_sidecar(
     root: &std::path::Path,
     workspace: &std::path::Path,
@@ -77,7 +90,7 @@ async def app(scope, receive, send):
         .append(true)
         .open(workspace.join("sidecar.log"))
         .unwrap();
-    let child = tokio::process::Command::new(root.join("python-service/.venv/bin/python"))
+    let child = python(root)
         .args([
             "-m",
             "uvicorn",
@@ -90,12 +103,15 @@ async def app(scope, receive, send):
             "warning",
         ])
         .current_dir(root.join("python-service"))
-        .env("PYTHONPATH", root.join("python-service/src"))
         .env(
             "ZK_NATIVE_JOURNEY_REQUESTS",
             workspace.join("journey-requests.log"),
         )
-        .env("PLAYWRIGHT_BROWSERS_PATH", root.join(".runtime/playwright"))
+        .env(
+            "PLAYWRIGHT_BROWSERS_PATH",
+            std::env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+                .map_or_else(|| root.join(".runtime/playwright"), PathBuf::from),
+        )
         .env("BROWSER_HEADLESS", "true")
         .env("BROWSER_CHANNEL", "")
         .stdin(Stdio::null())
@@ -386,6 +402,126 @@ async fn isolated_recording_process(test: &str) -> bool {
     true
 }
 
+fn write_preview_fixture(dir: &std::path::Path) {
+    // Serve only this fixture's public file. The server keeps the normal Bash
+    // workspace lease until the verifier has actually clicked the button.
+    std::fs::create_dir(dir.join("public")).unwrap();
+    std::fs::write(
+        dir.join("public/index.html"),
+        r#"<button id="go" onclick="this.textContent='done'">go</button>"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("serve.py"),r"import http.server, functools
+from pathlib import Path
+server = http.server.HTTPServer(('127.0.0.1', 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory='public'))
+Path('port.new').write_text(str(server.server_port))
+Path('port.new').rename('port')
+server.serve_forever()
+").unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires native Python and Chromium"]
+async fn existing_browser_target_runs_while_a_real_shell_owns_the_workspace() {
+    if isolated_recording_process(
+        "existing_browser_target_runs_while_a_real_shell_owns_the_workspace",
+    )
+    .await
+    {
+        return;
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("zk-active-site-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = PathBuf::from(format!("/tmp/zkj-{}.sock", uuid::Uuid::new_v4()));
+    let (mut sidecar, client) = start_sidecar(&root, &dir, &socket).await;
+    let db = Db::open_in_memory().unwrap();
+    let session = db
+        .create_session("native-test", dir.to_str().unwrap())
+        .await
+        .unwrap()
+        .id;
+    let run_id = "active-preview";
+    db.start_root_run_with_budget(
+        run_id,
+        &session,
+        None,
+        "native-test",
+        &zk_db::TaskBudgetLimits {
+            deadline_at_ms: Some(zk_db::time::now_millis() + 90_000),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    write_preview_fixture(&dir);
+    let shell = zk_tools::ToolExecutor::new();
+    let command = json!({"command":"exec python3 serve.py", "timeout":60000});
+    assert!(zk_tools::BashTool.needs_workspace_write_lease(&command));
+    let stop = CancellationToken::new();
+    let events = shell.spawn_call_in(
+        Arc::new(zk_tools::BashTool),
+        "site".into(),
+        command,
+        &stop,
+        CallEnv::new()
+            .with_session_id(&session)
+            .with_working_dir(&dir),
+    );
+    let port = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(port) = std::fs::read_to_string(dir.join("port")) {
+                break port.parse::<u16>().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let input = json!({"base_url":format!("http://127.0.0.1:{port}"),"mode":"browser","record":false,"steps":[
+        {"action":"navigate","url":"/"},{"action":"click","selector":"#go"},
+        {"action":"assert_text","selector":"#go","expected":"done"}]});
+    let check = tokio::time::timeout(
+        Duration::from_secs(25),
+        supervised_journey(
+            &db,
+            Arc::new(BrowserVerifyJourneyTool::new(client, db.clone())),
+            &session,
+            &dir,
+            input,
+            run_id,
+        ),
+    )
+    .await;
+    let still_running = !events.is_closed()
+        && tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok();
+    stop.cancel();
+    assert!(shell.shutdown(Duration::from_secs(8)).await.drained);
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+    );
+    stop_sidecar(&mut sidecar).await;
+    let (output, invocation) = check.expect("browser blocked behind development server");
+    assert!(still_running);
+    assert!(!output.is_error, "{}", output.content);
+    persist_observation(&db, &session, &invocation, &output, run_id).await;
+    assert_workbench(&db, &session, "PASSED").await;
+    db.complete_tool_result_postprocessing_cas(&invocation, 0)
+        .await
+        .unwrap();
+    finish_native_run(&db, run_id).await;
+    let _ = std::fs::remove_file(socket);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn supervised_journey(
     db: &Db,
     tool: Arc<dyn Tool>,
@@ -486,6 +622,92 @@ async fn supervised_journey_controlled(
         );
     }
     panic!("supervised invocation lost terminal result")
+}
+
+async fn persist_observation(
+    db: &Db,
+    session: &str,
+    invocation: &str,
+    output: &ToolOutput,
+    run_id: &str,
+) {
+    db.commit_tool_invocation_result(&zk_db::CommitToolInvocationResult {
+        invocation_id: invocation.into(),
+        expected_version: 1,
+        session_id: session.into(),
+        target: zk_db::ToolInvocationStatus::Succeeded,
+        input_json: Some("{}".into()),
+        content: output.content.clone(),
+        is_error: false,
+        metadata: output.metadata.clone(),
+        output_sha256: None,
+        error_code: None,
+        cleanup_status: zk_db::CleanupStatus::Confirmed,
+        postprocessing: Some(json!({"evidence":true})),
+    })
+    .await
+    .unwrap();
+    let receipt = output
+        .evidence_receipt()
+        .expect("real verified evidence receipt");
+    let bundle = uuid::Uuid::new_v4().to_string();
+    db.save_evidence_bundle(&zk_db::EvidenceBundleRecord {
+        bundle_id: bundle.clone(),
+        session_id: session.into(),
+        agent_id: None,
+        kind: receipt.kind,
+        claim: receipt.claim,
+        origin: zk_db::EvidenceOrigin::Machine,
+        producer_invocation_id: Some(invocation.into()),
+        verdict: receipt.verdict.as_db().into(),
+        created_at: receipt.observed_at,
+        run_id: Some(run_id.into()),
+        items: receipt
+            .items
+            .into_iter()
+            .map(|item| zk_db::EvidenceItemRecord {
+                id: format!("{bundle}-{}", item.sort_order),
+                producer_invocation_id: Some(invocation.into()),
+                item_type: item.item_type,
+                summary: item.summary,
+                blob_sha256: item.blob_sha256,
+                meta: item.meta,
+                sort_order: i64::from(item.sort_order),
+            })
+            .collect(),
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_workbench(db: &Db, session: &str, expected: &str) {
+    let state =
+        zk_server::state::AppState::new(db.clone(), zk_server::config::Config::test_config());
+    let mut router = zk_server::routes::build_router(state);
+    let (status, _, body) = common::call(
+        &mut router,
+        common::local_with_headers(
+            &format!("/api/sessions/{session}/workbench/current"),
+            axum::http::Method::GET,
+            None,
+            &[("x-session-id", session)],
+        ),
+    )
+    .await;
+    let view = common::json_body(&body);
+    assert_eq!(status, axum::http::StatusCode::OK, "{view}");
+    let check = view["verification"]["technicalChecks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "technical-runtime-verification")
+        .unwrap();
+    assert_eq!(check["status"], expected, "{}", view["verification"]);
+    assert!(
+        !view["verification"]["evidence"]
+            .to_string()
+            .contains("blobSha256")
+    );
 }
 
 async fn finish_native_run(db: &Db, run_id: &str) {
@@ -626,53 +848,8 @@ async fn commit_native_recordings(
         "receipt alone cannot ACK"
     );
     assert!(!batch_path.join("ack.json").exists());
-    db.commit_tool_invocation_result(&zk_db::CommitToolInvocationResult {
-        invocation_id: invocation.into(),
-        expected_version: 1,
-        session_id: session.into(),
-        target: zk_db::ToolInvocationStatus::Succeeded,
-        input_json: Some("{}".into()),
-        content: output.content.clone(),
-        is_error: false,
-        metadata: output.metadata.clone(),
-        output_sha256: None,
-        error_code: None,
-        cleanup_status: zk_db::CleanupStatus::Confirmed,
-        postprocessing: Some(json!({"evidence":true})),
-    })
-    .await
-    .unwrap();
-    let receipt = output
-        .evidence_receipt()
-        .expect("real verified evidence receipt");
-    let bundle = uuid::Uuid::new_v4().to_string();
-    db.save_evidence_bundle(&zk_db::EvidenceBundleRecord {
-        bundle_id: bundle.clone(),
-        session_id: session.into(),
-        agent_id: None,
-        kind: receipt.kind,
-        claim: receipt.claim,
-        origin: zk_db::EvidenceOrigin::Machine,
-        producer_invocation_id: Some(invocation.into()),
-        verdict: receipt.verdict.as_db().into(),
-        created_at: receipt.observed_at,
-        run_id: Some("native-journey".into()),
-        items: receipt
-            .items
-            .into_iter()
-            .map(|item| zk_db::EvidenceItemRecord {
-                id: format!("{bundle}-{}", item.sort_order),
-                producer_invocation_id: Some(invocation.into()),
-                item_type: item.item_type,
-                summary: item.summary,
-                blob_sha256: item.blob_sha256,
-                meta: item.meta,
-                sort_order: i64::from(item.sort_order),
-            })
-            .collect(),
-    })
-    .await
-    .unwrap();
+    persist_observation(db, session, invocation, output, "native-journey").await;
+    assert_workbench(db, session, "PASSED").await;
     assert_eq!(
         reconcile_browser_recordings(db, client).await.unwrap(),
         0,
@@ -1059,16 +1236,55 @@ async fn native_journeys(ephemeral: bool) {
         let absent: Value = client.call_if_available("BROWSER_AUTOMATION","/api/browser/snapshot-semantic",&json!({"session_id":zk_server::python::tools::session_browser_id(&session,"default"),"strict_session":true}),&Correlation::for_session(Some(&session))).await.unwrap();
         assert_eq!(absent["error_code"], "SESSION_NOT_FOUND");
     }
-    let result = tool
-        .execute(
-            json!({"base_url":format!("http://{address}"),"journey":[
+    let http_input = json!({"base_url":format!("http://{address}"),"journey":[
         {"action":"http_get","url":"/"},
         {"action":"assert_status","expected_code":200},
         {"action":"assert_json","path":"$.ok","expected":true}
-    ],"verification_mode":"auto"}),
-            context.clone(),
+    ],"verification_mode":"auto"});
+    let result = if ephemeral {
+        tool.execute(http_input, context.clone()).await
+    } else {
+        let run_id = "native-http";
+        db.start_root_run_with_budget(
+            run_id,
+            &session,
+            None,
+            "native-test",
+            &zk_db::TaskBudgetLimits {
+                deadline_at_ms: Some(zk_db::time::now_millis() + 60_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (output, invocation) = supervised_journey(
+            &db,
+            Arc::new(BrowserVerifyJourneyTool::new(client.clone(), db.clone())),
+            &session,
+            &workspace,
+            http_input,
+            run_id,
         )
         .await;
+        assert!(!output.is_error, "{}", output.content);
+        persist_observation(&db, &session, &invocation, &output, run_id).await;
+        assert_workbench(&db, &session, "PASSED").await;
+        let record = db
+            .find_evidence_by_run(run_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        db.update_evidence_verdict(&record.bundle_id, "failed")
+            .await
+            .unwrap();
+        assert_workbench(&db, &session, "FAILED").await;
+        db.complete_tool_result_postprocessing_cas(&invocation, 0)
+            .await
+            .unwrap();
+        finish_native_run(&db, run_id).await;
+        output
+    };
     assert!(!result.is_error, "{}", result.content);
     assert_eq!(
         result.metadata.unwrap()["structuredResult"]["evidence"]["kind"],
@@ -1259,7 +1475,7 @@ async fn native_capacity_probe(
     workspace: &std::path::Path,
     after_ack: bool,
 ) {
-    let status = tokio::process::Command::new(root.join("python-service/.venv/bin/python"))
+    let status = python(root)
         .args(["-c",r"import json,pathlib,shutil,sys,uuid
 from services.browser_recordings import RecordingSpool
 spool=RecordingSpool()
@@ -1279,7 +1495,6 @@ else:
     batches.append(reserve())
     for batch in batches: shutil.rmtree(spool.root / batch)
 ",workspace.to_str().unwrap(),if after_ack {"after"} else {"before"}])
-        .env("PYTHONPATH",root.join("python-service/src"))
         .status().await.unwrap();
     assert!(
         status.success(),

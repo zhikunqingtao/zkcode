@@ -10,7 +10,7 @@ allowed-tools:
   - Glob
 arguments:
   - feature_description
-argument-hint: "简短功能线索；详细需求放在原对话或用户指定文件中"
+argument-hint: "功能需求、验收条件或用户指定文件"
 when_to_use: 用户要求以 TDD 或先测试后实现的方式开发功能或修复缺陷时
 effort: high
 context: inline
@@ -20,7 +20,7 @@ version: "1.1"
 
 # /test-driven-development — 红绿重构
 
-可选线索：{{feature_description}}。未替换表示未提供；完整需求以原对话和指定文件为准，参数不保证保留长自然语言。
+可选线索：{{feature_description}}。未替换表示未提供。结合原对话、完整补充说明和指定文件核实需求。
 
 使用项目已有测试框架和约定。保留已有实现及用户改动；不能因为代码先于测试存在，就删除实现重做。为既有代码补测试有价值，但不能伪称已完成测试先行的过程。
 

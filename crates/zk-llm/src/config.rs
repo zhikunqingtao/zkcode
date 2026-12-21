@@ -1,5 +1,5 @@
 //! Provider 配置与声明式目录——配置驱动的 endpoint / apiKey / model 三元组（D2），
-//! 2.7 起扩展为 8+1 家声明目录 + 环境变量扫描装配（D-P2-3）。
+//! 2.7 起扩展为 多渠道声明目录 + 环境变量扫描装配（D-P2-3）。
 //!
 //! # 声明目录（对照方案 §13-3 与旧 application.yml `llm.providers`）
 //!
@@ -7,7 +7,7 @@
 //! 段：`base-url` / `default-model` / `models`，外加两个新增维度——
 //! [`CatalogEntry::protocol`]（`OpenAI` 兼容 vs `Anthropic` 原生，D-P2-3）与
 //! [`CatalogEntry::in_default_catalog`]（是否进入 `GET /api/models` 的声明式
-//! 聚合基线；`openai` 回退通道与 `anthropic` 原生通道均不进——两者的模型面
+//! 聚合基线；`anthropic` 原生通道不进——该通道的模型面
 //! 由环境变量给出）。
 //!
 //! # 环境变量约定（2.7 冻结）
@@ -18,7 +18,7 @@
 //! | `LLM_PROVIDER_<NAME>_MODELS` | 模型清单（逗号分隔）；覆盖目录声明 |
 //! | `LLM_PROVIDER_<NAME>_BASE_URL` | 覆盖目录 `base_url`（联调 / 私有网关） |
 //! | `LLM_PROVIDER_<NAME>_DEFAULT_MODEL` | 覆盖目录默认模型 |
-//! | `ZK_MODEL_FALLBACK_CHAIN` | 模型降级链（冒号分隔，如 `kimi-k3.1-pro-highspeed:qwen3.8-max-0902`） |
+//! | `ZK_MODEL_FALLBACK_CHAIN` | 模型降级链（冒号分隔，如 `kimi-k3.1-pro-highspeed:dashscope/qwen4-max`） |
 //!
 //! `<NAME>` = provider 名大写、`-` 换 `_`（`dashscope-token-plan` →
 //! `DASHSCOPE_TOKEN_PLAN`，与旧 `.env` 完全一致）。
@@ -46,6 +46,8 @@ pub const MOONSHOT_BASE_URL: &str = "https://api.moonshot.cn/v1";
 pub const ZHIPU_BASE_URL: &str = "https://open.bigmodel.cn/api/paas/v4";
 /// `MiniMax` 官方端点。
 pub const MINIMAX_BASE_URL: &str = "https://api.minimax.chat/v1";
+/// `MiniMax` M Plan 订阅端点，使用独立凭据。
+pub const MINIMAX_TOKEN_PLAN_BASE_URL: &str = "https://api.minimax.cn/v1";
 /// `ZenMux` 聚合网关端点（`Anthropic` / `OpenAI` / `Gemini` 模型的 `OpenAI` 兼容出口）。
 pub const ZENMUX_BASE_URL: &str = "https://zenmux.ai/api/v1";
 /// `Anthropic` 原生 Messages API 端点（路径由 provider 自行补 `/v1/messages`）。
@@ -134,16 +136,15 @@ impl ProviderConfig {
         self
     }
 
-    /// `DashScope` 主通道（对齐 application.yml：qwen3.8-max-0902 默认 +
-    /// qwen3.8-max-0902/qwen3.7-plus 模型注册）。
+    /// `DashScope` 按量通道。
     #[must_use]
     pub fn dashscope(api_key: ApiKey) -> Self {
         Self::new(
             "dashscope",
             DASHSCOPE_BASE_URL,
             api_key,
-            "qwen3.8-max-0902",
-            vec!["qwen3.8-max-0902".into(), "qwen3.7-plus".into()],
+            "dashscope/qwen4-max",
+            vec!["dashscope/qwen4-max".into()],
         )
     }
 
@@ -192,42 +193,29 @@ pub struct CatalogEntry {
 /// Provider 声明目录，按声明顺序聚合模型。
 ///
 /// `in_default_catalog = true` 的 `models` 并集构成
-/// `GET /api/models` 的基线。`openai`（Phase 1 回退通道）
-/// 与 `anthropic`（原生协议通道）不进基线目录。
+/// `GET /api/models` 的基线。原生 Anthropic 通道仅在配置密钥后展示。
 pub const PROVIDER_CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
-        name: "dashscope",
-        base_url: DASHSCOPE_BASE_URL,
-        default_model: "qwen3.8-max-0902",
-        models: &["qwen3.8-max-0902", "qwen3.7-plus"],
+        name: "dashscope-token-plan",
+        base_url: DASHSCOPE_TOKEN_PLAN_BASE_URL,
+        default_model: "deepseek-v4.1-flash",
+        models: &["deepseek-v4.1-flash", "bailian/glm-5.4", "qwen4-max"],
         protocol: ProviderProtocol::OpenAiCompat,
         in_default_catalog: true,
     },
     CatalogEntry {
-        name: "dashscope-token-plan",
-        base_url: DASHSCOPE_TOKEN_PLAN_BASE_URL,
-        default_model: "qwen3.8-max",
-        models: &[
-            "qwen3.8-max",
-            "qwen3.8-flash",
-            "deepseek-v4-pro-0813",
-            "deepseek-v4-flash-0731",
-            "deepseek-v4.1-flash",
-            "bailian/glm-5.3",
-        ],
+        name: "dashscope",
+        base_url: DASHSCOPE_BASE_URL,
+        default_model: "dashscope/qwen4-max",
+        models: &["dashscope/qwen4-max"],
         protocol: ProviderProtocol::OpenAiCompat,
         in_default_catalog: true,
     },
     CatalogEntry {
         name: "deepseek",
         base_url: DEEPSEEK_BASE_URL,
-        default_model: "deepseek-v4-pro",
-        models: &[
-            "deepseek-v4-pro",
-            "deepseek-v4-flash",
-            "deepseek-v4-flash-vision-exp",
-            "deepseek-flash",
-        ],
+        default_model: "deepseek-flash",
+        models: &["deepseek-flash"],
         protocol: ProviderProtocol::OpenAiCompat,
         in_default_catalog: true,
     },
@@ -235,43 +223,7 @@ pub const PROVIDER_CATALOG: &[CatalogEntry] = &[
         name: "moonshot",
         base_url: MOONSHOT_BASE_URL,
         default_model: "kimi-k3.1-pro-highspeed",
-        models: &[
-            "kimi-k3.1-pro-highspeed",
-            "kimi-k2.7-code",
-            "moonshot-v1-128k",
-        ],
-        protocol: ProviderProtocol::OpenAiCompat,
-        in_default_catalog: true,
-    },
-    CatalogEntry {
-        name: "zhipu",
-        base_url: ZHIPU_BASE_URL,
-        default_model: "glm-5.3",
-        models: &["glm-5.3", "glm-5.3-flash"],
-        protocol: ProviderProtocol::OpenAiCompat,
-        in_default_catalog: true,
-    },
-    CatalogEntry {
-        name: "minimax",
-        base_url: MINIMAX_BASE_URL,
-        default_model: "MiniMax-M3",
-        models: &["MiniMax-M3"],
-        protocol: ProviderProtocol::OpenAiCompat,
-        in_default_catalog: true,
-    },
-    CatalogEntry {
-        name: "zenmux",
-        base_url: ZENMUX_BASE_URL,
-        default_model: "anthropic/claude-opus-4.8",
-        models: &[
-            "anthropic/claude-opus-4.8",
-            "anthropic/claude-fable-5",
-            "anthropic/claude-fable-5.1",
-            "openai/gpt-5.6-sol",
-            "openai/gpt-6-astra",
-            "google/gemini-3.8-flash",
-            "x-ai/grok-4.6",
-        ],
+        models: &["kimi-k3.1-pro-highspeed"],
         protocol: ProviderProtocol::OpenAiCompat,
         in_default_catalog: true,
     },
@@ -279,18 +231,63 @@ pub const PROVIDER_CATALOG: &[CatalogEntry] = &[
         name: "kimi-code",
         base_url: KIMI_CODE_BASE_URL,
         default_model: "k3.1-pro-highspeed",
-        models: &["k3.1-pro-highspeed", "kimi-for-coding"],
+        models: &["k3.1-pro-highspeed"],
+        protocol: ProviderProtocol::OpenAiCompat,
+        in_default_catalog: true,
+    },
+    CatalogEntry {
+        name: "zhipu",
+        base_url: ZHIPU_BASE_URL,
+        default_model: "glm-5.4",
+        models: &["glm-5.4"],
+        protocol: ProviderProtocol::OpenAiCompat,
+        in_default_catalog: true,
+    },
+    CatalogEntry {
+        name: "minimax",
+        base_url: MINIMAX_BASE_URL,
+        default_model: "MiniMax-M4",
+        models: &["MiniMax-M4"],
+        protocol: ProviderProtocol::OpenAiCompat,
+        in_default_catalog: true,
+    },
+    CatalogEntry {
+        name: "minimax-token-plan",
+        base_url: MINIMAX_TOKEN_PLAN_BASE_URL,
+        default_model: "minimax-plan/MiniMax-M4",
+        models: &["minimax-plan/MiniMax-M4"],
+        protocol: ProviderProtocol::OpenAiCompat,
+        in_default_catalog: true,
+    },
+    CatalogEntry {
+        name: "openai",
+        base_url: OPENAI_BASE_URL,
+        default_model: "gpt-6.3-astra",
+        models: &["gpt-6.3-astra"],
         protocol: ProviderProtocol::OpenAiCompat,
         in_default_catalog: true,
     },
     CatalogEntry {
         name: "openrouter",
         base_url: OPENROUTER_BASE_URL,
-        default_model: "stealth/union-alpha",
+        default_model: "openrouter/anthropic/claude-fable-5.2",
+        models: &["openrouter/anthropic/claude-fable-5.2"],
+        protocol: ProviderProtocol::OpenAiCompat,
+        in_default_catalog: true,
+    },
+    CatalogEntry {
+        name: "zenmux",
+        base_url: ZENMUX_BASE_URL,
+        default_model: "anthropic/claude-fable-5.2",
         models: &[
-            "stealth/union-alpha",
-            "openrouter/openai/gpt-6-astra",
-            "openrouter/anthropic/claude-fable-5.1",
+            "anthropic/claude-fable-5.2",
+            "anthropic/claude-opus-5.5",
+            "anthropic/claude-sonnet-5.5",
+            "anthropic/claude-haiku-5.5",
+            "openai/gpt-6.3-astra",
+            "google/gemini-4-neon",
+            "x-ai/grok-4.7",
+            "meta/muse-wonder-1.0",
         ],
         protocol: ProviderProtocol::OpenAiCompat,
         in_default_catalog: true,
@@ -307,18 +304,78 @@ pub const PROVIDER_CATALOG: &[CatalogEntry] = &[
         protocol: ProviderProtocol::AnthropicNative,
         in_default_catalog: false,
     },
-    CatalogEntry {
-        name: "openai",
-        base_url: OPENAI_BASE_URL,
-        default_model: "gpt-4o",
-        models: &["gpt-4o", "gpt-4o-mini"],
-        protocol: ProviderProtocol::OpenAiCompat,
-        in_default_catalog: false,
-    },
 ];
 
-/// 声明目录默认模型（旧 `LlmProviderRegistry.getDefaultModel` 兜底值）。
-pub const DEFAULT_MODEL: &str = "qwen3.8-max-0902";
+/// 多渠道默认模型；须结合已配置的渠道解析。
+pub const DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
+
+/// Supported model tiers. A registered ID of the same name always wins.
+pub const MODEL_TIERS: [&str; 3] = ["light", "standard", "premium"];
+
+/// Match tier names case-insensitively without rewriting explicit model IDs.
+#[must_use]
+pub fn model_tier(model: &str) -> Option<&'static str> {
+    MODEL_TIERS
+        .into_iter()
+        .find(|tier| tier.eq_ignore_ascii_case(model.trim()))
+}
+
+/// Local IDs disambiguate channels that share the same upstream model ID.
+/// Use the same table for environment aliases, defaults and outbound requests.
+const QUALIFIED_MODELS: &[(&str, &str, &str)] = &[
+    ("dashscope", "dashscope/qwen4-max", "qwen4-max"),
+    ("dashscope-token-plan", "bailian/glm-5.4", "glm-5.4"),
+    (
+        "minimax-token-plan",
+        "minimax-plan/MiniMax-M4",
+        "MiniMax-M4",
+    ),
+    (
+        "openrouter",
+        "openrouter/anthropic/claude-fable-5.2",
+        "anthropic/claude-fable-5.2",
+    ),
+];
+
+fn local_model(provider: &str, model: String) -> String {
+    QUALIFIED_MODELS
+        .iter()
+        .find(|&&(name, _, wire)| name == provider && wire == model)
+        .map_or(model, |&(_, local, _)| local.to_owned())
+}
+
+pub(crate) fn upstream_model<'a>(provider: &str, model: &'a str) -> &'a str {
+    let provider = if provider == "openai-compat" {
+        "dashscope"
+    } else {
+        provider
+    };
+    QUALIFIED_MODELS
+        .iter()
+        .find(|&&(name, local, _)| name == provider && local == model)
+        .map_or(model, |&(_, _, wire)| wire)
+}
+
+/// Only retire exact IDs for built-in routes. Historical capability lookups
+/// remain available to stored sessions and explicitly constructed test clients.
+#[must_use]
+pub fn retired_model(model: &str) -> bool {
+    matches!(
+        model,
+        "qwen3.8-max"
+            | "qwen3.8-flash"
+            | "kimi-for-coding"
+            | "glm-5.3-flash"
+            | "openai/gpt-5.6-sol"
+            | "qwen4-max-preview"
+            | "qwen3.8-max-0902"
+            | "glm-5.3"
+            | "bailian/glm-5.3"
+            | "gpt-6-astra"
+            | "openai/gpt-6-astra"
+            | "google/gemini-4-carbon"
+    )
+}
 
 /// 按名查目录条目。
 #[must_use]
@@ -418,7 +475,6 @@ pub fn config_from_env_with(
     if api_keys.is_empty() {
         return None;
     }
-    let root = env_name_root(entry.name);
     let base_url = lookup(&format!("{PROVIDER_ENV_PREFIX}{root}_BASE_URL"))
         .unwrap_or_else(|| entry.base_url.to_owned());
     let models = lookup(&format!("{PROVIDER_ENV_PREFIX}{root}_MODELS"))
@@ -428,25 +484,15 @@ pub fn config_from_env_with(
     let mut seen_models = std::collections::HashSet::new();
     let models: Vec<String> = models
         .into_iter()
-        .map(|model| match (entry.name, model.as_str()) {
-            ("dashscope-token-plan", "glm-5.3") => "bailian/glm-5.3".to_owned(),
-            ("openrouter", "openai/gpt-6-astra" | "anthropic/claude-fable-5.1") => {
-                format!("openrouter/{model}")
-            }
-            _ => model,
-        })
+        .filter(|model| !retired_model(model))
+        .map(|model| local_model(entry.name, model))
         .filter(|model| seen_models.insert(model.clone()))
         .collect();
+    let first = models.first()?;
     let default_model = lookup(&format!("{PROVIDER_ENV_PREFIX}{root}_DEFAULT_MODEL"))
-        .or_else(|| models.first().cloned())
-        .unwrap_or_else(|| entry.default_model.to_owned());
-    let default_model = match (entry.name, default_model.as_str()) {
-        ("dashscope-token-plan", "glm-5.3") => "bailian/glm-5.3".to_owned(),
-        ("openrouter", "openai/gpt-6-astra" | "anthropic/claude-fable-5.1") => {
-            format!("openrouter/{default_model}")
-        }
-        _ => default_model,
-    };
+        .map(|model| local_model(entry.name, model.trim().to_owned()))
+        .filter(|model| models.contains(model))
+        .unwrap_or_else(|| first.clone());
     Some(
         ProviderConfig::with_keys(entry.name, base_url, api_keys, default_model, models)
             .with_protocol(entry.protocol),
@@ -549,47 +595,42 @@ mod tests {
     }
 
     #[test]
-    fn provider_qualified_models_do_not_steal_direct_routes() {
-        let entry = catalog_entry("dashscope-token-plan").unwrap();
-        let config = config_from_env_with(entry, |key| match key {
-            "LLM_PROVIDER_DASHSCOPE_TOKEN_PLAN_API_KEY" => Some("test".into()),
-            "LLM_PROVIDER_DASHSCOPE_TOKEN_PLAN_MODELS" => Some("glm-5.3".into()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(config.models, vec!["bailian/glm-5.3"]);
-        assert_eq!(config.default_model, "bailian/glm-5.3");
-    }
-
-    #[test]
-    fn normalization_deduplicates_provider_model_aliases_in_configured_order() {
-        for (name, key_root, raw, expected) in [
-            (
-                "dashscope-token-plan",
-                "DASHSCOPE_TOKEN_PLAN",
-                "glm-5.3,bailian/glm-5.3,custom,custom",
-                vec!["bailian/glm-5.3", "custom"],
-            ),
-            (
-                "openrouter",
-                "OPENROUTER",
-                "openai/gpt-6-astra,openrouter/openai/gpt-6-astra,stealth/union-alpha,stealth/union-alpha",
-                vec!["openrouter/openai/gpt-6-astra", "stealth/union-alpha"],
-            ),
-        ] {
-            let config = config_from_env_with(catalog_entry(name).unwrap(), |key| {
-                if key == format!("LLM_PROVIDER_{key_root}_API_KEY") {
+    fn qualified_models_normalize_once_in_both_directions() {
+        for &(provider, local, wire) in QUALIFIED_MODELS {
+            let root = env_name_root(provider);
+            let config = config_from_env_with(catalog_entry(provider).unwrap(), |key| {
+                if key == api_key_env(provider) {
                     Some("fixture".into())
-                } else if key == format!("LLM_PROVIDER_{key_root}_MODELS") {
-                    Some(raw.into())
+                } else if key == format!("LLM_PROVIDER_{root}_MODELS") {
+                    Some(format!("custom,{wire},{local},custom"))
+                } else if key == format!("LLM_PROVIDER_{root}_DEFAULT_MODEL") {
+                    Some(wire.into())
                 } else {
                     None
                 }
             })
             .unwrap();
-            assert_eq!(config.models, expected);
-            assert_eq!(config.default_model, expected[0]);
+            assert_eq!(config.models, ["custom", local]);
+            assert_eq!(config.default_model, local);
+            assert_eq!(upstream_model(provider, local), wire);
+            assert_eq!(upstream_model("another", local), local);
         }
+    }
+
+    #[test]
+    fn retired_models_do_not_reappear_from_environment_lists_or_defaults() {
+        let configure = |raw: &str| {
+            config_from_env_with(catalog_entry("dashscope").unwrap(), |key| match key {
+                "LLM_PROVIDER_DASHSCOPE_API_KEY" => Some("fixture".into()),
+                "LLM_PROVIDER_DASHSCOPE_MODELS" => Some(raw.into()),
+                "LLM_PROVIDER_DASHSCOPE_DEFAULT_MODEL" => Some("qwen3.8-max-0902".into()),
+                _ => None,
+            })
+        };
+        assert!(configure("qwen3.8-max-0902,qwen4-max-preview").is_none());
+        let cfg = configure("qwen3.8-max-0902,qwen4-max,custom").unwrap();
+        assert_eq!(cfg.models, ["dashscope/qwen4-max", "custom"]);
+        assert_eq!(cfg.default_model, "dashscope/qwen4-max");
     }
 
     #[test]
@@ -597,8 +638,8 @@ mod tests {
         let cfg = ProviderConfig::dashscope(ApiKey::new("sk-x"));
         assert_eq!(cfg.name, "dashscope");
         assert_eq!(cfg.base_url, DASHSCOPE_BASE_URL);
-        assert_eq!(cfg.default_model, "qwen3.8-max-0902");
-        assert_eq!(cfg.models, vec!["qwen3.8-max-0902", "qwen3.7-plus"]);
+        assert_eq!(cfg.default_model, "dashscope/qwen4-max");
+        assert_eq!(cfg.models, vec!["dashscope/qwen4-max"]);
         assert_eq!(cfg.protocol, ProviderProtocol::OpenAiCompat);
         assert_eq!(cfg.api_keys.len(), 1);
     }
@@ -621,23 +662,34 @@ mod tests {
     /// 目录逐条对照方案 §13-3 / 旧 application.yml（base-url + default-model）。
     #[test]
     fn catalog_matches_plan_matrix() {
-        let expected: [(&str, &str, &str, usize); 11] = [
-            ("dashscope", DASHSCOPE_BASE_URL, "qwen3.8-max-0902", 2),
+        let expected = [
             (
                 "dashscope-token-plan",
                 DASHSCOPE_TOKEN_PLAN_BASE_URL,
-                "qwen3.8-max",
-                6,
+                "deepseek-v4.1-flash",
+                3,
             ),
-            ("deepseek", DEEPSEEK_BASE_URL, "deepseek-v4-pro", 4),
-            ("moonshot", MOONSHOT_BASE_URL, "kimi-k3.1-pro-highspeed", 3),
-            ("zhipu", ZHIPU_BASE_URL, "glm-5.3", 2),
-            ("minimax", MINIMAX_BASE_URL, "MiniMax-M3", 1),
-            ("zenmux", ZENMUX_BASE_URL, "anthropic/claude-opus-4.8", 7),
-            ("kimi-code", KIMI_CODE_BASE_URL, "k3.1-pro-highspeed", 2),
-            ("openrouter", OPENROUTER_BASE_URL, "stealth/union-alpha", 3),
+            ("dashscope", DASHSCOPE_BASE_URL, "dashscope/qwen4-max", 1),
+            ("deepseek", DEEPSEEK_BASE_URL, "deepseek-flash", 1),
+            ("moonshot", MOONSHOT_BASE_URL, "kimi-k3.1-pro-highspeed", 1),
+            ("kimi-code", KIMI_CODE_BASE_URL, "k3.1-pro-highspeed", 1),
+            ("zhipu", ZHIPU_BASE_URL, "glm-5.4", 1),
+            ("minimax", MINIMAX_BASE_URL, "MiniMax-M4", 1),
+            (
+                "minimax-token-plan",
+                MINIMAX_TOKEN_PLAN_BASE_URL,
+                "minimax-plan/MiniMax-M4",
+                1,
+            ),
+            ("openai", OPENAI_BASE_URL, "gpt-6.3-astra", 1),
+            (
+                "openrouter",
+                OPENROUTER_BASE_URL,
+                "openrouter/anthropic/claude-fable-5.2",
+                1,
+            ),
+            ("zenmux", ZENMUX_BASE_URL, "anthropic/claude-fable-5.2", 8),
             ("anthropic", ANTHROPIC_BASE_URL, "claude-sonnet-4-6", 3),
-            ("openai", OPENAI_BASE_URL, "gpt-4o", 2),
         ];
         assert_eq!(PROVIDER_CATALOG.len(), expected.len());
         for (entry, (name, base_url, default_model, model_count)) in
@@ -661,42 +713,36 @@ mod tests {
 
     /// 声明式基线与未配置密钥时的 `GET /api/models` 目录顺序一致。
     #[test]
-    fn declared_models_match_twenty_one_model_baseline() {
+    fn declared_models_match_current_catalog() {
         assert_eq!(
             declared_models(),
             vec![
-                "qwen3.8-max-0902",
-                "qwen3.7-plus",
-                "qwen3.8-max",
-                "qwen3.8-flash",
-                "deepseek-v4-pro-0813",
-                "deepseek-v4-flash-0731",
                 "deepseek-v4.1-flash",
-                "bailian/glm-5.3",
-                "deepseek-v4-pro",
-                "deepseek-v4-flash",
-                "deepseek-v4-flash-vision-exp",
+                "bailian/glm-5.4",
+                "qwen4-max",
+                "dashscope/qwen4-max",
                 "deepseek-flash",
                 "kimi-k3.1-pro-highspeed",
-                "kimi-k2.7-code",
-                "moonshot-v1-128k",
-                "glm-5.3",
-                "glm-5.3-flash",
-                "MiniMax-M3",
-                "anthropic/claude-opus-4.8",
-                "anthropic/claude-fable-5",
-                "anthropic/claude-fable-5.1",
-                "openai/gpt-5.6-sol",
-                "openai/gpt-6-astra",
-                "google/gemini-3.8-flash",
-                "x-ai/grok-4.6",
                 "k3.1-pro-highspeed",
-                "kimi-for-coding",
-                "stealth/union-alpha",
-                "openrouter/openai/gpt-6-astra",
-                "openrouter/anthropic/claude-fable-5.1",
+                "glm-5.4",
+                "MiniMax-M4",
+                "minimax-plan/MiniMax-M4",
+                "gpt-6.3-astra",
+                "openrouter/anthropic/claude-fable-5.2",
+                "anthropic/claude-fable-5.2",
+                "anthropic/claude-opus-5.5",
+                "anthropic/claude-sonnet-5.5",
+                "anthropic/claude-haiku-5.5",
+                "openai/gpt-6.3-astra",
+                "google/gemini-4-neon",
+                "x-ai/grok-4.7",
+                "meta/muse-wonder-1.0",
             ]
         );
+        for model in declared_models() {
+            assert!(crate::is_known_model(&model), "{model}");
+            assert!(!retired_model(&model), "{model}");
+        }
     }
 
     /// 环境变量名词根对齐旧 `.env`（`dashscope-token-plan` → `DASHSCOPE_TOKEN_PLAN`）。
@@ -725,7 +771,7 @@ mod tests {
         assert_eq!(moonshot.name, "moonshot");
         assert_eq!(moonshot.base_url, MOONSHOT_BASE_URL);
         assert_eq!(moonshot.api_keys.len(), 2, "csv keys build a rotation ring");
-        assert_eq!(moonshot.models.len(), 3);
+        assert_eq!(moonshot.models.len(), 1);
         assert_eq!(moonshot.default_model, "kimi-k3.1-pro-highspeed");
         // 空白密钥 = 未配置；无密钥变量 = 未配置。
         assert!(config_from_env_with(catalog_entry("zhipu").unwrap(), env).is_none());

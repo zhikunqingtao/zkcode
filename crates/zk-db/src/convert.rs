@@ -12,10 +12,10 @@
 //! - `image.source.{media_type,data}` 拍平为 `mediaType/base64Data`，
 //!   **丢弃 `width/height`**；
 //! - `redacted_thinking.data` 丢弃（WS 形状无字段）；
-//! - assistant `usage` 仅 `input+output > 0` 时携带（其余计数 Phase 1 无来源）；
+//! - assistant 仅在有用量快照或 token 计数时携带 `usage`；
 //! - system 消息内容取全部 text 块拼接。
 
-use zk_protocol::model::{ContentBlock, Message as WsMessage, Usage};
+use zk_protocol::model::{ContentBlock, Message as WsMessage};
 
 use crate::model::{MessageRecord, MessageRole, StoredBlock};
 
@@ -44,11 +44,7 @@ pub fn record_to_ws_message(record: MessageRecord) -> WsMessage {
             content: blocks_to_ws(record.content),
         },
         MessageRole::Assistant => {
-            let usage = (record.input_tokens + record.output_tokens > 0).then(|| Usage {
-                input_tokens: record.input_tokens,
-                output_tokens: record.output_tokens,
-                ..Usage::default()
-            });
+            let usage = record.assistant_usage();
             WsMessage::Assistant {
                 uuid: record.id,
                 timestamp: record.created_at,

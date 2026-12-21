@@ -62,6 +62,10 @@ fn repo_path_schema() -> serde_json::Value {
 }
 
 impl Tool for GitDiffTool {
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Independent
+    }
+
     fn name(&self) -> &'static str {
         "GitDiff"
     }
@@ -105,6 +109,10 @@ impl Tool for GitDiffTool {
 }
 
 impl Tool for GitLogTool {
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Independent
+    }
+
     fn name(&self) -> &'static str {
         "GitLog"
     }
@@ -145,6 +153,10 @@ impl Tool for GitLogTool {
 }
 
 impl Tool for GitStatusTool {
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Independent
+    }
+
     fn name(&self) -> &'static str {
         "GitStatus"
     }

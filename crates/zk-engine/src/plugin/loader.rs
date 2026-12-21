@@ -7,10 +7,10 @@
 //! - **PG-03 来源简化**：旧端三类来源（classpath SPI / 本地 JAR / marketplace），
 //!   本端仅支持本地目录扫描（`.zk/plugins/{name}/manifest.toml`）。JAR 加载
 //!   在 Rust 生态无对应概念；marketplace 属后续 Phase。
-//! - **PG-04 校验简化**：旧端 `validateJar` 检查文件大小 / SPI 注册 / Manifest
-//!   属性；本端仅检查 TOML 可解析性与 `name` 字段存在性。
+//! - 只从本地普通文件读清单，限制体积并验证名称。
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -59,22 +59,21 @@ fn default_true() -> bool {
 /// 目录的解析失败仅 `warn` 不中断，与旧端 `catch (Exception e)` 行为一致。
 pub fn load_plugins(base_dir: &Path) -> Result<Vec<Plugin>, std::io::Error> {
     let plugins_dir = base_dir.join(PLUGINS_DIR);
-    if !plugins_dir.exists() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(&plugins_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(std::io::Error::other("plugins must be a directory"));
+        }
+        Ok(_) => {}
     }
-    if !plugins_dir.is_dir() {
-        tracing::warn!(
-            path = %plugins_dir.display(),
-            "plugins path exists but is not a directory"
-        );
-        return Ok(Vec::new());
-    }
-
+    let plugins_dir = std::path::absolute(plugins_dir)?;
+    zk_tools::safe_file::open_bound_directory(&plugins_dir)?;
     let mut plugins = Vec::new();
     for entry in fs::read_dir(&plugins_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type()?.is_dir() {
             continue;
         }
         let manifest_path = path.join(MANIFEST_FILE);
@@ -97,13 +96,27 @@ pub fn load_plugins(base_dir: &Path) -> Result<Vec<Plugin>, std::io::Error> {
         }
     }
 
+    plugins.sort_by(|a, b| a.name.cmp(&b.name));
+    if plugins.windows(2).any(|pair| pair[0].name == pair[1].name) {
+        return Err(std::io::Error::other("duplicate plugin name"));
+    }
     tracing::info!(count = plugins.len(), "loaded plugins from disk");
     Ok(plugins)
 }
 
 /// 加载单个插件清单（旧 `loadLocalPlugin`）。
 fn load_single_plugin(manifest_path: &Path, plugin_dir: &Path) -> Result<Plugin, String> {
-    let content = fs::read_to_string(manifest_path).map_err(|e| format!("read manifest: {e}"))?;
+    const MAX: u64 = 64 * 1024;
+    let path = std::path::absolute(manifest_path).map_err(|_| "invalid manifest path")?;
+    let file = zk_tools::safe_file::open_bound_regular(&path)
+        .map_err(|_| "manifest must be a regular file at a physical path")?;
+    let mut content = String::new();
+    file.take(MAX + 1)
+        .read_to_string(&mut content)
+        .map_err(|_| "invalid manifest encoding")?;
+    if content.len() as u64 > MAX {
+        return Err("manifest exceeds 64 KiB".into());
+    }
     parse_manifest(&content)
         .map(|manifest| Plugin::from_manifest(manifest, plugin_dir.to_path_buf()))
 }
@@ -114,7 +127,7 @@ fn load_single_plugin(manifest_path: &Path, plugin_dir: &Path) -> Result<Plugin,
 /// TOML 解析失败或缺失 `name` 字段时返回错误字符串。
 pub fn parse_manifest(content: &str) -> Result<PluginManifest, String> {
     let raw: RawManifest =
-        toml::from_str(content).map_err(|e| format!("parse manifest TOML: {e}"))?;
+        toml::from_str(content).map_err(|_| "parse manifest TOML: invalid document".to_owned())?;
 
     let name = raw
         .name
@@ -133,14 +146,18 @@ pub fn parse_manifest(content: &str) -> Result<PluginManifest, String> {
         })
         .collect();
 
-    Ok(PluginManifest {
+    let manifest = PluginManifest {
         name,
         version: raw.version,
         author: raw.author,
         description: raw.description,
         hooks,
         enabled: raw.enabled,
-    })
+    };
+    if !manifest.is_valid_name() {
+        return Err("invalid plugin name".into());
+    }
+    Ok(manifest)
 }
 
 /// 解析 manifest 文件路径（从基础目录 + 插件名定位）。

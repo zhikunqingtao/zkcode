@@ -3,7 +3,7 @@
 //! # 内部可变（Batch 4B）
 //!
 //! MCP 服务器的工具是**运行时**发现的：连接握手成功后 `tools/list` 才拿到清单，
-//! 断开时又要摘除。zk-mcp 以 `McpToolSink { fn register_dynamic(&self, ..) }`
+//! 断开时又要摘除。zk-mcp 以 `McpToolSink::replace_server_tools`
 //! 端口表达这一需求（`&self`，因为管理器持有的是 `Arc<dyn McpToolSink>`），而
 //! 组合根装配完注册表后即以 `Arc<ToolRegistry>` 共享给 REST 目录端点与引擎，
 //! 拿不到 `&mut`。故内表改 `RwLock<BTreeMap<..>>`：
@@ -213,9 +213,52 @@ impl ToolRegistry {
         removed
     }
 
-    /// 摘除名字以 `prefix` 起头的全部工具，返回摘除条数（MCP 服务器下线时按
-    /// `mcp__{server}__` 前缀批量清理，对照 Java
-    /// `ToolRegistry.unregisterByPrefix`）。
+    /// Replace one MCP server's complete directory under a single write lock.
+    /// Names may be normalized or truncated, so ownership comes exclusively from
+    /// the adapter identity. A conflict leaves every existing binding untouched.
+    #[must_use]
+    pub fn replace_mcp_server_tools(&self, server_id: &str, tools: Vec<Arc<dyn Tool>>) -> bool {
+        let owned = |tool: &Arc<dyn Tool>| {
+            tool.mcp_identity()
+                .is_some_and(|identity| identity.server_id == server_id)
+        };
+        let mut table = self.write_table();
+        let mut next = BTreeMap::new();
+        for tool in tools {
+            let name = tool.name();
+            if !owned(&tool)
+                || self.fallback_conflicts(name)
+                || table.get(name).is_some_and(|current| !owned(current))
+                || next.insert(name.to_owned(), tool).is_some()
+            {
+                return false;
+            }
+        }
+        let mut changed = false;
+        table.retain(|name, current| {
+            if owned(current) && !next.contains_key(name) {
+                self.revoke_name(name);
+                changed = true;
+                return false;
+            }
+            true
+        });
+        for (name, tool) in next {
+            if table.get(&name).is_some_and(|old| Arc::ptr_eq(old, &tool)) {
+                continue;
+            }
+            self.rotate_revocation(&name);
+            table.insert(name, tool);
+            changed = true;
+        }
+        if changed {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        true
+    }
+
+    /// 摘除名字以 `prefix` 起头的全部工具，返回摘除条数。
+    /// MCP 须用 [`Self::replace_mcp_server_tools`] 按适配器身份清理。
     pub fn unregister_by_prefix(&self, prefix: &str) -> usize {
         let mut table = self.write_table();
         let doomed: Vec<String> = table

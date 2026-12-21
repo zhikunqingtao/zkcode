@@ -873,8 +873,10 @@ pub async fn enforce_request(request: &mut zk_llm::ChatRequest) -> Result<(), St
 
 #[cfg(not(feature = "image-budget"))]
 /// Preserve requests when the optional image budget feature is disabled.
-pub async fn enforce_request(_request: &mut zk_llm::ChatRequest) -> Result<(), String> {
-    Ok(())
+pub fn enforce_request(
+    _request: &mut zk_llm::ChatRequest,
+) -> std::future::Ready<Result<(), String>> {
+    std::future::ready(Ok(()))
 }
 
 // ==================== 图片指纹（旧 hashImageBlock / collectImageHashes） ====================

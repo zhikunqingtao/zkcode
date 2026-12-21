@@ -19,6 +19,47 @@ const boundary = (uuid: string, taskId: string): Extract<Message, { type: 'syste
 });
 const work = (id: string) => assistant(id, [{ type: 'tool_use', toolUseId: id, toolName: 'Read', input: {} }]);
 
+describe('runtime continuation display', () => {
+    const marker: Message = {
+        type: 'user', uuid: 'hint', timestamp: 1, content: [{ type: 'text', text: 'continue' }],
+        meta: { runtimeRecovery: true, outputContinuation: true },
+    };
+    const first = { ...assistant('start', [{ type: 'text', text: 'A' }]), stopReason: 'max_tokens' };
+    const last = { ...assistant('end', [{ type: 'text', text: 'B' }]), stopReason: 'end_turn' };
+
+    it('keeps thinking and image blocks around continued text', () => {
+        const thinking = { type: 'thinking' as const, thinking: 'reason' };
+        const image = { type: 'image' as const, mediaType: 'image/png', base64Data: 'AAAA' };
+        const start = { ...assistant('start', [thinking, { type: 'text', text: 'A' }]), stopReason: 'max_tokens' };
+        const end = { ...assistant('end', [{ type: 'text', text: 'B' }, image]), stopReason: 'end_turn' };
+        const layers = splitTurnLayers(buildTurns([start, marker, end])[0]);
+        expect(layers.answer).toMatchObject({ uuid: 'end', content: [thinking, { type: 'text', text: 'AB' }, image] });
+    });
+
+    it('never splices across intervening records or a tool call, and preserves incomplete prefixes', () => {
+        for (const middle of [[], [marker, boundary('boundary', 'other')], [{ ...marker, meta: { runtimeRecovery: true } }]]) {
+            const layers = splitTurnLayers(buildTurns([first, ...middle, last])[0]);
+            expect(layers.process).toContain(first);
+            expect(layers.answer).toBe(last);
+        }
+        const tool = work('read');
+        const layers = splitTurnLayers(buildTurns([first, marker, tool])[0]);
+        expect(layers.process).toEqual([first, tool]);
+        expect(layers.answer).toBeNull();
+        expect(splitTurnLayers(buildTurns([first, marker])[0]).answer).toBe(first);
+    });
+
+    it('preserves real instructions and steering even when they resemble a continuation', () => {
+        for (const meta of [undefined, { outputContinuation: true }, { runtimeRecovery: 'true', outputContinuation: true }]) {
+            const human = { ...marker, meta };
+            expect(buildTurns([first, human, last]).map(turn => turn.instruction)).toEqual([null, human]);
+        }
+        const steering = { ...marker, meta: { ...marker.meta, steering: true } };
+        const layers = splitTurnLayers(buildTurns([first, steering, last])[0]);
+        expect(layers).toMatchObject({ steering: [steering], process: [first], answer: last });
+    });
+});
+
 describe('historical task sections', () => {
     it('moves a streaming segment into process as soon as it contains a tool', () => {
         const message = assistant('live', [{ type: 'text', text: 'checking' }]);

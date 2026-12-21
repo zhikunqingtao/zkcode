@@ -13,7 +13,7 @@ const SIGNAL_MAP: Record<
   Signal | 'loading' | 'unavailable',
   { color: string; bgColor: string; Icon: LucideIcon; label: string }
 > = {
-  auto_approve: { color: 'text-ok', bgColor: 'bg-oksoft', Icon: CheckCircle2, label: '自动放行' },
+  auto_approve: { color: 'text-ok', bgColor: 'bg-oksoft', Icon: CheckCircle2, label: '低风险' },
   review_recommended: { color: 'text-warn', bgColor: 'bg-warnsoft', Icon: Eye, label: '建议审查' },
   manual_required: { color: 'text-accent2-ink', bgColor: 'bg-accent2-soft', Icon: Hand, label: '需手动处理' },
   blocked: { color: 'text-err', bgColor: 'bg-errsoft', Icon: XCircle, label: '已阻止' },

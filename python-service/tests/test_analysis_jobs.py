@@ -182,8 +182,8 @@ def test_change_impact_uses_actual_lines_and_never_claims_verification(project):
         assert data["changed_lines"]==[7]
         assert not data["truncated"]
         assert client.post("/api/analysis/change-impact",json=payload(project,file_path="api.py",changed_lines=[0],depth=3)).status_code==400
-        (project/"lib.rs").write_text("fn main() {}")
-        refused=client.post("/api/analysis/change-impact",json=payload(project,file_path="lib.rs",changed_lines=[1],depth=3))
+        (project/"unsupported.xyz").write_text("fn main() {}")
+        refused=client.post("/api/analysis/change-impact",json=payload(project,file_path="unsupported.xyz",changed_lines=[1],depth=3))
         assert refused.status_code==400
         assert refused.json()["error"]["code"]=="ANALYSIS_LANGUAGE_UNSUPPORTED"
 

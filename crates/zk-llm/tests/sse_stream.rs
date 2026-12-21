@@ -3,7 +3,7 @@
 //! 覆盖矩阵（任务规格第 7 节）：普通多块 delta 流、reasoning/content 混合流、
 //! `finish_reason` 各取值归一化、`[DONE]` 终止、usage 尾块、任意粒度粘包切割、
 //! 取消中途终止（无假 Finish）、HTTP 401/429/500 错误映射、流耗尽无 `[DONE]`
-//! 容错、坏 chunk 宽容恢复。每条 fixture 断言事件序列**精确匹配**。
+//! 容错和损坏帧中断。每条 fixture 断言事件序列**精确匹配**。
 
 use std::time::Duration;
 
@@ -140,9 +140,7 @@ async fn finish_reason_values_normalize_to_unified_domain() {
     for (raw, expected) in [
         ("stop", zk_llm::FinishReason::EndTurn),
         ("length", zk_llm::FinishReason::MaxTokens),
-        ("tool_calls", zk_llm::FinishReason::ToolUse),
-        ("content_filter", zk_llm::FinishReason::ContentFilter),
-        ("unknown_x", zk_llm::FinishReason::Other("unknown_x".into())),
+        ("end_turn", zk_llm::FinishReason::EndTurn),
     ] {
         let fixture = format!(
             "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{raw}\"}}]}}\n\ndata: [DONE]\n\n"
@@ -155,6 +153,20 @@ async fn finish_reason_values_normalize_to_unified_domain() {
                 usage: None,
             }],
             "raw finish_reason `{raw}` must normalize to {expected:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_finish_reason_never_emits_success_or_hides_billed_usage() {
+    for raw in ["tool_calls", "content_filter", "error", "unknown_x"] {
+        let frame = serde_json::json!({"choices":[{"delta":{},"finish_reason":raw}],
+            "usage":{"prompt_tokens":3,"completion_tokens":2}});
+        let events = run_fixture(&format!("data: {frame}\n\ndata: [DONE]\n\n")).await;
+        assert!(
+            matches!(&events[..], [ProviderEvent::UsageUpdate { usage: billed },
+            ProviderEvent::Error { error }] if *billed == usage(3,2) && !error.is_retryable()),
+            "{events:?}"
         );
     }
 }
@@ -376,10 +388,10 @@ async fn stream_end_without_done_marker_still_terminates_cleanly() {
     );
 }
 
-// ═══════════ Fixture 11：坏 chunk 宽容恢复（对齐旧 processChunk） ═══════════
+// ═══════════ Fixture 11：损坏的 JSON 中断流式响应 ═══════════
 
 #[tokio::test]
-async fn malformed_chunk_emits_error_then_recovers() {
+async fn malformed_chunk_retains_the_prefix_then_interrupts() {
     let fixture = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"ok-\"}}]}\n\n",
         ": keep-alive comment line\n\n",
@@ -388,15 +400,10 @@ async fn malformed_chunk_emits_error_then_recovers() {
         "data: [DONE]\n\n",
     );
     let events = run_fixture(fixture).await;
-    assert_eq!(events.len(), 3, "exactly: TextDelta, Error, TextDelta");
+    assert_eq!(events.len(), 2);
     assert_eq!(events[0], ProviderEvent::TextDelta { text: "ok-".into() });
-    assert!(matches!(&events[1], ProviderEvent::Error { error } if !error.is_retryable()));
-    assert_eq!(
-        events[2],
-        ProviderEvent::TextDelta {
-            text: "recovered".into()
-        }
-    );
+    assert!(matches!(&events[1], ProviderEvent::Error { error }
+        if !error.is_retryable() && error.diagnostic_code() == "MODEL_RESPONSE_INTERRUPTED"));
 }
 
 // ═══════════ Fixture 12：惰性求值——构造后未 poll 不消费字节源 ═══════════

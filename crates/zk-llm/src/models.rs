@@ -1,9 +1,9 @@
 //! 模型能力表——内置模型映射表 + 精确/前缀查表 + 保守默认值。
 //!
-//! 建模来源（旧仓库只读权威规格，`main@581d407b`）：
+//! 建模来源（上游 `ModelRegistry` 与本地历史会话能力表）：
 //! - `llm/ModelCapabilities.java`：能力记录字段序与保守默认值
 //!   （`DEFAULT` = unknown / 4096 输出 / 8192 窗口 / `tokenCharRatio` 3.5）；
-//! - `llm/ModelRegistry.java`：`BUILTIN_MODELS` 内置表（26 条，逐条数值对照）
+//! - `llm/ModelRegistry.java`：`BUILTIN_MODELS` 内置表
 //!   与 `getCapabilities` 的查表顺序。
 //!
 //! - `llm/ModelCapabilitiesProperties.java`：`model.capabilities.<id>.*` 配置绑定
@@ -160,6 +160,48 @@ impl ModelCapabilities {
         }
     }
 
+    // Current routes share streaming and tool support. Image count zero is
+    // the sole source of truth for text-only routes. Rates are USD per 1k.
+    const fn route(
+        id: &'static str,
+        name: &'static str,
+        output: u32,
+        context: u32,
+        images: u32,
+        rates: (f64, f64),
+    ) -> Self {
+        Self::caps(
+            id,
+            name,
+            output,
+            context,
+            true,
+            true,
+            images > 0,
+            images,
+            true,
+            rates.0,
+            rates.1,
+        )
+    }
+
+    const fn cached(mut self) -> Self {
+        self.supports_cache = true;
+        self
+    }
+
+    const fn zenmux_claude(
+        id: &'static str,
+        name: &'static str,
+        thinking: bool,
+        rates: (f64, f64),
+    ) -> Self {
+        let mut caps = Self::route(id, name, 64_000, 1_000_000, 5, rates).cached();
+        caps.supports_thinking = thinking;
+        caps.image_input_mode = ImageInputMode::Base64Only;
+        caps
+    }
+
     // K3.1 shares a 1M context window and a bounded application output budget.
     // The subscription and metered routes have distinct rates and cache flags.
     const fn kimi_pro(
@@ -196,9 +238,131 @@ pub const DEFAULT_CAPABILITIES: ModelCapabilities = ModelCapabilities {
     supports_cache: false,
 };
 
-/// 内置模型表（条目顺序与数值逐条对照旧 `ModelRegistry.BUILTIN_MODELS`）。
+/// 当前及历史模型的能力表。可供选择的渠道和顺序由 [`crate::config::PROVIDER_CATALOG`] 决定。
 pub static BUILTIN_MODELS: &[ModelCapabilities] = &[
-    // September 2026 additions. Existing IDs and user capability overrides remain valid.
+    // Provider-specific IDs must remain distinct for routing, budgets and pricing.
+    ModelCapabilities::route(
+        "MiniMax-M4",
+        "MiniMax M4",
+        65_536,
+        1_000_000,
+        4,
+        (0.0007, 0.0028),
+    ),
+    ModelCapabilities::route(
+        "minimax-plan/MiniMax-M4",
+        "MiniMax M4（订阅）",
+        65_536,
+        1_000_000,
+        4,
+        (0.0, 0.0),
+    ),
+    ModelCapabilities::route("glm-5.4", "GLM-5.4", 131_072, 1_048_576, 0, (0.001, 0.001)),
+    ModelCapabilities::route(
+        "bailian/glm-5.4",
+        "GLM-5.4（百炼）",
+        65_536,
+        1_000_000,
+        0,
+        (0.0, 0.0),
+    )
+    .cached(),
+    {
+        // The source catalog carries forward the previous DashScope estimate.
+        let mut caps = ModelCapabilities::route(
+            "dashscope/qwen4-max",
+            "Qwen 4 Max（DashScope）",
+            65_536,
+            1_000_000,
+            4,
+            (0.009, 0.054),
+        );
+        caps.token_char_ratio = 2.5;
+        caps
+    },
+    ModelCapabilities::route(
+        "qwen4-max",
+        "Qwen 4 Max（百炼）",
+        65_536,
+        1_000_000,
+        4,
+        (0.0, 0.0),
+    ),
+    ModelCapabilities::route(
+        "gpt-6.3-astra",
+        "GPT-6.3 Astra（OpenAI）",
+        128_000,
+        1_050_000,
+        4,
+        (0.008, 0.040),
+    )
+    .cached(),
+    ModelCapabilities::route(
+        "openai/gpt-6.3-astra",
+        "GPT-6.3 Astra（ZenMux）",
+        128_000,
+        1_050_000,
+        4,
+        (0.008, 0.040),
+    ),
+    ModelCapabilities::route(
+        "google/gemini-4-neon",
+        "Gemini 4 Neon（ZenMux）",
+        65_536,
+        1_048_576,
+        4,
+        (0.002, 0.010),
+    ),
+    ModelCapabilities::route(
+        "x-ai/grok-4.7",
+        "xAI Grok 4.7（ZenMux）",
+        65_536,
+        500_000,
+        4,
+        (0.002, 0.006),
+    ),
+    ModelCapabilities::route(
+        "meta/muse-wonder-1.0",
+        "Muse Wonder 1.0（ZenMux）",
+        128_000,
+        1_048_576,
+        4,
+        (0.004, 0.020),
+    ),
+    ModelCapabilities::route(
+        "openrouter/anthropic/claude-fable-5.2",
+        "Claude Fable 5.2（OpenRouter）",
+        128_000,
+        1_000_000,
+        4,
+        (0.008, 0.040),
+    ),
+    ModelCapabilities::zenmux_claude(
+        "anthropic/claude-fable-5.2",
+        "Claude Fable 5.2（ZenMux）",
+        true,
+        (0.008, 0.040),
+    ),
+    ModelCapabilities::zenmux_claude(
+        "anthropic/claude-opus-5.5",
+        "Claude Opus 5.5（ZenMux）",
+        false,
+        (0.004, 0.020),
+    ),
+    ModelCapabilities::zenmux_claude(
+        "anthropic/claude-sonnet-5.5",
+        "Claude Sonnet 5.5（ZenMux）",
+        false,
+        (0.002, 0.010),
+    ),
+    ModelCapabilities::zenmux_claude(
+        "anthropic/claude-haiku-5.5",
+        "Claude Haiku 5.5（ZenMux）",
+        false,
+        (0.0001, 0.0005),
+    ),
+    // Retain capability lookups for historical messages without advertising
+    // superseded models in the provider catalog.
     ModelCapabilities::caps(
         "deepseek-flash",
         "DeepSeek V4.1 Flash",
@@ -1167,8 +1331,7 @@ mod tests {
                 caps.model_id
             );
         }
-        // 两个渠道都保留显式配置的 Pro，并登记 Highspeed。
-        assert_eq!(BUILTIN_MODELS.len(), 41);
+        assert!(crate::declared_models().iter().all(|id| is_known_model(id)));
         // 键唯一。
         let mut ids: Vec<&str> = BUILTIN_MODELS
             .iter()
@@ -1178,6 +1341,44 @@ mod tests {
         let total = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), total);
+    }
+
+    #[test]
+    fn current_catalog_distinguishes_provider_limits_and_subscription_budgets() {
+        for (paid, plan) in [
+            ("MiniMax-M4", "minimax-plan/MiniMax-M4"),
+            ("dashscope/qwen4-max", "qwen4-max"),
+            ("glm-5.4", "bailian/glm-5.4"),
+        ] {
+            let direct = capabilities_for(paid);
+            let subscription = capabilities_for(plan);
+            assert!(direct.cost_per_1k_input > 0.0 && direct.cost_per_1k_output > 0.0);
+            assert!(subscription.cost_per_1k_input.abs() < f64::EPSILON);
+            assert!(subscription.cost_per_1k_output.abs() < f64::EPSILON);
+            assert_eq!(subscription.max_output_tokens, 65_536);
+            assert_eq!(subscription.context_window, 1_000_000);
+            assert_eq!(subscription.max_images, direct.max_images);
+        }
+        assert_eq!(capabilities_for("glm-5.4").context_window, 1_048_576);
+        assert_eq!(capabilities_for("glm-5.4").max_images, 0);
+        assert_eq!(capabilities_for("gpt-6.3-astra").context_window, 1_050_000);
+        assert!(capabilities_for("gpt-6.3-astra").supports_cache);
+        assert_eq!(
+            capabilities_for("meta/muse-wonder-1.0").max_output_tokens,
+            128_000
+        );
+        for model in [
+            "anthropic/claude-fable-5.2",
+            "anthropic/claude-opus-5.5",
+            "anthropic/claude-sonnet-5.5",
+            "anthropic/claude-haiku-5.5",
+        ] {
+            let caps = capabilities_for(model);
+            assert_eq!(caps.max_images, 5);
+            assert_eq!(caps.image_input_mode, super::ImageInputMode::Base64Only);
+            assert!(caps.supports_cache);
+            assert_eq!(caps.supports_thinking, model.ends_with("fable-5.2"));
+        }
     }
 
     #[test]
@@ -1298,7 +1499,7 @@ mod tests {
         assert_eq!(
             BUILTIN_MODELS
                 .iter()
-                .filter(|caps| caps.model_id.starts_with("glm-5."))
+                .filter(|caps| caps.model_id.starts_with("glm-5.3"))
                 .count(),
             2
         );

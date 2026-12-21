@@ -8,7 +8,7 @@
 //! 动态聚合——注册表非空时按其 model → provider 索引序生成条目，注册表为空
 //!（Phase 1 单 provider 回退 / 未配任何 `LLM_PROVIDER_*` key）时使用
 //! [`zk_llm::declared_models`] 的声明式基线。已知模型的元数据统一取
-//! [`zk_llm::capabilities_for`]，未收录的新模型走 [`dynamic_info`] 兜底。
+//! [`zk_llm::capabilities_for`]，未收录的新模型走 [`info_for`] 兜底。
 //! `defaultModel` 取注册表的有效默认：配置模型已下线时回退到首个已注册模型；
 //! Phase 1 自定义默认若不在静态目录中，会以动态能力条目追加，保证默认值始终
 //! 可由同一响应的 `models` 选择。响应形状（models 数组 + defaultModel，每条
@@ -81,33 +81,13 @@ fn info_from_capabilities(id: &str, capabilities: &zk_llm::ModelCapabilities) ->
     }
 }
 
-/// 未知模型的兜底能力（对齐旧 `ModelRegistry` 未注册模型的缺省 capabilities：
-/// 8192 输出 / 200k 上下文 / 流式 + 图片 + 工具，无 thinking）——动态聚合遇到
-/// 能力表未收录的新模型时使用，`id` / `displayName` 取模型标识本身。
-fn dynamic_info(id: &str) -> ModelInfo {
-    ModelInfo {
-        id: id.to_owned(),
-        display_name: id.to_owned(),
-        max_output_tokens: 8192,
-        context_window: 200_000,
-        supports_streaming: true,
-        supports_thinking: false,
-        supports_images: true,
-        max_images: 10,
-        supports_tool_use: true,
-        cost_per_1k_input: 0.003,
-        cost_per_1k_output: 0.015,
-    }
-}
-
-/// 单模型元数据：已知模型直接复用 `zk-llm` 能力表，否则保留动态兜底语义。
+/// Unknown models keep the registry's conservative limits and no assumed price.
 fn info_for(id: &str) -> ModelInfo {
-    let capabilities = zk_llm::capabilities_for(id);
-    if zk_llm::is_known_model(id) {
-        info_from_capabilities(id, capabilities)
-    } else {
-        dynamic_info(id)
+    let mut info = info_from_capabilities(id, zk_llm::capabilities_for(id));
+    if !zk_llm::is_known_model(id) {
+        id.clone_into(&mut info.display_name);
     }
+    info
 }
 
 /// 默认公开目录的成员和顺序取 provider 声明，元数据统一取能力表。
@@ -137,6 +117,27 @@ fn effective_models_for(registry: &zk_llm::ProviderRegistry) -> Vec<ModelInfo> {
     };
     if !models.iter().any(|model| model.id == effective_default) {
         models.push(info_for(effective_default));
+    }
+    // Order only the picker. Registry ownership and fallback order are unchanged.
+    if !registry_models.is_empty() {
+        if let Some(index) = models.iter().position(|m| m.id == effective_default) {
+            let default = models.remove(index);
+            models.insert(0, default);
+        }
+        if models
+            .iter()
+            .any(|m| m.id == "openrouter/anthropic/claude-fable-5.2")
+            && let Some(index) = models.iter().position(|m| m.id == "gpt-6.3-astra")
+        {
+            let direct = models.remove(index);
+            if let Some(before) = models
+                .iter()
+                .position(|m| m.id == "openrouter/anthropic/claude-fable-5.2")
+            {
+                models.insert(before, direct);
+            }
+        }
+        models.sort_by_key(|m| registry.model_owner(&m.id) != Some("dashscope-token-plan"));
     }
     for model in &mut models {
         let capabilities = zk_llm::capabilities_for(&model.id);
@@ -178,7 +179,10 @@ pub(crate) async fn list_models(
         .filter(|value| !value.is_empty())
     {
         // 旧 `IllegalArgumentException("Invalid model: ...")` → 400 信封。
-        if !models.iter().any(|model| model.id == model_id) {
+        if !models
+            .iter()
+            .any(|model| model.id == registry.resolve_model_alias(model_id))
+        {
             return Err(ApiError::validation(format!("Invalid model: {model_id}")));
         }
     }
@@ -213,7 +217,7 @@ mod tests {
         }
     }
 
-    /// 目录 21 条、ID 唯一、序列化键形状（camelCase `costPer1kInput`）。
+    /// 目录ID 唯一、序列化键形状（camelCase `costPer1kInput`）。
     #[test]
     fn catalog_size_and_wire_shape() {
         let models = catalog();
@@ -249,23 +253,23 @@ mod tests {
         }
         let astra = models
             .iter()
-            .find(|model| model.id == "openai/gpt-6-astra")
+            .find(|model| model.id == "openai/gpt-6.3-astra")
             .expect("gpt-6-astra catalog entry");
         assert_eq!(astra.context_window, 1_050_000);
         assert_eq!(astra.max_output_tokens, 128_000);
         assert!(astra.supports_thinking);
         let gemini = models
             .iter()
-            .find(|model| model.id == "google/gemini-3.8-flash")
-            .expect("gemini-3.8-flash catalog entry");
+            .find(|model| model.id == "google/gemini-4-neon")
+            .expect("gemini-4-neon catalog entry");
         assert_eq!(gemini.context_window, 1_048_576);
         assert_eq!(gemini.max_output_tokens, 65_536);
         assert!(gemini.supports_streaming);
         assert!(gemini.supports_thinking);
         let grok = models
             .iter()
-            .find(|model| model.id == "x-ai/grok-4.6")
-            .expect("grok-4.6 catalog entry");
+            .find(|model| model.id == "x-ai/grok-4.7")
+            .expect("grok-4.7 catalog entry");
         assert_eq!(grok.context_window, 500_000);
         assert_eq!(grok.max_output_tokens, 65_536);
         assert!(grok.supports_streaming);
@@ -278,10 +282,10 @@ mod tests {
         assert_eq!(
             models
                 .iter()
-                .find(|model| model.id == "qwen3.8-flash")
-                .expect("qwen3.8-flash catalog entry")
+                .find(|model| model.id == "qwen4-max")
+                .expect("qwen4-max catalog entry")
                 .max_images,
-            20
+            4
         );
         let first = serde_json::to_value(&models[0]).expect("json");
         let mut keys: Vec<&str> = first
@@ -307,6 +311,39 @@ mod tests {
                 "supportsToolUse"
             ]
         );
+    }
+
+    #[test]
+    fn picker_prefers_bailian_and_keeps_direct_astra_before_openrouter() {
+        let mut registry = ProviderRegistry::new();
+        for (provider, models) in [
+            ("openrouter", vec!["openrouter/anthropic/claude-fable-5.2"]),
+            ("minimax", vec!["MiniMax-M4"]),
+            ("dashscope-token-plan", vec!["custom-plan-id", "qwen4-max"]),
+            ("openai", vec!["gpt-6.3-astra"]),
+        ] {
+            registry.register(
+                provider,
+                Arc::new(StubProvider),
+                models.into_iter().map(String::from).collect(),
+            );
+        }
+        let registry = registry.with_default_model("MiniMax-M4");
+        let ids = effective_models_for(&registry)
+            .into_iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "custom-plan-id",
+                "qwen4-max",
+                "MiniMax-M4",
+                "gpt-6.3-astra",
+                "openrouter/anthropic/claude-fable-5.2"
+            ]
+        );
+        assert_eq!(registry.effective_default_model(), "MiniMax-M4");
     }
 
     #[test]

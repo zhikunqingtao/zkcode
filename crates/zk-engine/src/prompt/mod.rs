@@ -47,8 +47,10 @@
 //! 系统提示；静态段逻辑本身不改。
 
 pub mod dynamic;
+mod engineering;
 mod project_prompt;
 mod watcher;
+pub(crate) mod workspace;
 
 pub use dynamic::{
     CacheScope, DISCOVER_SKILLS_TOOL, DynamicSectionContext, NUMERIC_LENGTH_ANCHORS_FLAG, REGISTRY,

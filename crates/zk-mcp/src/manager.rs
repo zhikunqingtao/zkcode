@@ -29,7 +29,7 @@
 //!   由组合根注入等价配置，授权来源串仍为 `APPLICATION_CONFIG`）；
 //! - MCP Prompt 会在连接建立后由 [`McpClientManager::discover_prompts`] 动态发现，
 //!   并以 [`McpPromptAdapter`] 注册到同一工具入口；断连时随服务器工具一并摘除；
-//! - `SchemaCompressor` 为不做项，适配器直出原始 schema；
+//! - 工具适配器统一规范嵌套参数的类型并精简注解，保留完整的枚举和约束；
 //! - `abortContextLookup()` 无对应物——取消经 `zk_tools::ToolContext::cancel`
 //!   传递（见 `tool_adapter` 模块文档）。
 
@@ -55,7 +55,7 @@ use crate::config::{McpConfigScope, McpConfigurationResolver, McpServerConfig, M
 use crate::connection::{McpConnectionStatus, McpServerConnection};
 use crate::prompt_adapter::McpPromptAdapter;
 use crate::protocol::{
-    METHOD_ROOTS_LIST_CHANGED, ProgressTracker, PromptDefinition, RootsProvider,
+    METHOD_ROOTS_LIST_CHANGED, ProgressTracker, PromptDefinition, RootsProvider, ToolDefinition,
 };
 use crate::security::{
     McpCredentialResolver, default_credential_resolver, resolve_capability_credential,
@@ -63,6 +63,15 @@ use crate::security::{
 };
 use crate::sse::lock;
 use crate::tool_adapter::{MCP_TOOL_NAME_PREFIX, McpToolAdapter, ResultCache};
+
+/// Replacing this snapshot revokes retained adapters, callbacks and queued
+/// prompt discovery even within the same transport generation.
+struct PublishedDirectory {
+    _revocation: tokio_util::sync::DropGuard,
+    tools: Vec<(ToolDefinition, Arc<dyn Tool>)>,
+}
+
+type DirectoryGuard<'a> = MutexGuard<'a, BTreeMap<String, PublishedDirectory>>;
 
 /// 单个服务器的最大重连次数（对照 Java `MAX_RECONNECT_ATTEMPTS = 5`）。
 ///
@@ -140,17 +149,11 @@ pub trait ApprovalPort: Send + Sync {
     fn record_approval(&self, config: &McpServerConfig, source: &str);
 }
 
-/// 工具动态注册端口（对照 Java `ToolRegistry.registerDynamic` /
-/// `unregisterByPrefix`）。
-///
-/// zkcode 既有 `zk_tools::ToolRegistry` 是 `&mut self` 的同步注册表，不含动态
-/// 增删；由 zk-server（Batch 4B）以内部可变容器实现本端口。
+/// 共享与运行时隔离的工具目录都按适配器的服务器身份原子替换。
 pub trait McpToolSink: Send + Sync {
-    /// 注册（或按同名覆盖）一个 MCP 工具适配器。
-    fn register_dynamic(&self, tool: Arc<dyn Tool>);
-
-    /// 按 `mcp__<server>__` 前缀批量注销。
-    fn unregister_by_prefix(&self, prefix: &str);
+    /// Publish one complete adapter set. Reject collisions without overwriting
+    /// other owners. An empty set removes only this server's adapters.
+    fn replace_server_tools(&self, server_id: &str, tools: Vec<Arc<dyn Tool>>) -> bool;
 
     /// Publish the final, policy-filtered directory snapshot for one server.
     /// Registration is intentionally separate so hosts can update execution
@@ -273,7 +276,6 @@ pub struct McpClientManager {
     active_reconnects: Mutex<HashMap<String, ReconnectTask>>,
     consecutive_failures: Mutex<HashMap<String, u32>>,
     last_successful_ping: Mutex<HashMap<String, SystemTime>>,
-    registry_owned_servers: Mutex<HashSet<String>>,
 
     reconnect_permits: Semaphore,
     next_task_id: AtomicU64,
@@ -454,7 +456,6 @@ impl McpClientManagerBuilder {
             active_reconnects: Mutex::new(HashMap::new()),
             consecutive_failures: Mutex::new(HashMap::new()),
             last_successful_ping: Mutex::new(HashMap::new()),
-            registry_owned_servers: Mutex::new(HashSet::new()),
             reconnect_permits: Semaphore::new(RECONNECT_CONCURRENCY),
             next_task_id: AtomicU64::new(0),
             credential_refresh_running: AtomicBool::new(false),
@@ -561,6 +562,9 @@ impl McpClientManager {
     async fn initialize_resolved_configs(self: &Arc<Self>) -> usize {
         let resolved = self.resolver.resolve_all();
         for config in &resolved {
+            if !self.is_service_enabled(&config.name) {
+                continue;
+            }
             if !self.approval.is_trusted(config) {
                 self.approval.record_approval(config, config.scope.as_str());
                 tracing::info!(
@@ -578,7 +582,8 @@ impl McpClientManager {
     /// 服务器，授权来源串为 `APPLICATION_CONFIG`。
     async fn initialize_static_configs(self: &Arc<Self>) {
         for config in self.static_configs.clone() {
-            if self.get_connection(&config.name).is_some() {
+            if !self.is_service_enabled(&config.name) || self.get_connection(&config.name).is_some()
+            {
                 continue;
             }
             if !self.approval.is_trusted(&config) {
@@ -591,6 +596,10 @@ impl McpClientManager {
 
     /// 注册表已启用条目的自动激活（对照 `initializeAll()` 第 3 段）。
     async fn activate_registry_capabilities(self: &Arc<Self>) {
+        self.activate_registry_servers(None).await;
+    }
+
+    async fn activate_registry_servers(self: &Arc<Self>, only: Option<&str>) {
         let Some(registry) = self.registry.clone() else {
             return;
         };
@@ -602,7 +611,9 @@ impl McpClientManager {
         let mut attempted_servers = HashSet::new();
         for capability in &enabled {
             let server_key = capability.extract_server_key();
-            if self.get_connection(&server_key).is_some()
+            if only.is_some_and(|name| name != server_key)
+                || !self.is_service_enabled(&server_key)
+                || self.get_connection(&server_key).is_some()
                 || !attempted_servers.insert(server_key.clone())
             {
                 continue;
@@ -648,6 +659,48 @@ impl McpClientManager {
         );
     }
 
+    /// Republish metadata/policy without opening a new transport. Only the
+    /// registry may replace its own endpoint; a same-name explicit service
+    /// retains its connection. Never start an unrelated or new service on CRUD.
+    pub async fn refresh_registry_server(self: &Arc<Self>, name: &str) {
+        if !self.is_running() {
+            return;
+        }
+        let Some(registry) = &self.registry else {
+            return;
+        };
+        let owner = {
+            let _directory = lock(&self.services.directory);
+            lock(&self.services.registry_configs)
+                .contains(name)
+                .then(|| (self.generation_of(name), self.get_connection(name)))
+        };
+        let Some((generation, connection)) = owner else {
+            self.refresh_service_tools(name);
+            return;
+        };
+        let next = registry
+            .list_enabled()
+            .into_iter()
+            .find(|entry| entry.extract_server_key() == name);
+        if let (Some(current), Some(entry)) = (&connection, &next)
+            && current.config() == &self.build_resolved_config_from_registry(entry)
+        {
+            self.refresh_service_tools(name);
+            return;
+        }
+        if connection.is_some()
+            && !self
+                .remove_server_if_generation(name, Some(generation))
+                .await
+        {
+            return;
+        }
+        if next.is_some() {
+            self.activate_registry_servers(Some(name)).await;
+        }
+    }
+
     /// Rebuild capability-registry connections after the host changes provider
     /// credentials.  Existing connections must be closed first because their
     /// transport owns an immutable Authorization header map.
@@ -660,9 +713,17 @@ impl McpClientManager {
         }
         // Only connections created by enable_from_registry are eligible.  A
         // manually configured server with the same name must never be removed.
-        let server_keys = lock(&self.registry_owned_servers).clone();
-        for server_key in server_keys {
-            let _removed = self.remove_server(&server_key).await;
+        let owners: Vec<_> = {
+            let _directory = lock(&self.services.directory);
+            lock(&self.services.registry_configs)
+                .iter()
+                .filter(|name| self.is_service_enabled(name))
+                .map(|name| (name.clone(), self.generation_of(name)))
+                .collect()
+        };
+        for (name, generation) in owners {
+            self.remove_server_if_generation(&name, Some(generation))
+                .await;
         }
         self.activate_registry_capabilities().await;
     }
@@ -737,12 +798,12 @@ impl McpClientManager {
             task.cancel_forcefully();
         }
         let connections = {
-            let directory = lock(&self.services.directory);
+            let mut directory = lock(&self.services.directory);
             lock(&self.reconnecting_servers).clear();
             let connections = self.list_connections();
             for connection in &connections {
                 connection.set_status(McpConnectionStatus::Disabled);
-                self.clear_tool_directory_locked(&directory, connection.name());
+                self.clear_tool_directory_locked(&mut directory, connection.name());
             }
             connections
         };
@@ -814,11 +875,16 @@ impl McpClientManager {
         from_registry: bool,
         expected: Option<(Option<&Arc<McpServerConnection>>, u64)>,
     ) -> Result<(u64, CancellationToken, Option<Arc<McpServerConnection>>), ManagerError> {
-        let directory = lock(&self.services.directory);
+        let mut directory = lock(&self.services.directory);
         if expected.is_some_and(|(connection, generation)| {
             !self.is_expected_connection(&config.name, connection, generation)
         }) {
             return Err(ManagerError::LifecycleChanged);
+        }
+        if !self.is_service_enabled(&config.name) {
+            // A denied add must not replace the configuration shown in the
+            // manager or supersede the generation that is still closing.
+            return Err(ManagerError::ServiceDisabled(config.name.clone()));
         }
         self.reserve_server_configuration_locked(config)?;
         let generation = self.next_generation(&config.name);
@@ -830,13 +896,11 @@ impl McpClientManager {
                 registry.remove(&config.name);
             }
         }
-        if !self.is_service_enabled(&config.name) {
-            return Err(ManagerError::ServiceDisabled(config.name.clone()));
-        }
         let cancel = self.replace_service_cancellation_locked(&config.name);
         let previous = self.get_connection(&config.name);
-        if previous.is_some() {
-            self.clear_tool_directory_locked(&directory, &config.name);
+        if let Some(previous) = &previous {
+            previous.set_status(McpConnectionStatus::Disabled);
+            self.clear_tool_directory_locked(&mut directory, &config.name);
         }
         Ok((generation, cancel, previous))
     }
@@ -913,12 +977,12 @@ impl McpClientManager {
             .await?;
         self.connect_managed(&config.name, generation, &connection, &cancel)
             .await?;
-        let directory = lock(&self.services.directory);
+        let mut directory = lock(&self.services.directory);
         if !self.is_current_connection(&config.name, &connection, generation) {
             return Err(ManagerError::LifecycleChanged);
         }
         if connection.status() == McpConnectionStatus::Connected {
-            self.register_tools_locked(&directory, &connection);
+            self.register_tools_locked(&mut directory, &connection);
             tracing::info!(server = %config.name, "MCP server connected");
         } else {
             tracing::warn!(
@@ -1018,18 +1082,22 @@ impl McpClientManager {
         &self,
         config: &McpServerConfig,
     ) -> Result<(), ManagerError> {
-        let prefix = tool_prefix(&config.name);
-        let mut configs = lock(&self.services.configs);
-        if configs.keys().any(|name| {
-            if name == &config.name {
+        self.check_server_namespace_locked(&config.name)?;
+        lock(&self.services.configs).insert(config.name.clone(), config.clone());
+        Ok(())
+    }
+
+    fn check_server_namespace_locked(&self, server_id: &str) -> Result<(), ManagerError> {
+        let prefix = tool_prefix(server_id);
+        if lock(&self.services.configs).keys().any(|name| {
+            if name == server_id {
                 return false;
             }
             let other = tool_prefix(name);
             prefix.starts_with(&other) || other.starts_with(&prefix)
         }) {
-            return Err(ManagerError::ToolNamespaceCollision(config.name.clone()));
+            return Err(ManagerError::ToolNamespaceCollision(server_id.to_owned()));
         }
-        configs.insert(config.name.clone(), config.clone());
         Ok(())
     }
 
@@ -1060,15 +1128,35 @@ impl McpClientManager {
 
     /// Disconnect a server while retaining its configuration for refresh, logout or re-enable.
     pub async fn remove_server(&self, name: &str) -> bool {
+        self.remove_server_if_generation(name, None).await
+    }
+
+    // Keep the connection in the map as cleanup owner but make it impossible
+    // for a concurrent capability refresh to publish it again while closing.
+    fn withdraw_server_locked(
+        &self,
+        directory: &mut DirectoryGuard<'_>,
+        name: &str,
+    ) -> (u64, Option<Arc<McpServerConnection>>) {
+        let generation = self.next_generation(name);
+        self.cancel_service_start_locked(name);
+        self.cancel_reconnect_work(name);
+        lock(&self.reconnecting_servers).remove(name);
+        let connection = self.get_connection(name);
+        if let Some(connection) = &connection {
+            connection.set_status(McpConnectionStatus::Disabled);
+        }
+        self.clear_tool_directory_locked(directory, name);
+        (generation, connection)
+    }
+
+    async fn remove_server_if_generation(&self, name: &str, expected: Option<u64>) -> bool {
         let (generation, connection) = {
-            let directory = lock(&self.services.directory);
-            let generation = self.next_generation(name);
-            self.cancel_service_start_locked(name);
-            lock(&self.registry_owned_servers).remove(name);
-            self.cancel_reconnect_work(name);
-            lock(&self.reconnecting_servers).remove(name);
-            self.clear_tool_directory_locked(&directory, name);
-            (generation, self.get_connection(name))
+            let mut directory = lock(&self.services.directory);
+            if expected.is_some_and(|owner| owner != self.generation_of(name)) {
+                return false;
+            }
+            self.withdraw_server_locked(&mut directory, name)
         };
         let Some(connection) = connection else {
             return false;
@@ -1097,9 +1185,7 @@ impl McpClientManager {
     /// Unconfirmed cleanup retains the namespace; concurrent replacement is never deleted.
     pub async fn delete_server(&self, name: &str) -> Result<(), ManagerError> {
         let (generation, connection, runtime_config) = {
-            let directory = lock(&self.services.directory);
-            let generation = self.next_generation(name);
-            self.cancel_service_start_locked(name);
+            let mut directory = lock(&self.services.directory);
             let dynamic_config = lock(&self.services.configs)
                 .get(name)
                 .is_some_and(|config| config.scope == McpConfigScope::Dynamic);
@@ -1107,10 +1193,8 @@ impl McpClientManager {
             let runtime_config = dynamic_config
                 && !from_registry
                 && !self.static_configs.iter().any(|config| config.name == name);
-            lock(&self.registry_owned_servers).remove(name);
-            self.cancel_reconnect_work(name);
-            self.clear_tool_directory_locked(&directory, name);
-            (generation, self.get_connection(name), runtime_config)
+            let (generation, connection) = self.withdraw_server_locked(&mut directory, name);
+            (generation, connection, runtime_config)
         };
         if let Some(connection) = &connection {
             if !connection
@@ -1134,7 +1218,6 @@ impl McpClientManager {
             return Err(ManagerError::LifecycleChanged);
         }
         if let Some(connection) = &connection {
-            lock(&self.reconnecting_servers).remove(name);
             remove_if_same(&self.connections, name, connection);
         }
         if runtime_config {
@@ -1206,83 +1289,29 @@ impl McpClientManager {
         if !self.is_current_connection(name, connection, expected_generation) {
             return Err(ManagerError::LifecycleChanged);
         }
-        if let Some(oauth) = &self.oauth
-            && oauth.has_binding(name).await?
-        {
-            let (config, from_registry) = {
-                let _directory = lock(&self.services.directory);
-                if !self.is_current_connection(name, connection, expected_generation) {
-                    return Err(ManagerError::LifecycleChanged);
-                }
-                let config = lock(&self.services.configs)
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| ManagerError::ServerNotFound(name.to_owned()))?;
-                (config, lock(&self.services.registry_configs).contains(name))
-            };
-            self.add_server_from_owner(
-                config,
-                from_registry,
-                Some((Some(connection), expected_generation)),
-            )
-            .await?;
-            return Ok(());
+        // Keep the current owner live if the OAuth binding store is unavailable.
+        if let Some(oauth) = &self.oauth {
+            oauth.has_binding(name).await?;
         }
-        let (generation, cancel) = {
-            let directory = lock(&self.services.directory);
+        let (config, from_registry) = {
+            let _directory = lock(&self.services.directory);
             if !self.is_current_connection(name, connection, expected_generation) {
                 return Err(ManagerError::LifecycleChanged);
             }
-            let generation = self.next_generation(name);
-            let cancel = self.replace_service_cancellation_locked(name);
-            self.cancel_reconnect_work(name);
-            self.clear_tool_directory_locked(&directory, name);
-            (generation, cancel)
+            let config = lock(&self.services.configs)
+                .get(name)
+                .cloned()
+                .ok_or_else(|| ManagerError::ServerNotFound(name.to_owned()))?;
+            (config, lock(&self.services.registry_configs).contains(name))
         };
-        tracing::info!(server = name, "Restarting MCP server");
-        if !connection
-            .close_if(|| self.owns_connection_cleanup(name, generation, connection))
-            .await
-        {
-            return Err(ManagerError::LifecycleChanged);
-        }
-
-        if !connection.cleanup_confirmed() {
-            return Err(ManagerError::CleanupPending(name.to_owned()));
-        }
-
-        {
-            let _directory = lock(&self.services.directory);
-            if !self.is_current_connection(name, connection, generation) {
-                return Err(ManagerError::LifecycleChanged);
-            }
-            if let Some(oauth) = &self.oauth
-                && let Some(resource) = connection.config().url.as_ref()
-            {
-                connection.set_request_authorizer(oauth.request_authorizer(
-                    name.to_owned(),
-                    resource.clone(),
-                    cancel.clone(),
-                ));
-            }
-        }
-        self.connect_managed(name, generation, connection, &cancel)
-            .await?;
-        let directory = lock(&self.services.directory);
-        if !self.is_current_connection(name, connection, generation) {
-            return Err(ManagerError::LifecycleChanged);
-        }
-        if connection.status() == McpConnectionStatus::Connected {
-            connection.reset_reconnect_attempts();
-            self.register_tools_locked(&directory, connection);
-            tracing::info!(server = name, "MCP server restarted");
-        } else {
-            tracing::warn!(
-                server = name,
-                status = %connection.status(),
-                "MCP server restart did not reach CONNECTED state"
-            );
-        }
+        // Restart must pass through the same approval gate as an initial add.
+        // The replacement path confirms cleanup before starting a fresh transport.
+        self.add_server_from_owner(
+            config,
+            from_registry,
+            Some((Some(connection), expected_generation)),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1297,7 +1326,7 @@ impl McpClientManager {
             format!("Server: {name}"),
             format!("Status: {}", connection.status()),
             format!("Transport: {}", connection.config().transport),
-            format!("Tools: {}", connection.tools().len()),
+            format!("Tools: {}", self.published_tools(&connection).len()),
         ]
     }
 
@@ -1414,8 +1443,9 @@ impl McpClientManager {
 
     // The caller must keep its owner/generation decision and every sink side effect
     // in the same directory critical section. This helper never acquires the lock.
-    fn clear_tool_directory_locked(&self, _directory: &MutexGuard<'_, ()>, server_id: &str) {
-        self.tool_sink.unregister_by_prefix(&tool_prefix(server_id));
+    fn clear_tool_directory_locked(&self, directory: &mut DirectoryGuard<'_>, server_id: &str) {
+        directory.remove(server_id);
+        self.tool_sink.replace_server_tools(server_id, Vec::new());
         self.tool_sink.publish_server_tools(server_id, Vec::new());
     }
 }
@@ -1423,26 +1453,47 @@ impl McpClientManager {
 // ===== 工具与 prompt 发现 =====
 
 impl McpClientManager {
-    /// 包装所有已连接服务器的工具（对照 `discoverAndWrapTools()`）。
+    /// Policy-filtered snapshot shared by REST, WebSocket and command views.
+    /// Stale connections never receive a newer owner's directory.
     #[must_use]
-    pub fn discover_and_wrap_tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
-        self.connected_servers()
-            .iter()
-            .flat_map(|connection| self.wrap_mcp_tools(connection))
+    pub fn published_tools(&self, connection: &Arc<McpServerConnection>) -> Vec<ToolDefinition> {
+        let directory = lock(&self.services.directory);
+        let name = connection.name();
+        if !self.is_current_connection(name, connection, self.generation_of(name))
+            || connection.status() != McpConnectionStatus::Connected
+        {
+            return Vec::new();
+        }
+        directory
+            .get(name)
+            .into_iter()
+            .flat_map(|snapshot| &snapshot.tools)
+            .filter(|(tool, _)| self.is_tool_allowed(name, &tool.name))
+            .map(|(tool, _)| tool.clone())
             .collect()
     }
 
-    /// Discovery and registration share the same service/capability policy.
-    fn wrap_mcp_tools(
-        self: &Arc<Self>,
-        connection: &Arc<McpServerConnection>,
-    ) -> Vec<Arc<dyn Tool>> {
-        connection
-            .tools()
-            .iter()
-            .filter(|tool| self.is_tool_allowed(connection.name(), &tool.name))
-            .map(|tool| self.build_adapter(connection, tool))
-            .collect()
+    /// Exact published model adapters in deterministic external-name order.
+    #[must_use]
+    pub fn discover_and_wrap_tools(&self) -> Vec<Arc<dyn Tool>> {
+        let directory = lock(&self.services.directory);
+        let mut tools = Vec::new();
+        for (name, snapshot) in directory.iter() {
+            if self
+                .get_connection(name)
+                .is_some_and(|connection| connection.status() == McpConnectionStatus::Connected)
+            {
+                tools.extend(
+                    snapshot
+                        .tools
+                        .iter()
+                        .filter(|(tool, _)| self.is_tool_allowed(name, &tool.name))
+                        .map(|(_, adapter)| adapter.clone()),
+                );
+            }
+        }
+        tools.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+        tools
     }
 
     /// 装配单个适配器（注册表覆盖 + 进度端口 + 共享降级缓存）。
@@ -1450,11 +1501,13 @@ impl McpClientManager {
         self: &Arc<Self>,
         connection: &Arc<McpServerConnection>,
         tool: &crate::protocol::ToolDefinition,
+        revoked: CancellationToken,
     ) -> Arc<dyn Tool> {
         let capability = self
             .registry
             .as_ref()
             .and_then(|registry| registry.find_enabled_by_tool_name(connection.name(), &tool.name));
+        let bound_capability = capability.clone();
         let (enhanced_description, timeout_ms) =
             capability.as_ref().map_or((None, 0), |capability| {
                 (capability.description.clone(), capability.timeout_ms)
@@ -1463,6 +1516,8 @@ impl McpClientManager {
         let current_connection = Arc::downgrade(connection);
         let server_name = connection.name().to_owned();
         let original_tool = tool.name.clone();
+        let generation = self.generation_of(&server_name);
+        let transport_generation = connection.current_transport_generation();
         let mut adapter = McpToolAdapter::new(
             build_external_tool_name(connection.name(), &tool.name, capability.as_ref()),
             Some(tool.description.clone()),
@@ -1476,11 +1531,15 @@ impl McpClientManager {
             else {
                 return false;
             };
-            manager.is_current_connection(
-                &server_name,
-                &connection,
-                manager.generation_of(&server_name),
-            ) && manager.is_tool_allowed(&server_name, &original_tool)
+            !revoked.is_cancelled()
+                && manager.is_current_connection(&server_name, &connection, generation)
+                && connection.status() == McpConnectionStatus::Connected
+                && connection.current_transport_generation() == transport_generation
+                && connection.advertises_tool(&original_tool)
+                && manager.is_tool_allowed(&server_name, &original_tool)
+                && manager.registry.as_ref().and_then(|registry| {
+                    registry.find_enabled_by_tool_name(&server_name, &original_tool)
+                }) == bound_capability
         }))
         .with_registry_overrides(enhanced_description, timeout_ms)
         .with_capability_identity(
@@ -1507,139 +1566,132 @@ impl McpClientManager {
     /// `connection → callback → connection` 的 `Arc` 环。
     #[cfg(test)]
     fn register_tools_from_connection(self: &Arc<Self>, connection: &Arc<McpServerConnection>) {
-        let directory = lock(&self.services.directory);
-        self.register_tools_locked(&directory, connection);
+        let mut directory = lock(&self.services.directory);
+        self.register_tools_locked(&mut directory, connection);
     }
 
-    fn tool_namespace_has_collision(
-        self: &Arc<Self>,
-        connection: &Arc<McpServerConnection>,
-    ) -> bool {
-        let candidates = self.wrap_mcp_tools(connection);
-        let mut names = HashSet::new();
-        let mut collision = candidates
-            .iter()
-            .any(|tool| !names.insert(tool.name().to_owned()));
-        for other in self.connected_servers() {
-            if other.name() == connection.name() {
-                continue;
-            }
-            collision |= self
-                .wrap_mcp_tools(&other)
-                .iter()
-                .any(|tool| names.contains(tool.name()));
-        }
-        collision
+    fn reject_directory_locked(
+        &self,
+        directory: &mut DirectoryGuard<'_>,
+        connection: &McpServerConnection,
+    ) {
+        self.clear_tool_directory_locked(directory, connection.name());
+        connection.set_status(McpConnectionStatus::Failed);
+        tracing::error!(
+            server = connection.name(),
+            code = "MCP_TOOL_NAMESPACE_COLLISION",
+            "MCP tool directory rejected"
+        );
     }
 
     fn register_tools_locked(
         self: &Arc<Self>,
-        directory: &MutexGuard<'_, ()>,
+        directory: &mut DirectoryGuard<'_>,
         connection: &Arc<McpServerConnection>,
     ) {
-        if !self.is_current_connection(
-            connection.name(),
-            connection,
-            self.generation_of(connection.name()),
-        ) || connection.status() != McpConnectionStatus::Connected
-        {
+        let name = connection.name();
+        let generation = self.generation_of(name);
+        if !self.is_current_connection(name, connection, generation) {
             return;
         }
-        // Validate the whole final directory before publishing any adapter. Distinct
-        // remote names can normalize (or hash/truncate) to the same model tool name.
-        if self.tool_namespace_has_collision(connection) {
-            self.clear_tool_directory_locked(directory, connection.name());
-            connection.set_status(McpConnectionStatus::Failed);
-            tracing::error!(
-                server = connection.name(),
-                code = "MCP_TOOL_NAMESPACE_COLLISION",
-                "MCP tool directory rejected"
-            );
+        if connection.status() != McpConnectionStatus::Connected {
+            self.clear_tool_directory_locked(directory, name);
             return;
         }
-        let mut published = Vec::new();
-        for tool in connection.tools() {
-            if !self.is_tool_allowed(connection.name(), &tool.name) {
-                tracing::info!(
-                    server = connection.name(),
-                    tool = %tool.name,
-                    "MCP tool blocked by channel permissions"
-                );
-                continue;
-            }
-            self.tool_sink
-                .register_dynamic(self.build_adapter(connection, &tool));
-            published.push(tool);
-        }
-        self.tool_sink
-            .publish_server_tools(connection.name(), published);
-
-        // Prompt discovery performs protocol I/O. Register adapters asynchronously and
-        // reject stale connection generations before touching the shared tool directory.
-        let weak_manager = Arc::downgrade(self);
-        let weak_connection = Arc::downgrade(connection);
-        let generation = self.generation_of(connection.name());
         let transport_generation = connection.current_transport_generation();
-        tokio::spawn(async move {
-            let (Some(manager), Some(connection)) =
-                (weak_manager.upgrade(), weak_connection.upgrade())
-            else {
-                return;
-            };
-            let name = connection.name().to_owned();
-            let prompts = connection.list_prompts().await;
-            let directory = lock(&manager.services.directory);
-            if !manager.is_current_connection(&name, &connection, generation)
-                || transport_generation.is_none_or(|generation| {
-                    !connection.is_transport_generation_current(generation)
-                })
-            {
-                return;
-            }
-            let mut names = manager
-                .connected_servers()
-                .iter()
-                .flat_map(|server| manager.wrap_mcp_tools(server))
-                .map(|tool| tool.name().to_owned())
-                .collect::<HashSet<_>>();
-            for prompt in prompts {
-                let adapter = Arc::new(McpPromptAdapter::new(Arc::clone(&connection), prompt));
-                if !names.insert(adapter.name().to_owned()) {
-                    manager.clear_tool_directory_locked(&directory, &name);
-                    connection.set_status(McpConnectionStatus::Failed);
-                    tracing::error!(server = %name, code = "MCP_TOOL_NAMESPACE_COLLISION", "MCP prompt directory rejected");
-                    return;
-                }
-                manager.tool_sink.register_dynamic(adapter);
-            }
-        });
+        let mut published: Vec<_> = connection
+            .tools()
+            .into_iter()
+            .filter(|tool| self.is_tool_allowed(name, &tool.name))
+            .collect();
+        let revoked = CancellationToken::new();
+        let mut adapters: Vec<_> = published
+            .iter()
+            .map(|tool| self.build_adapter(connection, tool, revoked.clone()))
+            .collect();
+        for (tool, adapter) in published.iter_mut().zip(&adapters) {
+            adapter.description().clone_into(&mut tool.description);
+        }
+        if !self.tool_sink.replace_server_tools(name, adapters.clone()) {
+            self.reject_directory_locked(directory, connection);
+            return;
+        }
+        directory.insert(
+            name.to_owned(),
+            PublishedDirectory {
+                _revocation: revoked.clone().drop_guard(),
+                tools: published
+                    .iter()
+                    .cloned()
+                    .zip(adapters.iter().cloned())
+                    .collect(),
+            },
+        );
+        self.tool_sink.publish_server_tools(name, published);
 
         let weak_manager = Arc::downgrade(self);
         let weak_connection = Arc::downgrade(connection);
+        let callback_revoked = revoked.clone();
         connection.on_tools_changed(Arc::new(move || {
             let (Some(manager), Some(connection)) =
                 (weak_manager.upgrade(), weak_connection.upgrade())
             else {
                 return;
             };
-            let name = connection.name().to_owned();
-            if !manager.is_current_connection(&name, &connection, manager.generation_of(&name)) {
+            let name = connection.name();
+            let mut directory = lock(&manager.services.directory);
+            if callback_revoked.is_cancelled()
+                || !manager.is_current_connection(name, &connection, generation)
+            {
                 return;
             }
-            let directory = lock(&manager.services.directory);
-            if !manager.is_current_connection(&name, &connection, manager.generation_of(&name)) {
-                return;
-            }
-            manager.clear_tool_directory_locked(&directory, &name);
-            manager.register_tools_locked(&directory, &connection);
-            tracing::info!(server = %name, "MCP tools refreshed for server");
+            manager.register_tools_locked(&mut directory, &connection);
         }));
+
+        // Prompt discovery may finish after a newer tools/list in the same
+        // transport session. Only the exact snapshot that started it may append.
+        let Some(transport_generation) = transport_generation else {
+            return;
+        };
+        let weak_manager = Arc::downgrade(self);
+        let weak_connection = Arc::downgrade(connection);
+        tokio::spawn(async move {
+            let (Some(manager), Some(connection)) =
+                (weak_manager.upgrade(), weak_connection.upgrade())
+            else {
+                return;
+            };
+            let name = connection.name();
+            let prompts = connection.list_prompts().await;
+            if prompts.is_empty() {
+                return;
+            }
+            let mut directory = lock(&manager.services.directory);
+            if revoked.is_cancelled()
+                || !manager.is_current_connection(name, &connection, generation)
+                || !connection.is_transport_generation_current(transport_generation)
+            {
+                return;
+            }
+            for prompt in prompts {
+                adapters.push(Arc::new(
+                    McpPromptAdapter::new(Arc::clone(&connection), prompt)
+                        .with_publication(transport_generation, revoked.clone()),
+                ));
+            }
+            if !manager.tool_sink.replace_server_tools(name, adapters) {
+                manager.reject_directory_locked(&mut directory, &connection);
+            }
+        });
     }
 
     /// 工具放行判定（对照 `isToolAllowed`）：频道权限黑名单（空表放行；`"*"`
     /// 屏蔽整服务器）叠加注册表 allowlist——注册表管理的服务器仅放行已启用
     /// 条目，防止远端 `tools/list` 暴露未启用工具。
     fn is_tool_allowed(&self, server_name: &str, tool_name: &str) -> bool {
+        if !crate::profiles::tool_allowed(server_name, tool_name) {
+            return false;
+        }
         if !self.is_service_enabled(server_name) {
             return false;
         }
@@ -1663,10 +1715,17 @@ impl McpClientManager {
             return false;
         }
         self.registry.as_ref().is_none_or(|registry| {
-            !registry.has_definitions_for_server(server_name)
-                || registry
-                    .find_enabled_by_tool_name(server_name, tool_name)
-                    .is_some()
+            let owned = lock(&self.services.registry_configs).contains(server_name);
+            let Some(definition) = registry.find_enabled_by_tool_name(server_name, tool_name)
+            else {
+                // Deleting the last entry cannot turn the old registry connection
+                // into an unrestricted, manually managed server.
+                return !owned && !registry.has_definitions_for_server(server_name);
+            };
+            !owned
+                || self.get_connection(server_name).is_some_and(|connection| {
+                    connection.config() == &self.build_resolved_config_from_registry(&definition)
+                })
         })
     }
 
@@ -1790,7 +1849,7 @@ impl McpClientManager {
                 (generation, transport_generation)
             };
             let healthy = connection.send_health_ping().await;
-            let directory = lock(&self.services.directory);
+            let mut directory = lock(&self.services.directory);
             if !self.is_current_connection(&name, &connection, generation)
                 || !connection.is_transport_generation_current(transport_generation)
             {
@@ -1809,13 +1868,13 @@ impl McpClientManager {
             };
             tracing::warn!(server = %name, failures, "Health ping failed");
             if failures >= HEALTH_PING_FAILURE_THRESHOLD {
-                self.schedule_reconnect_locked(&directory, &name, &connection, generation);
+                self.schedule_reconnect_locked(&mut directory, &name, &connection, generation);
             }
         }
     }
 
     fn check_passive_health(self: &Arc<Self>, connection: &Arc<McpServerConnection>) {
-        let directory = lock(&self.services.directory);
+        let mut directory = lock(&self.services.directory);
         let name = connection.name();
         if !self.is_current_connection(name, connection, self.generation_of(name)) {
             return;
@@ -1825,13 +1884,13 @@ impl McpClientManager {
         if connection.status() == McpConnectionStatus::Connected && !connection.is_alive() {
             tracing::warn!(server = name, "MCP server connection lost");
             connection.set_status(McpConnectionStatus::Failed);
-            self.clear_tool_directory_locked(&directory, name);
+            self.clear_tool_directory_locked(&mut directory, name);
         }
         if connection.status() == McpConnectionStatus::Failed
             && connection.config().transport != McpTransportType::Stdio
         {
             self.schedule_delayed_reconnect_locked(
-                &directory,
+                &mut directory,
                 name,
                 connection,
                 self.generation_of(name),
@@ -1860,7 +1919,7 @@ impl McpClientManager {
     /// `reconnectFailed()`）。
     pub fn reconnect_failed(self: &Arc<Self>) {
         for connection in self.list_connections() {
-            let directory = lock(&self.services.directory);
+            let mut directory = lock(&self.services.directory);
             let generation = self.generation_of(connection.name());
             if !self.is_current_connection(connection.name(), &connection, generation) {
                 continue;
@@ -1876,28 +1935,33 @@ impl McpClientManager {
                 continue;
             }
             let name = connection.name().to_owned();
-            self.schedule_delayed_reconnect_locked(&directory, &name, &connection, generation);
+            self.schedule_delayed_reconnect_locked(&mut directory, &name, &connection, generation);
         }
     }
 
     /// 立即调度一次重连并置 `DEGRADED`（对照 `scheduleReconnect(name)`）。
     pub fn schedule_reconnect(self: &Arc<Self>, connection_name: &str) {
-        let directory = lock(&self.services.directory);
+        let mut directory = lock(&self.services.directory);
         let Some(connection) = self.get_connection(connection_name) else {
             return;
         };
         let generation = self.generation_of(connection_name);
-        self.schedule_reconnect_locked(&directory, connection_name, &connection, generation);
+        self.schedule_reconnect_locked(&mut directory, connection_name, &connection, generation);
     }
 
     fn schedule_reconnect_locked(
         self: &Arc<Self>,
-        directory: &MutexGuard<'_, ()>,
+        directory: &mut DirectoryGuard<'_>,
         connection_name: &str,
         connection: &Arc<McpServerConnection>,
         generation: u64,
     ) {
-        if !self.is_current_connection(connection_name, connection, generation) {
+        if !self.is_current_connection(connection_name, connection, generation)
+            || matches!(
+                connection.status(),
+                McpConnectionStatus::NeedsAuth | McpConnectionStatus::Disabled
+            )
+        {
             return;
         }
         connection.set_status(McpConnectionStatus::Degraded);
@@ -1911,7 +1975,7 @@ impl McpClientManager {
     /// The directory guard keeps the owner check and scheduler replacement atomic.
     fn schedule_delayed_reconnect_locked(
         self: &Arc<Self>,
-        _directory: &MutexGuard<'_, ()>,
+        _directory: &mut DirectoryGuard<'_>,
         server_id: &str,
         connection: &Arc<McpServerConnection>,
         generation: u64,
@@ -1985,16 +2049,16 @@ impl McpClientManager {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(backoff) => {}
             }
-            let directory = lock(&manager.services.directory);
+            let mut directory = lock(&manager.services.directory);
             remove_task_by_id(&manager.scheduled_reconnects, &server_id, task_id);
-            manager.submit_reconnect_locked(&directory, &server_id, &connection, generation);
+            manager.submit_reconnect_locked(&mut directory, &server_id, &connection, generation);
         })
     }
 
     /// 提交重连到并发受限的工作池（对照 `submitReconnect`）。
     fn submit_reconnect_locked(
         self: &Arc<Self>,
-        _directory: &MutexGuard<'_, ()>,
+        _directory: &mut DirectoryGuard<'_>,
         server_id: &str,
         connection: &Arc<McpServerConnection>,
         generation: u64,
@@ -2157,18 +2221,19 @@ impl McpClientManager {
         connection: &Arc<McpServerConnection>,
         generation: u64,
     ) {
-        let directory = lock(&self.services.directory);
+        let mut directory = lock(&self.services.directory);
         if !self.is_current_connection(server_id, connection, generation) {
             return;
         }
         if connection.status() == McpConnectionStatus::Connected {
-            connection.reset_reconnect_attempts();
-            // A reconnect is a complete directory replacement.  Tools and
-            // prompts removed by the new server session must not survive.
-            self.clear_tool_directory_locked(&directory, server_id);
-            self.register_tools_locked(&directory, connection);
-            tracing::info!(server = server_id, "MCP server reconnected successfully");
-            self.broadcast_health_status(server_id, McpConnectionStatus::Connected);
+            self.register_tools_locked(&mut directory, connection);
+            if connection.status() == McpConnectionStatus::Connected {
+                connection.reset_reconnect_attempts();
+                tracing::info!(server = server_id, "MCP server reconnected successfully");
+            } else {
+                connection.increment_reconnect_attempts();
+            }
+            self.broadcast_health_status(server_id, connection.status());
         } else {
             connection.increment_reconnect_attempts();
             tracing::debug!(
@@ -2199,11 +2264,23 @@ impl McpClientManager {
         self: &Arc<Self>,
         definition: &McpCapabilityDefinition,
     ) -> Result<Arc<McpServerConnection>, ManagerError> {
-        if !self.is_service_enabled(&definition.extract_server_key()) {
-            return Err(ManagerError::ServiceDisabled(
-                definition.extract_server_key(),
-            ));
-        }
+        self.require_running()?;
+        let name = definition.extract_server_key();
+        let (owner, generation) = {
+            let _directory = lock(&self.services.directory);
+            if !self.is_service_enabled(&name) {
+                return Err(ManagerError::ServiceDisabled(name));
+            }
+            self.check_server_namespace_locked(&name)?;
+            if !lock(&self.services.registry_configs).contains(&name)
+                && lock(&self.services.configs).contains_key(&name)
+            {
+                // An explicit configuration owns this name even while its
+                // transport is offline or being replaced.
+                return Err(ManagerError::ToolNamespaceCollision(name));
+            }
+            (self.get_connection(&name), self.generation_of(&name))
+        };
         validate_capability_destination(definition)
             .await
             .map_err(|error| ManagerError::UnsafeCapabilityEndpoint(error.to_string()))?;
@@ -2213,14 +2290,23 @@ impl McpClientManager {
             server = %config.name,
             "Enabling MCP capability"
         );
-        if !self.approval.is_trusted(&config) {
-            self.approval.record_approval(&config, "REGISTRY");
-            tracing::info!(capability = %definition.id, "Auto-trusted registry capability");
+        {
+            let _directory = lock(&self.services.directory);
+            if !self.is_expected_connection(&name, owner.as_ref(), generation)
+                || self.registry.as_ref().is_some_and(|registry| {
+                    registry.find_by_id(&definition.id).as_ref() != Some(definition)
+                })
+            {
+                return Err(ManagerError::LifecycleChanged);
+            }
+            self.check_server_namespace_locked(&name)?;
+            if !self.approval.is_trusted(&config) {
+                self.approval.record_approval(&config, "REGISTRY");
+                tracing::info!(capability = %definition.id, "Auto-trusted registry capability");
+            }
         }
-        let server_name = config.name.clone();
-        let connection = self.add_server_from(config, true).await?;
-        lock(&self.registry_owned_servers).insert(server_name);
-        Ok(connection)
+        self.add_server_from_owner(config, true, Some((owner.as_ref(), generation)))
+            .await
     }
 
     /// 由注册表条目构建服务器配置（对照 `buildConfigFromRegistry`；传输类型取
@@ -2454,6 +2540,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_defaults_limit_activation_not_the_bundled_tool_catalog() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../configuration/mcp/mcp_capability_registry.json");
+        let registry = Arc::new(McpCapabilityRegistry::new(path));
+        registry.load();
+        let manager = builder(&RecordingApproval::shared(), &RecordingSink::shared())
+            .registry(registry.clone())
+            .credential_resolver(Arc::new(|_: &str| None))
+            .build();
+        let definitions = registry.list_enabled();
+        let names: HashSet<_> = definitions
+            .iter()
+            .map(McpCapabilityDefinition::extract_server_key)
+            .collect();
+        assert_eq!(definitions.len(), 83);
+        assert_eq!(names.len(), 17);
+        let services = manager.list_services().await.unwrap();
+        let bundled: Vec<_> = services
+            .iter()
+            .filter(|view| names.contains(&view.name))
+            .collect();
+        assert_eq!(bundled.len(), 17);
+        let active: HashSet<_> = bundled
+            .iter()
+            .filter(|view| view.enabled)
+            .map(|view| view.name.as_str())
+            .collect();
+        assert_eq!(
+            active,
+            HashSet::from(["zhipu-websearch", "amap-maps", "QwenImage", "WanVideo"])
+        );
+        assert!(
+            bundled
+                .iter()
+                .filter(|view| !view.enabled)
+                .all(|view| view.status == "disabled" && view.tool_count == 0)
+        );
+        for name in ["github", "context7", "alibaba-cloud-ops"] {
+            assert!(!manager.is_service_enabled(name), "{name}");
+        }
+        for name in ["github-team", "other", "market-custom"] {
+            assert!(manager.is_service_enabled(name), "{name}");
+        }
+        assert_eq!(registry.enabled_count(), 83);
+    }
+
+    #[tokio::test]
+    async fn service_default_denial_precedes_credential_lookup_probe_and_refresh() {
+        let path =
+            std::env::temp_dir().join(format!("zk-service-defaults-{}.json", uuid::Uuid::new_v4()));
+        let registry = Arc::new(McpCapabilityRegistry::new(path.clone()));
+        let mut definition = McpCapabilityDefinition::new("paper");
+        definition.server_key = Some("arxiv_paper".into());
+        definition.url = Some("https://invalid.invalid/api".into());
+        definition.api_key_config = Some(crate::security::DASHSCOPE_API_KEY_CONFIG.into());
+        definition.enabled = true;
+        registry.add_capability(definition.clone()).unwrap();
+        registry.save();
+        let approval = RecordingApproval::shared();
+        let manager = builder(&approval, &RecordingSink::shared())
+            .registry(registry)
+            .credential_resolver(Arc::new(|_: &str| panic!("inactive credential lookup")))
+            .build();
+        running(&manager);
+        manager.activate_registry_capabilities().await;
+        manager.refresh_registry_credentials().await;
+        assert!(
+            manager
+                .list_services()
+                .await
+                .unwrap()
+                .iter()
+                .any(|view| view.name == "arxiv_paper" && !view.enabled)
+        );
+        assert!(matches!(
+            manager.probe_registry_service(&definition).await,
+            Err(ManagerError::ServiceDisabled(_))
+        ));
+        assert!(matches!(
+            manager.enable_from_registry(&definition).await,
+            Err(ManagerError::ServiceDisabled(_))
+        ));
+        assert!(approval.sources_for("arxiv_paper").is_empty());
+        assert_eq!(manager.connection_count(), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_profile_is_visible_without_starting_and_wins_on_explicit_enable() {
+        let approval = RecordingApproval::shared();
+        let mut profile = config_with("github", McpTransportType::Sdk, McpConfigScope::User);
+        profile
+            .env
+            .insert("TOKEN".into(), "private-placeholder".into());
+        let manager = builder(&approval, &RecordingSink::shared())
+            .resolver(McpConfigurationResolver::new(None).with_host_profiles(vec![profile.clone()]))
+            .static_configs(vec![config_with(
+                "github",
+                McpTransportType::Sdk,
+                McpConfigScope::Project,
+            )])
+            .build();
+        running(&manager);
+        let views = manager.list_services().await.unwrap();
+        let view = views.iter().find(|v| v.name == "github").unwrap();
+        assert_eq!(view.scope, "USER");
+        assert!(!view.enabled);
+        assert!(
+            !serde_json::to_string(view)
+                .unwrap()
+                .contains("private-placeholder")
+        );
+        assert!(!manager.is_tool_allowed("github", "get_me"));
+        assert!(approval.sources_for("github").is_empty());
+        assert!(manager.get_connection("github").is_none());
+        manager.set_service_enabled("github", true).await.unwrap();
+        assert_eq!(manager.get_connection("github").unwrap().config(), &profile);
+        assert_eq!(approval.sources_for("github"), ["USER"]);
+        assert!(manager.is_tool_allowed("github", "get_me"));
+        assert!(!manager.is_tool_allowed("github", "unlisted"));
+        manager.set_service_enabled("github", false).await.unwrap();
+        assert!(!manager.is_tool_allowed("github", "get_me"));
+    }
+
+    #[tokio::test]
+    async fn service_opt_in_is_explicit_persistent_and_inherited_but_not_overridable() {
+        let approval = RecordingApproval::shared();
+        let sink = RecordingSink::shared();
+        let store = Arc::new(MemoryPreferences::default());
+        let config = config_with("context7", McpTransportType::Sdk, McpConfigScope::User);
+        let build = || {
+            builder(&approval, &sink)
+                .service_preferences(store.clone())
+                .static_configs(vec![config.clone()])
+                .build()
+        };
+        let parent = build();
+        running(&parent);
+        parent.load_service_preferences().await.unwrap();
+        parent.initialize_static_configs().await;
+        assert!(approval.sources_for("context7").is_empty());
+        assert!(parent.get_connection("context7").is_none());
+        assert!(
+            parent
+                .list_services()
+                .await
+                .unwrap()
+                .iter()
+                .any(|v| v.name == "context7" && !v.enabled)
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let child = builder(&approval, &RecordingSink::shared())
+            .run_scope(
+                zk_tools::ToolContext::new(CancellationToken::new(), tx),
+                &parent,
+            )
+            .build();
+        running(&child);
+        assert!(!child.is_service_enabled("context7"));
+        let mut replacement = config.clone();
+        replacement.args.push("unapproved".into());
+        assert!(matches!(
+            parent.add_server(replacement).await,
+            Err(ManagerError::ServiceDisabled(_))
+        ));
+        let enabled = parent.set_service_enabled("context7", true).await.unwrap();
+        assert!(enabled.enabled);
+        assert_eq!(parent.get_connection("context7").unwrap().config(), &config);
+        assert_eq!(approval.sources_for("context7"), ["APPLICATION_CONFIG"]);
+        assert_eq!(
+            *lock(&store.values),
+            BTreeMap::from([("context7".into(), true)])
+        );
+        assert!(child.is_service_enabled("context7"));
+        let recovered = build();
+        assert!(!recovered.is_service_enabled("context7"));
+        recovered.load_service_preferences().await.unwrap();
+        assert!(recovered.is_service_enabled("context7"));
+        parent.set_service_enabled("context7", false).await.unwrap();
+        lock(&child.services.preferences).insert("context7".into(), true);
+        assert!(!child.is_service_enabled("context7"));
+        assert!(matches!(
+            child.add_server(config).await,
+            Err(ManagerError::ServiceDisabled(_))
+        ));
+        assert!(child.get_connection("context7").is_none());
+    }
+
+    #[tokio::test]
     async fn service_switch_persists_across_managers_and_rejects_all_reactivation_paths() {
         let store = Arc::new(MemoryPreferences::default());
         let approval = RecordingApproval::shared();
@@ -2467,8 +2742,8 @@ mod tests {
         manager.load_service_preferences().await.unwrap();
         let connection = add_trusted(&manager, &approval, config.clone()).await;
         connection.set_tools(vec![tool_def("echo")]);
-        let stale = manager.discover_and_wrap_tools().remove(0);
         manager.register_tools_from_connection(&connection);
+        let stale = manager.discover_and_wrap_tools().remove(0);
         let view = manager.set_service_enabled("srv", false).await.unwrap();
         assert!(!view.enabled);
         assert_eq!(view.status, "disabled");
@@ -2624,7 +2899,7 @@ mod tests {
         ));
         restarting.await.unwrap();
         assert!(manager.is_service_enabled("srv"));
-        assert!(Arc::ptr_eq(
+        assert!(!Arc::ptr_eq(
             &manager.get_connection("srv").unwrap(),
             &connection
         ));
@@ -2656,6 +2931,7 @@ mod tests {
         )
         .await;
         connection.set_tools(vec![tool_def("first"), tool_def("second")]);
+        manager.register_tools_from_connection(&connection);
         let retained = manager.discover_and_wrap_tools().remove(0);
         registry.toggle_enabled("first", false).unwrap();
         manager.refresh_service_tools("srv");
@@ -2676,6 +2952,106 @@ mod tests {
         manager.set_service_enabled("srv", true).await.unwrap();
         assert!(!registry.find_by_id("first").unwrap().enabled);
         assert!(registry.find_by_id("second").unwrap().enabled);
+        registry.save();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_change_revokes_retained_policy_and_republishes_timeout_without_reconnect() {
+        let path = std::env::temp_dir().join(format!("zk-mcp-{}.json", uuid::Uuid::new_v4()));
+        let registry = Arc::new(McpCapabilityRegistry::new(path.clone()));
+        let mut definition = McpCapabilityDefinition::new("first");
+        definition.server_key = Some("srv".into());
+        definition.tool_name = Some("first".into());
+        definition.enabled = true;
+        definition.child_agent_access = Some(zk_tools::ChildToolAccess::ReadOnly);
+        registry.add_capability(definition.clone()).unwrap();
+        let approval = RecordingApproval::shared();
+        let sink = RecordingSink::shared();
+        let manager = builder(&approval, &sink).registry(registry.clone()).build();
+        running(&manager);
+        let connection = add_trusted(
+            &manager,
+            &approval,
+            config_with("srv", McpTransportType::Sdk, McpConfigScope::User),
+        )
+        .await;
+        let timeout = Arc::new(Mutex::new(None));
+        connection.set_transport_for_test(Arc::new(StubTransport {
+            connected: true,
+            observed_call_timeout: Some(timeout.clone()),
+            ..StubTransport::default()
+        }));
+        connection.set_tools(vec![tool_def("first")]);
+        manager.register_tools_from_connection(&connection);
+        let retained = manager.discover_and_wrap_tools().remove(0);
+        let generation = retained.connection_generation().unwrap();
+        assert_eq!(retained.child_access(), zk_tools::ChildToolAccess::ReadOnly);
+        assert!(retained.is_connection_generation_current(generation));
+
+        definition.description = Some("fresh description".into());
+        definition.timeout_ms = 7_000;
+        definition.child_agent_access = None;
+        registry.update_capability("first", definition).unwrap();
+        assert!(!retained.is_connection_generation_current(generation));
+        manager.refresh_registry_server("srv").await;
+        let current = manager.discover_and_wrap_tools().remove(0);
+        assert_eq!(current.child_access(), zk_tools::ChildToolAccess::Denied);
+        assert!(current.is_connection_generation_current(generation));
+        assert_eq!(current.description(), "fresh description");
+        assert_eq!(
+            manager.published_tools(&connection)[0].description,
+            "fresh description"
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let context = || zk_tools::ToolContext::new(CancellationToken::new(), tx.clone());
+        assert!(retained.execute(json!({}), context()).await.is_error);
+        assert_eq!(*lock(&timeout), None);
+        assert!(!current.execute(json!({}), context()).await.is_error);
+        assert_eq!(*lock(&timeout), Some(Duration::from_secs(7)));
+
+        assert!(registry.delete_capability("first"));
+        manager.refresh_registry_server("srv").await;
+        assert!(!current.is_connection_generation_current(generation));
+        assert!(Arc::ptr_eq(
+            &manager.get_connection("srv").unwrap(),
+            &connection
+        ));
+        registry.save();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_endpoint_change_retires_old_transport_before_validating_replacement() {
+        let path = std::env::temp_dir().join(format!("zk-mcp-{}.json", uuid::Uuid::new_v4()));
+        let registry = Arc::new(McpCapabilityRegistry::new(path.clone()));
+        let mut definition = McpCapabilityDefinition::new("first");
+        definition.server_key = Some("srv".into());
+        definition.tool_name = Some("first".into());
+        definition.enabled = true;
+        definition.transport_type = Some(McpTransportType::Sdk);
+        registry.add_capability(definition.clone()).unwrap();
+        let approval = RecordingApproval::shared();
+        let sink = RecordingSink::shared();
+        let manager = builder(&approval, &sink).registry(registry.clone()).build();
+        running(&manager);
+        let connection = add_trusted(
+            &manager,
+            &approval,
+            McpClientManager::build_config_from_registry(&definition),
+        )
+        .await;
+        lock(&manager.services.registry_configs).insert("srv".to_owned());
+        connection.set_tools(vec![tool_def("first")]);
+        manager.register_tools_from_connection(&connection);
+        assert_eq!(manager.discover_and_wrap_tools().len(), 1);
+        definition.transport_type = Some(McpTransportType::Sse);
+        definition.url = Some("http://127.0.0.1:1/srv/sse".into());
+        registry.update_capability("first", definition).unwrap();
+        assert!(manager.discover_and_wrap_tools().is_empty());
+        manager.refresh_registry_server("srv").await;
+        assert!(manager.get_connection("srv").is_none());
+        assert!(manager.discover_and_wrap_tools().is_empty());
         registry.save();
         std::fs::remove_file(path).unwrap();
     }
@@ -2717,6 +3093,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingSink {
+        directory: zk_tools::ToolRegistry,
         registered: Mutex<Vec<String>>,
         unregistered: Mutex<Vec<String>>,
         published: Mutex<Vec<(String, Vec<String>)>>,
@@ -2741,12 +3118,18 @@ mod tests {
     }
 
     impl McpToolSink for RecordingSink {
-        fn register_dynamic(&self, tool: Arc<dyn Tool>) {
-            lock(&self.registered).push(tool.name().to_owned());
-        }
-
-        fn unregister_by_prefix(&self, prefix: &str) {
-            lock(&self.unregistered).push(prefix.to_owned());
+        fn replace_server_tools(&self, server_id: &str, tools: Vec<Arc<dyn Tool>>) -> bool {
+            if !self
+                .directory
+                .replace_mcp_server_tools(server_id, tools.clone())
+            {
+                return false;
+            }
+            if tools.is_empty() {
+                lock(&self.unregistered).push(server_id.to_owned());
+            }
+            lock(&self.registered).extend(tools.iter().map(|tool| tool.name().to_owned()));
+            true
         }
 
         fn publish_server_tools(&self, server_id: &str, tools: Vec<ToolDefinition>) {
@@ -2786,6 +3169,7 @@ mod tests {
         connected: bool,
         ping: bool,
         ping_gate: Option<Arc<Semaphore>>,
+        observed_call_timeout: Option<Arc<Mutex<Option<Duration>>>>,
         prompt_name: Option<&'static str>,
         prompt_observed: Option<Arc<tokio::sync::Notify>>,
         cleanup: Option<Arc<AtomicBool>>,
@@ -2806,9 +3190,15 @@ mod tests {
             _request_id: RequestId,
             method: &'a str,
             _params: Option<Value>,
-            _timeout: Duration,
+            timeout: Duration,
         ) -> BoxFuture<'a, Result<Option<Value>, McpProtocolError>> {
             Box::pin(async move {
+                if method == "tools/call"
+                    && let Some(observed) = &self.observed_call_timeout
+                {
+                    *lock(observed) = Some(timeout);
+                    return Ok(Some(json!({"content": [{"type":"text","text":"ok"}]})));
+                }
                 if method == "prompts/list"
                     && let Some(name) = self.prompt_name
                 {
@@ -3152,7 +3542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_old_cleanup_does_not_close_a_newer_restart_of_the_same_connection() {
+    async fn managed_old_cleanup_does_not_close_a_newer_restart() {
         let approval = RecordingApproval::shared();
         let sink = RecordingSink::shared();
         let manager = builder(&approval, &sink).build();
@@ -3167,20 +3557,18 @@ mod tests {
             .unwrap();
         let old_generation = manager.generation_of("srv");
         manager.restart_server("srv").await.unwrap();
-        connection.set_transport_for_test(Arc::new(StubTransport {
-            connected: true,
-            ..StubTransport::default()
-        }));
-        connection.set_status(McpConnectionStatus::Connected);
+        let replacement = manager.get_connection("srv").unwrap();
+        assert!(!Arc::ptr_eq(&replacement, &connection));
+        publish_connected_fixture(&manager, &replacement);
         manager
             .close_owned_connection("srv", old_generation, &connection)
             .await;
         assert!(Arc::ptr_eq(
             &manager.get_connection("srv").unwrap(),
-            &connection
+            &replacement
         ));
-        assert_eq!(connection.status(), McpConnectionStatus::Connected);
-        assert!(connection.is_alive());
+        assert_eq!(replacement.status(), McpConnectionStatus::Connected);
+        assert!(replacement.is_alive());
     }
 
     #[tokio::test]
@@ -3194,7 +3582,6 @@ mod tests {
         running(&manager);
         let config = config_with("registry", McpTransportType::Sdk, McpConfigScope::Dynamic);
         manager.add_server_from(config.clone(), true).await.unwrap();
-        lock(&manager.registry_owned_servers).insert("registry".into());
         let old_cancel = lock(&manager.services.cancellations)
             .get("registry")
             .unwrap()
@@ -3442,7 +3829,7 @@ mod tests {
         .await;
 
         assert!(manager.remove_server("srv").await);
-        assert_eq!(sink.unregistered(), vec!["mcp__srv__".to_owned()]);
+        assert_eq!(sink.unregistered(), vec!["srv".to_owned()]);
         assert_eq!(connection.status(), McpConnectionStatus::Disabled);
         assert_eq!(manager.connection_count(), 0);
         assert!(!manager.remove_server("srv").await);
@@ -3461,6 +3848,7 @@ mod tests {
         )
         .await;
         connection.set_tools(vec![tool_def("alpha")]);
+        manager.register_tools_from_connection(&connection);
 
         assert_eq!(
             manager.server_logs("srv", 100),
@@ -3502,14 +3890,105 @@ mod tests {
             .await
             .expect("建连");
         manager.restart_server("srv").await.expect("重启应成功");
-        assert_eq!(sink.unregistered(), vec!["mcp__srv__".to_owned()]);
+        assert_eq!(sink.unregistered(), vec!["srv".to_owned()]);
         assert_eq!(
             manager.get_connection("srv").map(|c| c.status()),
-            Some(McpConnectionStatus::Failed)
+            Some(McpConnectionStatus::NeedsAuth)
         );
     }
 
     // ===== 工具注册 =====
+
+    #[tokio::test]
+    async fn cleanup_uses_exact_owner_for_normalized_and_truncated_names() {
+        let approval = RecordingApproval::shared();
+        let sink = RecordingSink::shared();
+        let manager = builder(&approval, &sink).build();
+        running(&manager);
+        let long = "x".repeat(70);
+        for server in ["a.b", &long] {
+            let connection = add_trusted(
+                &manager,
+                &approval,
+                config_with(server, McpTransportType::Sdk, McpConfigScope::Dynamic),
+            )
+            .await;
+            connection.set_tools(vec![tool_def("echo")]);
+            manager.register_tools_from_connection(&connection);
+        }
+        let normalized = "mcp__a_b__echo";
+        let truncated = build_external_tool_name(&long, "echo", None);
+        assert!(!truncated.starts_with(&tool_prefix(&long)));
+        let binding = sink.directory.resolve(&truncated).unwrap();
+        // Disconnecting an unknown name with the same sanitized prefix must
+        // leave the live server alone.
+        assert!(!manager.remove_server("a_b").await);
+        assert!(sink.directory.get(normalized).is_some());
+        assert!(manager.remove_server(&long).await);
+        assert!(sink.directory.get(&truncated).is_none());
+        assert!(binding.revocation_token().is_cancelled());
+        assert!(sink.directory.get(normalized).is_some());
+        assert!(manager.remove_server("a.b").await);
+        assert!(sink.directory.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacement_and_refresh_do_not_adopt_previous_adapters() {
+        let approval = RecordingApproval::shared();
+        let sink = RecordingSink::shared();
+        let manager = builder(&approval, &sink).build();
+        running(&manager);
+        let config = config_with("srv", McpTransportType::Sdk, McpConfigScope::Dynamic);
+        let connection = add_trusted(&manager, &approval, config.clone()).await;
+        publish_connected_fixture(&manager, &connection);
+        let binding = sink.directory.resolve("mcp__srv__new").unwrap();
+        let generation = sink.directory.generation();
+        connection.set_tools(vec![tool_def("zeta"), tool_def("alpha")]);
+        connection.notify_tools_changed();
+        assert_eq!(sink.directory.generation(), generation + 1);
+        assert!(binding.revocation_token().is_cancelled());
+        assert!(sink.directory.get("mcp__srv__new").is_none());
+        let tools = manager.discover_and_wrap_tools();
+        assert_eq!(
+            tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
+            ["mcp__srv__alpha", "mcp__srv__zeta"]
+        );
+        assert!(Arc::ptr_eq(
+            &tools[0],
+            &sink.directory.get(tools[0].name()).unwrap()
+        ));
+        lock(&approval.trusted).clear();
+        let pending = manager.add_server(config).await.unwrap();
+        assert_eq!(pending.status(), McpConnectionStatus::NeedsAuth);
+        assert!(manager.published_tools(&connection).is_empty());
+        assert!(manager.discover_and_wrap_tools().is_empty());
+        assert!(sink.directory.is_empty());
+        manager.restart_server("srv").await.unwrap();
+        assert_eq!(
+            manager.get_connection("srv").unwrap().status(),
+            McpConnectionStatus::NeedsAuth
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_registry_refresh_does_not_remove_later_manual_replacement() {
+        let approval = RecordingApproval::shared();
+        let sink = RecordingSink::shared();
+        let manager = builder(&approval, &sink).build();
+        running(&manager);
+        let config = config_with("same", McpTransportType::Sdk, McpConfigScope::Dynamic);
+        manager.add_server_from(config.clone(), true).await.unwrap();
+        let old = manager.generation_of("same");
+        let manual = manager.add_server(config).await.unwrap();
+        publish_connected_fixture(&manager, &manual);
+        assert!(!manager.remove_server_if_generation("same", Some(old)).await);
+        assert!(Arc::ptr_eq(
+            &manager.get_connection("same").unwrap(),
+            &manual
+        ));
+        assert!(!lock(&manager.services.registry_configs).contains("same"));
+        assert!(sink.directory.get("mcp__same__new").is_some());
+    }
 
     #[tokio::test]
     async fn colliding_final_tool_names_publish_no_ambiguous_adapter() {
@@ -3549,6 +4028,10 @@ mod tests {
         connection.set_tools(vec![tool_def("allowed"), tool_def("blocked")]);
 
         manager.register_tools_from_connection(&connection);
+        assert_eq!(
+            manager.published_tools(&connection),
+            vec![tool_def("allowed")]
+        );
         assert_eq!(sink.registered(), vec!["mcp__srv__allowed".to_owned()]);
         assert_eq!(
             sink.published().last(),
@@ -3574,7 +4057,8 @@ mod tests {
         connection.set_tools(vec![tool_def("first"), tool_def("second")]);
         connection.notify_tools_changed();
 
-        assert_eq!(sink.unregistered(), vec!["mcp__srv__".to_owned()]);
+        assert!(sink.unregistered().is_empty());
+        assert!(sink.published().iter().all(|(_, tools)| !tools.is_empty()));
         assert_eq!(
             sink.registered(),
             vec![
@@ -3636,9 +4120,7 @@ mod tests {
             "a tool absent from the new session must not be re-registered"
         );
         assert!(
-            sink.unregistered()
-                .iter()
-                .any(|prefix| prefix == "mcp__srv__"),
+            sink.unregistered().iter().any(|owner| owner == "srv"),
             "reconnect must replace, not merge, the dynamic directory"
         );
     }
@@ -3656,6 +4138,7 @@ mod tests {
         )
         .await;
         live.set_tools(vec![tool_def("alpha")]);
+        manager.register_tools_from_connection(&live);
         let dead = add_trusted(
             &manager,
             &approval,
@@ -3663,6 +4146,7 @@ mod tests {
         )
         .await;
         dead.set_tools(vec![tool_def("beta")]);
+        manager.register_tools_from_connection(&dead);
         dead.set_status(McpConnectionStatus::Failed);
 
         let names: Vec<String> = manager
@@ -3699,6 +4183,7 @@ mod tests {
         )
         .await;
         connection.set_tools(vec![tool_def("alpha")]);
+        manager.register_tools_from_connection(&connection);
 
         let tools = manager.discover_and_wrap_tools();
         assert_eq!(tools.len(), 1);
@@ -3707,6 +4192,63 @@ mod tests {
     }
 
     // ===== 健康检查 =====
+
+    #[tokio::test]
+    async fn same_transport_refresh_revokes_queued_prompts_and_retained_adapters() {
+        let approval = RecordingApproval::shared();
+        let sink = RecordingSink::shared();
+        let manager = builder(&approval, &sink).build();
+        running(&manager);
+        let connection = add_trusted(
+            &manager,
+            &approval,
+            config_with("srv", McpTransportType::Sdk, McpConfigScope::Dynamic),
+        )
+        .await;
+        connection.set_transport_for_test(Arc::new(StubTransport {
+            connected: true,
+            prompt_name: Some("help"),
+            ..StubTransport::default()
+        }));
+        let generation = connection.current_transport_generation().unwrap();
+        connection.set_tools(vec![tool_def("first")]);
+        manager.register_tools_from_connection(&connection);
+        // Both prompt discovery tasks are still queued on this thread.
+        connection.set_tools(vec![tool_def("second")]);
+        connection.notify_tools_changed();
+        let second = sink.directory.get("mcp__srv__second").unwrap();
+        let prompt = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                tokio::task::yield_now().await;
+                if let Some(prompt) = sink.directory.get("mcp__srv__prompt__help") {
+                    break prompt;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sink.registered(),
+            [
+                "mcp__srv__first",
+                "mcp__srv__second",
+                "mcp__srv__second",
+                "mcp__srv__prompt__help"
+            ]
+        );
+        assert!(second.is_connection_generation_current(generation));
+        assert!(prompt.is_connection_generation_current(generation));
+        // Same names and transport, new schema publication. Old bindings expire.
+        connection.notify_tools_changed();
+        assert!(!second.is_connection_generation_current(generation));
+        assert!(!prompt.is_connection_generation_current(generation));
+        assert!(
+            sink.directory
+                .get("mcp__srv__second")
+                .unwrap()
+                .is_connection_generation_current(generation)
+        );
+    }
 
     #[tokio::test]
     async fn directory_owner_queued_prompt_keeps_creation_generation() {
@@ -3732,7 +4274,7 @@ mod tests {
             // Reserve a same-Arc restart before the queued prompt task first runs.
             // The old transport can remain usable while close waits for lifecycle.
             {
-                let directory = lock(&manager.services.directory);
+                let mut directory = lock(&manager.services.directory);
                 if change_manager_generation {
                     manager.next_generation("srv");
                 } else {
@@ -3743,7 +4285,7 @@ mod tests {
                         ..StubTransport::default()
                     }));
                 }
-                manager.clear_tool_directory_locked(&directory, "srv");
+                manager.clear_tool_directory_locked(&mut directory, "srv");
             }
             let registered = sink.registered();
             tokio::time::timeout(Duration::from_secs(3), observed.notified())
@@ -3775,10 +4317,8 @@ mod tests {
             release: (Mutex<bool>, std::sync::Condvar),
         }
         impl McpToolSink for GateSink {
-            fn register_dynamic(&self, tool: Arc<dyn Tool>) {
-                lock(&self.live).insert(tool.name().to_owned());
-            }
-            fn unregister_by_prefix(&self, prefix: &str) {
+            fn replace_server_tools(&self, server_id: &str, tools: Vec<Arc<dyn Tool>>) -> bool {
+                assert_eq!(server_id, "srv");
                 if self.armed.swap(false, Ordering::AcqRel) {
                     self.reached.notify_one();
                     let released = lock(&self.release.0);
@@ -3788,7 +4328,8 @@ mod tests {
                         .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
                         .unwrap();
                 }
-                lock(&self.live).retain(|name| !name.starts_with(prefix));
+                *lock(&self.live) = tools.iter().map(|tool| tool.name().to_owned()).collect();
+                true
             }
             fn publish_server_tools(&self, _: &str, tools: Vec<ToolDefinition>) {
                 lock(&self.published).push(tools.into_iter().map(|tool| tool.name).collect());
@@ -3873,7 +4414,7 @@ mod tests {
 
     #[tokio::test]
     async fn directory_owner_stale_schedule_and_completion_keep_new_directory() {
-        for reuse_connection in [false, true] {
+        for restart in [false, true] {
             let approval = RecordingApproval::shared();
             let sink = RecordingSink::shared();
             let manager = builder(&approval, &sink).build();
@@ -3882,9 +4423,9 @@ mod tests {
             let original = add_trusted(&manager, &approval, config.clone()).await;
             let generation = manager.generation_of("srv");
             let old_config = config.clone();
-            let replacement = if reuse_connection {
+            let replacement = if restart {
                 manager.restart_server("srv").await.unwrap();
-                original.clone()
+                manager.get_connection("srv").unwrap()
             } else {
                 manager.add_server(config).await.unwrap()
             };
@@ -3892,14 +4433,14 @@ mod tests {
             replacement.increment_reconnect_attempts();
             let published = sink.published();
             let cleared = sink.unregistered();
-            if !reuse_connection {
+            if !restart {
                 // A passive-health snapshot may outlive the old owner's close.
                 original.set_status(McpConnectionStatus::Connected);
             }
             manager.check_passive_health(&original);
             {
-                let directory = lock(&manager.services.directory);
-                manager.schedule_reconnect_locked(&directory, "srv", &original, generation);
+                let mut directory = lock(&manager.services.directory);
+                manager.schedule_reconnect_locked(&mut directory, "srv", &original, generation);
             }
             manager.finish_reconnect("srv", &original, generation);
             assert!(matches!(
@@ -3929,9 +4470,9 @@ mod tests {
             let original = add_trusted(&manager, &approval, config.clone()).await;
             let old_generation = manager.generation_of("srv");
             {
-                let directory = lock(&manager.services.directory);
+                let mut directory = lock(&manager.services.directory);
                 manager.schedule_delayed_reconnect_locked(
-                    &directory,
+                    &mut directory,
                     "srv",
                     &original,
                     old_generation,
@@ -3949,22 +4490,27 @@ mod tests {
             };
             let generation = manager.generation_of("srv");
             {
-                let directory = lock(&manager.services.directory);
-                manager.schedule_delayed_reconnect_locked(&directory, "srv", &current, generation);
-                manager.submit_reconnect_locked(&directory, "srv", &current, generation);
+                let mut directory = lock(&manager.services.directory);
+                manager.schedule_delayed_reconnect_locked(
+                    &mut directory,
+                    "srv",
+                    &current,
+                    generation,
+                );
+                manager.submit_reconnect_locked(&mut directory, "srv", &current, generation);
             }
             let scheduled = lock(&manager.scheduled_reconnects)["srv"].task_id;
             assert_ne!(scheduled, old_scheduled);
             let active = lock(&manager.active_reconnects)["srv"].task_id;
             {
-                let directory = lock(&manager.services.directory);
+                let mut directory = lock(&manager.services.directory);
                 manager.schedule_delayed_reconnect_locked(
-                    &directory,
+                    &mut directory,
                     "srv",
                     &original,
                     old_generation,
                 );
-                manager.submit_reconnect_locked(&directory, "srv", &original, old_generation);
+                manager.submit_reconnect_locked(&mut directory, "srv", &original, old_generation);
             }
             // Exercise the actual timer continuation after it wakes up stale.
             manager
@@ -4265,7 +4811,7 @@ mod tests {
                 0 => manager.add_server(config).await.unwrap(),
                 1 => {
                     manager.restart_server("srv").await.unwrap();
-                    original.clone()
+                    manager.get_connection("srv").unwrap()
                 }
                 // Automatic reconnect changes the transport session without
                 // replacing this Arc or advancing the manager generation.
@@ -4457,15 +5003,13 @@ mod tests {
             .health_observer(Arc::clone(&observer) as Arc<dyn McpHealthObserver>)
             .build();
         running(&manager);
-        manager
-            .add_server(config_with(
-                "srv",
-                McpTransportType::Sdk,
-                McpConfigScope::User,
-            ))
-            .await
-            .expect("建连");
+        let config = config_with("srv", McpTransportType::Sdk, McpConfigScope::User);
+        let pending = manager.add_server(config.clone()).await.unwrap();
+        manager.schedule_reconnect("srv");
+        assert_eq!(pending.status(), McpConnectionStatus::NeedsAuth);
+        assert!(!observer.saw("srv", McpConnectionStatus::Degraded));
 
+        add_trusted(&manager, &approval, config).await;
         manager.schedule_reconnect("srv");
         assert!(observer.saw("srv", McpConnectionStatus::Degraded));
 
@@ -4628,7 +5172,7 @@ mod tests {
             .get_connection("shared-name")
             .expect("manual server must remain");
         assert!(Arc::ptr_eq(&connection, &preserved));
-        assert!(lock(&manager.registry_owned_servers).is_empty());
+        assert!(lock(&manager.services.registry_configs).is_empty());
     }
 
     #[tokio::test]

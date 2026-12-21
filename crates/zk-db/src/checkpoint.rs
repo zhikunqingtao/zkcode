@@ -1,5 +1,6 @@
 //! Durable child-agent checkpoints stored in the primary `SQLite` database.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use rusqlite::OptionalExtension;
@@ -8,6 +9,61 @@ use sha2::{Digest, Sha256};
 
 use crate::time::{format_rfc3339_micros, now_millis};
 use crate::{Db, DbError};
+
+/// Validate the saved transcript before declaring or accepting an exact resume.
+/// A call ID belongs only to the adjacent assistant batch. Recovery cannot
+/// invent missing receipts, discard duplicates or borrow a later turn's result.
+#[must_use]
+pub fn checkpoint_messages_are_replayable(messages: &[Value]) -> bool {
+    let mut pending = HashSet::new();
+    for message in messages {
+        let Some(calls) = message.get("toolCalls").and_then(Value::as_array) else {
+            return false;
+        };
+        if !message.get("content").is_some_and(Value::is_string)
+            || !message
+                .get("images")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            return false;
+        }
+        let role = message.get("role").and_then(Value::as_str);
+        if role == Some("tool") {
+            let Some(id) = message["toolCallId"].as_str() else {
+                return false;
+            };
+            if !calls.is_empty() || !pending.remove(id) {
+                return false;
+            }
+            continue;
+        }
+        if !pending.is_empty() || !message["toolCallId"].is_null() {
+            return false;
+        }
+        match role {
+            Some("system" | "user") if calls.is_empty() => {}
+            Some("assistant") => {
+                for call in calls {
+                    let Some(id) = call["id"].as_str() else {
+                        return false;
+                    };
+                    if id.trim().is_empty()
+                        || !pending.insert(id)
+                        || call["name"]
+                            .as_str()
+                            .is_none_or(|name| name.trim().is_empty())
+                        || !call["arguments"].is_string()
+                    {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    !messages.is_empty() && pending.is_empty()
+}
 
 /// Stored checkpoint projection.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,7 +141,12 @@ fn enrich_recovery_proof(
             )
             .optional()?;
         if let Some(owner) = owner {
-            let proof = recovery_proof(checkpoint, &owner)?;
+            let mut proof = recovery_proof(checkpoint, &owner)?;
+            let family = messages["reason"] == "familyReady" && owner.parent_task_id.is_none();
+            if family {
+                proof["family"] = crate::family_recovery::capture(tx, &owner.task_id)?;
+            }
+            proof["progress"] = recovery_progress(tx, &checkpoint.run_id, family)?;
             let object = messages
                 .as_object_mut()
                 .ok_or_else(|| DbError::Invalid("CONTEXT_CHECKPOINT_NOT_OBJECT".to_owned()))?;
@@ -93,6 +154,32 @@ fn enrich_recovery_proof(
         }
     }
     Ok(())
+}
+
+/// Compare durable progress, not timestamps. A request can finish in the
+/// checkpoint's millisecond or start before the save and finish afterwards.
+/// Restart lifecycle events themselves do not advance these counters.
+pub(crate) fn recovery_progress(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    family: bool,
+) -> Result<Value, DbError> {
+    Ok(conn.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM llm_calls WHERE run_id=?1 AND status<>'started'),
+           (SELECT COUNT(*) FROM tool_invocations WHERE run_id=?1 AND terminal_at IS NOT NULL),
+           (SELECT MAX(seq_num) FROM messages WHERE run_id=?1 AND (?2=0 OR origin<>'task_result')),
+           (SELECT COUNT(*) FROM interaction_requests WHERE run_id=?1 AND status<>'pending')",
+        rusqlite::params![run_id, family],
+        |row| {
+            Ok(json!({
+                "finishedCalls": row.get::<_,i64>(0)?,
+                "finishedTools": row.get::<_,i64>(1)?,
+                "lastMessageSeq": row.get::<_,Option<i64>>(2)?,
+                "closedInteractions": row.get::<_,i64>(3)?,
+            }))
+        },
+    )?)
 }
 
 impl Db {
@@ -150,14 +237,26 @@ impl Db {
                     checkpoint.created_at,
                 ],
             )?;
+            // Checkpoint counters follow the logical task. A recovered run
+            // starts at the copied sequence-zero checkpoint and owns only the
+            // turns after it. Never rewind the pointer, replace the copied
+            // baseline, or rewrite a closed attempt's recovery evidence.
             let owned = tx.execute(
-                "UPDATE run_envelopes SET checkpoint_id=?1, updated_at=?2 \
-                 WHERE id=?3 AND session_id=?4",
+                "UPDATE run_envelopes SET checkpoint_id=?1, updated_at=?2,
+                    turn_count=MAX(turn_count, ?5 - CASE WHEN attempt>1 THEN COALESCE(
+                       (SELECT turn_count FROM agent_checkpoints WHERE run_id=?3 AND seq=0),0)
+                       ELSE 0 END)
+                 WHERE id=?3 AND session_id=?4 AND terminal_at IS NULL
+                   AND EXISTS(SELECT 1 FROM tasks WHERE id=run_envelopes.task_id AND current_run_id=?3)
+                   AND NOT EXISTS(SELECT 1 FROM agent_checkpoints WHERE run_id=?3 AND seq>?6)
+                   AND (attempt=1 OR ?6>0)",
                 rusqlite::params![
                     checkpoint.id,
                     checkpoint.created_at,
                     checkpoint.run_id,
                     checkpoint.session_id,
+                    checkpoint.turn_count,
+                    checkpoint.seq,
                 ],
             )?;
             if owned != 1 {
@@ -245,18 +344,21 @@ fn recovery_proof(
     });
     let permission_policy_json = serde_json::to_vec(&permission_policy)?;
     let supported = owner.task_type == "agent"
-        && owner.parent_task_id.is_some()
-        && execution_config
-            .get("permissionPolicyVersion")
-            .and_then(Value::as_u64)
-            == Some(1)
-        && execution_config.get("isolation").and_then(Value::as_str) == Some("readOnly")
-        && execution_config
-            .get("allowWriteTools")
-            .and_then(Value::as_bool)
-            == Some(false)
-        && allowed_tools.is_some_and(Value::is_array)
-        && checkpoint.working_dir.as_deref() == Some(owner.working_dir.as_str());
+        && checkpoint.working_dir.as_deref() == Some(owner.working_dir.as_str())
+        && if owner.parent_task_id.is_none() {
+            crate::report_recovery::is_report(&execution_config, &checkpoint.messages)
+        } else {
+            execution_config
+                .get("permissionPolicyVersion")
+                .and_then(Value::as_u64)
+                == Some(1)
+                && execution_config.get("isolation").and_then(Value::as_str) == Some("readOnly")
+                && execution_config
+                    .get("allowWriteTools")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                && allowed_tools.is_some_and(Value::is_array)
+        };
     Ok(json!({
         "proofVersion": 1,
         "supported": supported,

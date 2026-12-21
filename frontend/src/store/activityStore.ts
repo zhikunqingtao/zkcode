@@ -3,15 +3,16 @@ import { immer } from 'zustand/middleware/immer';
 import { subscribeWithSelector } from 'zustand/middleware';
 import type { ActivityData, ActivityFilter, Signal } from '@/types/apos';
 import { DEFAULT_RETENTION_CONFIG } from '@/types/apos';
-import { updateActivityDecision } from '@/api/activityApi';
+import { runActivityChecks, updateActivityDecision } from '@/api/activityApi';
 import { useSessionStore } from '@/store/sessionStore';
 
 interface ActivityStoreState {
   decisionRequests: Map<string, { pending: boolean; error?: string }>;
+  checkProject: (id: string) => Promise<void>;
+  checkingActivity?: string;
   submitDecision: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
   activities: Map<string, ActivityData>;
   deniedToolUseIds: Set<string>;
-  approvedToolUseIds: Set<string>;
   currentSessionId: string | null;
   expandedId: string | null;
   l3ActivityId: string | null;
@@ -20,6 +21,10 @@ interface ActivityStoreState {
   batchMode: boolean;
   hasMoreHistory: boolean;
   totalActivityCount: number;
+  historyCursor?: string;
+  historyLoading: boolean;
+  historyError?: string;
+  generation: number;
 
   setCurrentSessionId: (sessionId: string) => void;
   clearForNewSession: () => void;
@@ -30,8 +35,6 @@ interface ActivityStoreState {
   rejectActivity: (id: string) => void;
   markToolUseDenied: (toolUseId: string) => void;
   isToolUseDenied: (toolUseId: string) => boolean;
-  markToolUseApproved: (toolUseId: string) => void;
-  isToolUseApproved: (toolUseId: string) => boolean;
   setExpandedId: (id: string | null) => void;
   setL3ActivityId: (id: string | null) => void;
   setFilter: (filter: ActivityFilter) => void;
@@ -40,7 +43,7 @@ interface ActivityStoreState {
   selectAllSafe: () => void; // only auto_approve + review_recommended
   clearSelection: () => void;
   setBatchMode: (enabled: boolean) => void;
-  setHasMoreHistory: (hasMore: boolean, total?: number) => void;
+  restoreHistory: (sessionId: string, activities: ActivityData[], total?: number, hasMore?: boolean) => void;
   loadMoreActivities: () => Promise<void>;
   performRetention: () => void;
   clearAll: () => void;
@@ -51,7 +54,6 @@ export const useActivityStore = create<ActivityStoreState>()(
     activities: new Map(),
     decisionRequests: new Map(),
     deniedToolUseIds: new Set(),
-    approvedToolUseIds: new Set(),
     currentSessionId: null,
     expandedId: null,
     l3ActivityId: null,
@@ -60,35 +62,29 @@ export const useActivityStore = create<ActivityStoreState>()(
     batchMode: false,
     hasMoreHistory: false,
     totalActivityCount: 0,
+    historyLoading: false,
+    generation: 0,
 
-    setCurrentSessionId: (sessionId) => set(d => {
-      d.currentSessionId = sessionId;
-      d.expandedId = null;
-      d.l3ActivityId = null;
-      d.batchMode = false;
-      d.selectedIds = new Set();
-      // 不清空 activities — ActivityStream 通过 a.sessionId === currentSessionId 过滤，
-      // 清空会与 handleSessionRestore 的 activity 恢复产生时序竞态
-    }),
-    clearForNewSession: () => set(d => {
-      d.selectedIds.clear();
-      d.expandedId = null;
-      d.l3ActivityId = null;
-      d.batchMode = false;
-    }),
+    setCurrentSessionId: (sessionId) => {
+      if (get().currentSessionId !== sessionId) {
+        get().clearAll();
+        set(d => { d.currentSessionId = sessionId; });
+      }
+    },
+    clearForNewSession: () => get().clearAll(),
     addActivity: (activity) => set(d => {
       const existing = d.activities.get(activity.id);
       if (existing && existing.decision !== undefined && activity.decision === undefined) {
         // 保留已有决策，避免 HMR/remount 时决策被清空
         d.activities.set(activity.id, { ...activity, decision: existing.decision });
       } else {
-        // 兖底检查：如果该 toolUseId 已被标记为 denied，强制清空 changedFiles 并标记 rejected
+        // 工具执行被拒时清空变更，保留人工审查的独立状态
         if (d.deniedToolUseIds.has(activity.id)) {
           d.activities.set(activity.id, {
             ...activity,
             changedFiles: [],
             fileCount: 0,
-            decision: 'rejected',
+            status: 'error',
           });
         } else {
           d.activities.set(activity.id, activity);
@@ -117,26 +113,51 @@ export const useActivityStore = create<ActivityStoreState>()(
       const activity = d.activities.get(activityId);
       if (activity) activity.insight = insight;
     }),
+    checkProject: async id => {
+      const { generation, activities, checkingActivity } = get();
+      const activity = activities.get(id);
+      if (checkingActivity || !activity?.sessionId || !activity.runId || activity.sessionId !== useSessionStore.getState().sessionId) return;
+      const { sessionId, runId } = activity;
+      set(d => {
+        d.checkingActivity = id;
+        const current = d.activities.get(id);
+        if (current) delete current.projectCheck;
+      });
+      try {
+        const result = await runActivityChecks(sessionId, runId);
+        if (generation !== get().generation || sessionId !== useSessionStore.getState().sessionId) return;
+        get().updateActivity(id, { projectCheck: result });
+      } catch (err) {
+        if (generation !== get().generation || sessionId !== useSessionStore.getState().sessionId) return;
+        const message = err instanceof Error && err.name === 'Error' ? err.message : '无法确认结果，请先核对运行记录';
+        get().updateActivity(id, { projectCheck: { summary: message, verificationStatus: 'failed' } });
+      } finally {
+        if (generation === get().generation) set(d => { d.checkingActivity = undefined; });
+      }
+    },
     approveActivity: id => { void get().submitDecision(id, 'approved'); },
     rejectActivity: id => { void get().submitDecision(id, 'rejected'); },
     submitDecision: async (id, decision) => {
       if (get().decisionRequests.get(id)?.pending) return;
       const activity = get().activities.get(id);
-      if (!activity) return;
+      if (!activity || activity.decision !== undefined) return;
       const sessionId = activity.sessionId;
       if (!sessionId) {
         set(d => { d.decisionRequests.set(id, { pending: false, error: '缺少所属会话，无法提交' }); });
         return;
       }
+      const generation = get().generation;
       set(d => { d.decisionRequests.set(id, { pending: true }); });
       try {
         await updateActivityDecision(id, decision, sessionId);
         set(d => {
+          if (generation !== d.generation) return;
           const current = d.activities.get(id);
           if (current?.sessionId === sessionId) current.decision = decision;
           d.decisionRequests.delete(id);
         });
       } catch (error) {
+        if (generation !== get().generation) return;
         set(d => { d.decisionRequests.set(id, { pending: false, error: error instanceof Error ? error.message : '提交失败，请重试' }); });
       }
     },
@@ -147,36 +168,25 @@ export const useActivityStore = create<ActivityStoreState>()(
       if (existing) {
         existing.changedFiles = [];
         existing.fileCount = 0;
-        existing.decision = 'rejected';
+        existing.status = 'error';
       }
     }),
     isToolUseDenied: (toolUseId) => {
       return get().deniedToolUseIds.has(toolUseId);
-    },
-    markToolUseApproved: (toolUseId) => set(d => {
-      d.approvedToolUseIds.add(toolUseId);
-      // 如果 Activity 已存在且 decision 未设置，立即标记为 approved
-      const existing = d.activities.get(toolUseId);
-      if (existing && existing.decision === undefined) {
-        existing.decision = 'approved';
-      }
-    }),
-    isToolUseApproved: (toolUseId) => {
-      return get().approvedToolUseIds.has(toolUseId);
     },
     setExpandedId: (id) => set(d => { d.expandedId = id; }),
     setL3ActivityId: (id) => set(d => { d.l3ActivityId = id; }),
     setFilter: (filter) => set(d => { d.filter = filter; }),
     toggleSelect: (id) => set(d => {
       if (d.selectedIds.has(id)) d.selectedIds.delete(id);
-      else d.selectedIds.add(id);
+      else if (d.activities.get(id)?.decision === undefined && d.activities.has(id)) d.selectedIds.add(id);
     }),
     selectAll: () => set(d => {
-      d.activities.forEach((_, id) => d.selectedIds.add(id));
+      d.activities.forEach((a, id) => { if (a.decision === undefined) d.selectedIds.add(id); });
     }),
     selectAllSafe: () => set(d => {
       d.activities.forEach((a, id) => {
-        if (a.insight?.signal === 'auto_approve' || a.insight?.signal === 'review_recommended') {
+        if (a.decision === undefined && (a.insight?.signal === 'auto_approve' || a.insight?.signal === 'review_recommended')) {
           d.selectedIds.add(id);
         }
       });
@@ -186,35 +196,51 @@ export const useActivityStore = create<ActivityStoreState>()(
       d.batchMode = enabled;
       if (!enabled) d.selectedIds.clear();
     }),
-    setHasMoreHistory: (hasMore, total) => set(d => {
-      d.hasMoreHistory = hasMore;
-      if (total !== undefined) d.totalActivityCount = total;
-    }),
+    restoreHistory: (sessionId, activities, total, hasMore) => {
+      get().clearAll();
+      set(d => {
+        d.currentSessionId = sessionId;
+        for (const row of activities) {
+          if (row.sessionId && row.sessionId !== sessionId) continue;
+          d.activities.set(row.id, { ...row, sessionId, changedFiles: row.changedFiles ?? [] });
+        }
+        d.totalActivityCount = total ?? d.activities.size;
+        d.historyCursor = activities.at(-1)?.invocationId;
+        d.hasMoreHistory = !!hasMore && !!d.historyCursor;
+      });
+    },
 
-    /**
-     * 按需加载更早的 Activity 历史（当 hasMore=true 时由 UI 触发）
-     * 通过 REST API 分页获取，避免 WebSocket 大帧
-     */
     loadMoreActivities: async () => {
-      const sessionId = useSessionStore.getState().sessionId;
-      if (!sessionId) return;
+      const { currentSessionId: sessionId, historyCursor: before, hasMoreHistory, historyLoading, generation } = get();
+      if (!sessionId || !before || !hasMoreHistory || historyLoading || useSessionStore.getState().sessionId !== sessionId) return;
+      const current = () => generation === get().generation && useSessionStore.getState().sessionId === sessionId;
+      set(d => { d.historyLoading = true; d.historyError = undefined; });
       try {
-        const resp = await fetch(`/api/sessions/${sessionId}/activities?offset=${get().activities.size}&limit=50`);
-        if (!resp.ok) return;
-        const { activities: older, hasMore } = await resp.json();
-        set(d => {
-          older.forEach((a: ActivityData) => {
-            if (!d.activities.has(a.id)) {
-              d.activities.set(a.id, {
-                ...a,
-                changedFiles: Array.isArray(a.changedFiles) ? a.changedFiles : [],
-              });
-            }
-          });
-          d.hasMoreHistory = hasMore;
+        const query = new URLSearchParams({ before, limit: '50' });
+        const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/activities?${query}`, {
+          headers: { 'X-Session-Id': sessionId }, signal: AbortSignal.timeout(15000),
         });
-      } catch (err) {
-        console.error('[ActivityStore] loadMoreActivities failed:', err);
+        if (!response.ok) throw new Error(`无法读取历史记录（HTTP ${response.status}）`);
+        const { activities, total, hasMore } = await response.json();
+        if (!current()) return;
+        if (!Array.isArray(activities) || activities.length > 50 || typeof hasMore !== 'boolean'
+          || !Number.isSafeInteger(total) || total < activities.length
+          || activities.some(row => !row?.id || !row.invocationId || row.sessionId !== sessionId)
+          || (hasMore && (!activities.length || activities.at(-1).invocationId === before))) {
+          throw new Error('历史记录与当前会话或分页位置不一致');
+        }
+        set(d => {
+          for (const row of activities as ActivityData[]) {
+            if (!d.activities.has(row.id)) d.activities.set(row.id, { ...row, changedFiles: row.changedFiles ?? [] });
+          }
+          d.historyCursor = activities.at(-1)?.invocationId;
+          d.hasMoreHistory = hasMore;
+          d.totalActivityCount = total;
+        });
+      } catch (error) {
+        if (current()) set(d => { d.historyError = error instanceof Error ? error.message : '读取失败'; });
+      } finally {
+        if (generation === get().generation) set(d => { d.historyLoading = false; });
       }
     },
     performRetention: () => set(d => {
@@ -244,14 +270,24 @@ export const useActivityStore = create<ActivityStoreState>()(
       // 非保护条目：使用 Set 查找 O(1)
       const unprotectedEntries = entries.filter(([id]) => !protectedIds.has(id));
       const keepCount = Math.max(0, config.maxCount - protectedEntries.length);
-      const kept = unprotectedEntries.slice(-keepCount);
+      const kept = unprotectedEntries.sort((a, b) => b[1].timestamp - a[1].timestamp).slice(0, keepCount);
 
       d.activities = new Map([...protectedEntries, ...kept].sort((a, b) => a[1].timestamp - b[1].timestamp));
     }),
     clearAll: () => set(d => {
+      d.generation++;
+      d.checkingActivity = undefined;
+      d.currentSessionId = null;
+      d.batchMode = false;
+      d.filter = {};
+      d.decisionRequests.clear();
+      d.historyCursor = undefined;
+      d.historyError = undefined;
+      d.hasMoreHistory = false;
+      d.historyLoading = false;
+      d.totalActivityCount = 0;
       d.activities.clear();
       d.deniedToolUseIds.clear();
-      d.approvedToolUseIds.clear();
       d.selectedIds.clear();
       d.expandedId = null;
       d.l3ActivityId = null;

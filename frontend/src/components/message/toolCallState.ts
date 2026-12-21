@@ -16,6 +16,8 @@
  */
 
 import type { ContentBlock, ToolCallState, ToolResult } from '@/types';
+import { UNRESOLVED_TOOL } from '@/types';
+import { toolCancellationLabel } from '@/utils/structuredToolResult';
 
 /** tool_use 内容块（ContentBlock 封闭 union 的判别子类型） */
 export type ToolUseBlock = Extract<ContentBlock, { type: 'tool_use' }> & { presentationMessageId?: string };
@@ -29,7 +31,10 @@ export function resolveToolCallState(
     activeToolCalls?: Map<string, ToolCallState>,
 ): ToolCallState {
     // Try to find state from activeToolCalls, fallback to basic info
-    const state = activeToolCalls?.get(block.toolUseId);
+    const unresolved = block[UNRESOLVED_TOOL];
+    const candidate = activeToolCalls?.get(block.toolUseId);
+    const state = (unresolved && unresolved.partitionKey !== candidate?.runtimePartitionKey)
+        || (block.result && candidate?.status === 'interrupted') ? undefined : candidate;
     // P1 兑底：activeToolCalls 命中但 input 为空对象时，回退使用 block.input
     const activeInputEmpty = !!state
         && state.input != null
@@ -44,7 +49,7 @@ export function resolveToolCallState(
             toolName: block.toolName,
             input: block.input,
             // 无 result 的工具仍在执行中，不得误标 completed
-            status: block.result ? (block.result.isError ? 'error' : 'completed') : 'running',
+            status: block.result ? (block.result.isError ? 'error' : 'completed') : unresolved?.status ?? 'running',
             result: block.result,
             startTime: 0,
             duration: typeof recoveredDuration === 'number' && Number.isFinite(recoveredDuration)
@@ -58,5 +63,18 @@ export function resolveToolCallState(
  * 取消语义只能从 result.metadata 防御性读取（无则不算取消）。
  */
 export function isCancelledResult(result?: ToolResult): boolean {
-    return result?.metadata?.executionStatus === 'cancelled';
+    return !!toolCancellationLabel(result?.metadata);
+}
+
+/** 两种分组视图使用同一口径。取消回执也可能带有 isError，不能重复计入失败。 */
+export function countToolStates(calls: readonly ToolCallState[]) {
+    const counts = { completed: 0, error: 0, cancelled: 0, notStarted: 0,
+        preparing: 0, interrupted: 0, permission_needed: 0, running: 0, pending: 0 };
+    for (const call of calls) {
+        const cancellation = toolCancellationLabel(call.result?.metadata);
+        if (cancellation === '未启动') counts.notStarted++;
+        else if (cancellation) counts.cancelled++;
+        else counts[call.status]++;
+    }
+    return counts;
 }

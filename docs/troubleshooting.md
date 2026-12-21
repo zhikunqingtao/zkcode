@@ -160,6 +160,26 @@ sidecar 启动失败。
 
 配置详情见 [配置参考](configuration.md)。
 
+### 模型列表与预期不一致
+
+先核对[渠道与本地型号 ID](configuration.md#模型目录与渠道)，再检查相应渠道是否已启用、凭据是否可用。环境变量更改后需重启服务。若仅模型档位不符合预期，检查同名注册型号、`AGENT_MODEL_LIGHT`、`AGENT_MODEL_STANDARD`、`AGENT_MODEL_PREMIUM` 和用户的 `modelAliases`。别名目标失效时会使用可用默认模型。
+
+### 回复中途停止
+
+遇到 `MODEL_RESPONSE_INTERRUPTED` 时，先重新打开会话确认本轮状态。已经到达的正文可能随失败记录一起保留。对于长任务，请核对工具调用结果和工作区变动再决定后续操作。无法确认执行结果时，避免重复发送可能写文件或产生费用的命令。
+
+遇到 `GENERATION_WRITE_TIMEOUT` 时检查上传链路、代理和附件大小。上传停滞时无法确认服务商收到的字节数。若对话已开始正常生成，延长上传超时通常无助于解决后续断流。
+
+要查同一轮是否有多次请求，可用所属根会话的 `X-Session-Id` 请求 `GET /api/tasks/{taskId}/diagnostic`，查看 `llmCalls`。
+
+1. 解析每条 `route` 的 JSON 字符串。主对话和子任务的同一次生成共用 `requestId`，每次实际尝试有独立的 `callId`。用 `runId` 和 `attributes.requestId` 关联工作区 `.zk/observability-events.jsonl` 的 `llm` 事件。
+2. 查看 `transport`。从发起 HTTP 请求到响应头、首次读到非空生成数据和结束的时间分别是 `headersMs`、`firstByteMs`、`elapsedMs`。心跳也可能产生首次读取，首个模型输出另见 `first_token` 事件。缺少记录时无法判断对应阶段。
+3. 同时检查 `status`、`errorCode` 和 `usageComplete`。HTTP 200 后仍可能收到流内错误或遇到断流。`consumedBytes` 只说明本机 HTTP 客户端取走了多少请求体，无法证明服务商实际收到或执行了多少。
+
+### 用量或缓存命中率显示未知
+
+在会话详情按模型或任务类型查看统计。单次输出不足两个有效批次时无法可靠计算速度。供应商未返回用量或缓存明细、型号缺少适用定价时，相关值会保留未知。日期筛选按 UTC 日计算。参阅[用量与费用](configuration.md#用量与费用)。
+
 ## 文件或命令被拒绝
 
 拒绝通常是安全准入的正常结果。确认当前 Project 对应正确的 canonical 工作区，

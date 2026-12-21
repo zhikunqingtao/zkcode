@@ -120,6 +120,7 @@ async fn temporary_workbench_criteria_and_preferences_never_persist_body_or_hash
                 revision: 0,
                 effort: Some("high".into()),
                 fast: true,
+                timeout_seconds: Some(60),
             },
         )
         .await

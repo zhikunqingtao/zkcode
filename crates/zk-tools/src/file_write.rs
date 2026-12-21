@@ -80,7 +80,7 @@ impl WriteFileTool {
         }
         let request = SnapshotRequest {
             session_id: session_id.to_owned(),
-            message_id: ctx.tool_use_id().map(str::to_owned),
+            message_id: ctx.snapshot_message_id(),
             file_path: path.to_owned(),
             content: content.to_owned(),
             original_bytes: original_bytes.map(<[u8]>::to_vec),
@@ -216,6 +216,7 @@ impl WriteFileTool {
             operation,
             outcome.new_hash.as_deref(),
             encoded.len(),
+            snapshot,
         )
         .await;
         if artifact.is_none() {

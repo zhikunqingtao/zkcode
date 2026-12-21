@@ -17,7 +17,7 @@ import { AnomalyAlertPanel } from './AnomalyAlertPanel';
 
 const SIGNAL_FILTERS: { label: string; value: Signal | 'all' }[] = [
   { label: '全部', value: 'all' },
-  { label: '可放行', value: 'auto_approve' },
+  { label: '低风险', value: 'auto_approve' },
   { label: '建议审查', value: 'review_recommended' },
   { label: '需手动', value: 'manual_required' },
   { label: '已阻止', value: 'blocked' },
@@ -38,6 +38,11 @@ export function ActivityStream() {
   const approveActivity = useActivityStore((s) => s.approveActivity);
   const rejectActivity = useActivityStore((s) => s.rejectActivity);
 
+  const more = useActivityStore(s => s.hasMoreHistory);
+  const loading = useActivityStore(s => s.historyLoading);
+  const loadMore = useActivityStore(s => s.loadMoreActivities);
+  const error = useActivityStore(s => s.historyError);
+  const total = useActivityStore(s => s.totalActivityCount);
   const assessments = useInsightStore((s) => s.assessments);
 
   // Phase 2 Feature Flags
@@ -176,6 +181,15 @@ export function ActivityStream() {
           itemContent={renderItem}
           overscan={200}
         />
+      )}
+
+      {more && (
+        <div className="shrink-0 border-t border-hairline px-3 py-2 text-center text-[13px]">
+          {error && <p role="alert" className="text-err">{error}</p>}
+          <button className="panel-control rounded-sm px-3 py-1 text-accent2-ink" disabled={loading} onClick={loadMore}>
+            {loading ? '正在读取…' : error ? '重试加载' : `加载更早记录（历史共 ${total} 条）`}
+          </button>
+        </div>
       )}
 
       {/* L3 Portal */}

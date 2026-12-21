@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useSessionStore } from '@/store/sessionStore';
 import { useEvidenceStore } from '@/store/evidenceStore';
 import type { EvidenceBundle } from '@/store/evidenceStore';
 import { EvidenceBundleView } from './EvidenceBundleView';
@@ -69,8 +70,10 @@ async function reply(request: PendingFetch, value: unknown) {
 }
 
 describe('EvidenceBundleView', () => {
+    beforeEach(() => { useSessionStore.setState({ sessionId: 'session-1' }); });
     afterEach(() => {
         cleanup();
+        useSessionStore.setState({ sessionId: null });
         useEvidenceStore.setState({ currentBundle: null, loading: false, error: null });
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
@@ -82,6 +85,12 @@ describe('EvidenceBundleView', () => {
         expect(screen.getByText('Unavailable')).toBeInTheDocument();
         expect(screen.queryByText('Unknown')).not.toBeInTheDocument();
         expect(screen.getByText(/该次检查未执行，不能据此判定通过/)).toBeInTheDocument();
+    });
+
+    it('identifies stale engineering evidence when the workspace changes', async () => {
+        await renderBundle({ kind: 'engineering_verification', verdict: 'stale', items: [] });
+        expect(screen.getByText('Stale')).toBeVisible();
+        expect(screen.getByText(/证据已过期/)).toBeVisible();
     });
 
     it('does not crash on unknown verdicts and shows neutral wording', async () => {

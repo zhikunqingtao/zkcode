@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import networkx as nx
 from pydantic import BaseModel
 
-from .call_graph_builder import CallGraphBuilder
+from .call_graph_builder import GRAPH_EXTENSIONS, CallGraphBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -173,9 +173,8 @@ _tracer_cache_lock = threading.Lock()
 
 
 def _graph_fingerprint(root: str, languages: Optional[List[str]], skip_tests: bool = True) -> tuple:
-    selected = tuple(sorted(set(languages or ["python", "java", "typescript"])))
-    extensions = {"python": {".py"}, "java": {".java"}, "typescript": {".ts", ".tsx"}}
-    accepted = set().union(*(extensions.get(language, set()) for language in selected))
+    selected = tuple(sorted(set(languages or GRAPH_EXTENSIONS)))
+    accepted = set().union(*(GRAPH_EXTENSIONS.get(language, set()) for language in selected))
     directory = Path(root).resolve(strict=True)
     digest = hashlib.sha256()
     for path in sorted(CallGraphBuilder()._iter_files(directory, accepted, skip_tests)):
@@ -233,12 +232,16 @@ class CodePathTracer:
             if languages and lang not in languages:
                 continue
 
-            # 提取 HTTP method 和 path
-            http_method, path = self._extract_http_info(node_id, attrs)
+            routes = attrs.get("routes", [])
+            if not routes and attrs.get("http_method") and attrs.get("path"):
+                method, path = self._extract_http_info(node_id, attrs)
+                routes = [{"http_method": method, "path": path}]
+            if not routes:
+                continue
 
             # 提取类名
             name = attrs.get("name", "")
-            class_name = self._extract_class_name(node_id)
+            class_name = attrs.get("owner", self._extract_class_name(node_id))
 
             # 提取参数
             parameters = self._extract_parameters(node_id, attrs)
@@ -246,7 +249,7 @@ class CodePathTracer:
             line_range = attrs.get("line_range", [0, 0])
             line_number = line_range[0] if isinstance(line_range, (list, tuple)) and line_range else 0
 
-            for route in attrs.get("routes") or [{"http_method": http_method, "path": path}]:
+            for route in routes:
                 endpoints.append(APIEndpointInfo(
                     http_method=route["http_method"],
                     path=route["path"],
@@ -288,7 +291,7 @@ class CodePathTracer:
         if self._graph is None:
             return self._empty_result(warnings=["调用图构建失败"])
 
-        # 2. 定位入口节点（模糊匹配）
+        # 2. 按所选文件和方法定位入口节点
         entry_node = self._locate_entry_node(entry_file, entry_function)
         if entry_node is None:
             warnings.append(
@@ -347,51 +350,20 @@ class CodePathTracer:
     # ── 入口节点定位 ──────────────────────────────────────
 
     def _locate_entry_node(self, entry_file: str, entry_function: str) -> Optional[str]:
-        """
-        模糊匹配定位入口节点。
-
-        匹配策略（按优先级）：
-          1. 文件路径包含 entry_file 且方法名精确匹配
-          2. 文件路径包含 entry_file 且方法名模糊匹配（包含）
-          3. 仅方法名精确匹配
-          4. 仅方法名模糊匹配
-        """
+        """Respect the selected file even when several modules define the same name."""
         if self._graph is None:
             return None
-
-        entry_file_norm = entry_file.replace("\\", "/").lower()
-        entry_func_lower = entry_function.lower()
-
-        candidates: List[Tuple[str, int]] = []  # (node_id, priority)
-
-        for node_id, attrs in self._graph.nodes(data=True):
-            node_file = attrs.get("file_path", "").replace("\\", "/").lower()
-            node_name = attrs.get("name", "").lower()
-
-            file_match = entry_file_norm in node_file or node_file.endswith(entry_file_norm)
-
-            if file_match and node_name == entry_func_lower:
-                # 最高优先级：文件 + 方法名精确匹配
-                candidates.append((node_id, 0))
-            elif file_match and entry_func_lower in node_name:
-                # 文件匹配 + 方法名模糊匹配
-                candidates.append((node_id, 1))
-            elif node_name == entry_func_lower:
-                # 仅方法名精确匹配
-                candidates.append((node_id, 2))
-            elif entry_func_lower in node_name:
-                # 仅方法名模糊匹配
-                candidates.append((node_id, 3))
-            # 也尝试从 node_id 中匹配（node_id 通常为 module.class.method 格式）
-            elif entry_func_lower in node_id.lower():
-                candidates.append((node_id, 4))
-
-        if not candidates:
-            return None
-
-        # 按优先级排序，优先选择 API 类型的节点
-        candidates.sort(key=lambda c: (c[1], 0 if self._graph.nodes.get(c[0], {}).get("type") == "api" else 1))
-        return candidates[0][0]
+        requested = Path(entry_file.replace("\\", "/"))
+        if not requested.is_absolute():
+            requested = Path(self._project_root) / requested
+        requested = requested.resolve()
+        func = entry_function.replace("::", ".")
+        matches = [
+            node_id for node_id, attrs in self._graph.nodes(data=True)
+            if (attrs.get("name") == func or node_id.endswith("." + func))
+            and Path(attrs["file_path"]).resolve() == requested
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     # ── 正向 BFS ──────────────────────────────────────────
 
@@ -467,7 +439,7 @@ class CodePathTracer:
     def _build_path_node(self, node_id: str, attrs: dict) -> PathNode:
         """从图节点属性构建 PathNode"""
         name = attrs.get("name", node_id.split(".")[-1])
-        class_name = self._extract_class_name(node_id)
+        class_name = attrs.get("owner", self._extract_class_name(node_id))
         layer = self._classify_layer(node_id, attrs)
         parameters = self._extract_parameters(node_id, attrs)
         annotations = self._extract_annotations(node_id, attrs)
@@ -520,61 +492,8 @@ class CodePathTracer:
 
     @staticmethod
     def _extract_http_info(node_id: str, attrs: dict) -> Tuple[str, str]:
-        """
-        从节点属性中提取 HTTP method 和 path。
-
-        解析来源：
-          - Java: 注解如 @GetMapping("/api/users")
-          - Python: 装饰器如 @router.get("/api/users")
-          - 节点 ID 中可能包含路径信息
-        """
-        http_method = "GET"
-        path = ""
-
-        # Call-graph producers may already have extracted the exact route.
-        # Prefer that authoritative metadata over name-based guessing.
-        explicit_method = attrs.get("http_method")
-        explicit_path = attrs.get("path")
-        if isinstance(explicit_method, str) and explicit_method.strip():
-            http_method = explicit_method.strip().upper()
-        if isinstance(explicit_path, str) and explicit_path.strip():
-            path = explicit_path.strip()
-
-        # 尝试从 node_id 推断方法名对应的路径
-        name = attrs.get("name", "")
-        file_path = attrs.get("file_path", "")
-
-        # 检查节点名称中是否包含 HTTP 方法线索
-        if not explicit_method:
-            name_lower = name.lower()
-            if name_lower.startswith("create") or name_lower.startswith("add"):
-                http_method = "POST"
-            elif name_lower.startswith("update") or name_lower.startswith("modify"):
-                http_method = "PUT"
-            elif name_lower.startswith("delete") or name_lower.startswith("remove"):
-                http_method = "DELETE"
-            elif name_lower.startswith("get") or name_lower.startswith("find") or name_lower.startswith("list"):
-                http_method = "GET"
-
-        # 从 node_id 推断路径（如 module.Controller.getUsers → /users）
-        parts = node_id.split(".")
-        if not path and len(parts) >= 2:
-            # 使用方法名生成猜测路径
-            method_part = parts[-1]
-            # 去掉常见前缀
-            for prefix in ("get", "create", "update", "delete", "find", "list", "add", "remove"):
-                if method_part.lower().startswith(prefix):
-                    remaining = method_part[len(prefix):]
-                    if remaining:
-                        # CamelCase → kebab-case 转换
-                        path_part = re.sub(r'(?<!^)(?=[A-Z])', '-', remaining).lower()
-                        path = f"/api/{path_part}"
-                        break
-
-        if not path:
-            path = f"/api/{name}"
-
-        return http_method, path
+        """Only explicit metadata describes an HTTP binding."""
+        return attrs["http_method"].strip().upper(), attrs["path"].strip()
 
     # ── 参数提取 ──────────────────────────────────────────
 

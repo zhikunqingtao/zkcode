@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { useMessageStore } from '../messageStore';
+import { buildTurns, isInstructionalUserMessage } from '../selectors/turnProjection';
+import { splitTurnLayers } from '../selectors/turnSections';
 import type { Message } from '@/types';
 
 describe('MessageStore', () => {
@@ -379,7 +381,14 @@ describe('MessageStore', () => {
                 timestamp: 1,
             },
             {
+                uuid: 'user-example',
+                type: 'user',
+                content: [{ type: 'text', text: '<task-result id="example">text</task-result>' }],
+                timestamp: 2,
+            },
+            {
                 uuid: 'runtime-child-result',
+                meta: { taskResult: true },
                 type: 'user',
                 content: [{
                     type: 'text',
@@ -399,8 +408,44 @@ describe('MessageStore', () => {
 
         expect(useMessageStore.getState().messages.map(message => message.uuid)).toEqual([
             'human-request',
+            'user-example',
             'assistant-result',
         ]);
+    });
+
+    it('preserves each continued segment but shows a single answer on restore and reconciliation', () => {
+        const user = (uuid: string, meta?: Record<string, unknown>): Message => ({
+            type: 'user', uuid, timestamp: 1, content: [{ type: 'text', text: 'continue' }], meta,
+        });
+        const segment = (uuid: string, stopReason: string): Message => ({
+            type: 'assistant', uuid, timestamp: 2, content: [{ type: 'text', text: uuid }], stopReason,
+            usage: { inputTokens: 1, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+        });
+        const marker = { runtimeRecovery: true, outputContinuation: true };
+        const history = [
+            user('human'), user('retry', { runtimeRecovery: true }), user('hint', { runtimeRecoveryHint: true }),
+            segment('A', 'max_tokens'), user('continue-1', marker), segment('B', 'max_tokens'),
+            user('continue-2', marker), segment('C', 'end_turn'),
+        ];
+        const original = structuredClone(history);
+        for (const index of [1, 2, 4, 6]) expect(isInstructionalUserMessage(history[index])).toBe(false);
+        const checkAnswer = (messages: Message[]) => {
+            const turns = buildTurns(messages);
+            expect(turns).toHaveLength(1);
+            expect(turns[0].messages.map(message => message.uuid)).toEqual(['human', 'A', 'B', 'C']);
+            expect(splitTurnLayers(turns[0])).toMatchObject({
+                instruction: { uuid: 'human' }, steering: [], process: [],
+                answer: { uuid: 'C', content: [{ type: 'text', text: 'ABC' }] },
+            });
+        };
+        checkAnswer(history);
+        const store = useMessageStore.getState();
+        store.restoreSessionSnapshot(history, []);
+        checkAnswer(useMessageStore.getState().messages);
+        expect(store.reconcileCommittedRun(null, history)).toBe(true);
+        checkAnswer(useMessageStore.getState().messages);
+        expect(useMessageStore.getState().messages).toMatchObject([original[0], original[3], original[5], original[7]]);
+        expect(history).toEqual(original);
     });
 
 });

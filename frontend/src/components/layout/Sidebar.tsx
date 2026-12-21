@@ -61,9 +61,10 @@ import { ActivityStream } from '@/components/apos/ActivityStream';
 import { FeatureFlagPanel } from '@/components/apos/FeatureFlagPanel';
 import { SessionFileExplorer } from '@/components/apos/SessionFileExplorer';
 import { dispatchNewAuthorizedSessionRequest } from '@/services/authorizedSession';
+import { SessionTaskFinder } from '@/components/session/SessionTaskFinder';
 import { activateSessionCandidate } from '@/services/sessionActivation';
 import { generateUUID } from '@/utils/uuid';
-import type { TaskState } from '@/types';
+import type { TaskDependencySnapshot, TaskState } from '@/types';
 import { taskTitle } from '@/utils/workbenchPresentation';
 import { normalizeThemeMode, useConfigStore } from '@/store/configStore';
 import { useViewportWidth } from '@/hooks/useResponsive';
@@ -696,7 +697,7 @@ function SessionList({ onCollapse, onSessionActivated, onBack }: { onCollapse?: 
     const handleSwitchSession = useCallback(async (sessionId: string) => {
         if (sessionId === currentSessionId) {
             onSessionActivated?.();
-            return;
+            return true;
         }
         const result = await activateSessionCandidate(sessionId);
         if (result.status === 'activated') {
@@ -711,6 +712,7 @@ function SessionList({ onCollapse, onSessionActivated, onBack }: { onCollapse?: 
                 message: `切换会话失败：${result.error.message}`,
             });
         }
+        return result.status === 'activated';
     }, [currentSessionId, onSessionActivated]);
 
     // 新建会话
@@ -790,13 +792,13 @@ function SessionList({ onCollapse, onSessionActivated, onBack }: { onCollapse?: 
 
             {/* 新建按钮 + 搜索框（§7.5 配方） */}
             <div className="px-2 pb-2 space-y-2 border-b border-hairline shrink-0">
-                <button
-                    onClick={handleNewSession}
-                    className={PANEL_NEW_BUTTON_CLASS}
-                >
-                    <Plus className="w-4 h-4" />
-                    新建会话
-                </button>
+                <div className="flex items-stretch gap-2">
+                    <button onClick={handleNewSession} className={PANEL_NEW_BUTTON_CLASS}>
+                        <Plus className="w-4 h-4" />
+                        新建会话
+                    </button>
+                    <SessionTaskFinder sessionId={currentSessionId} onSelect={handleSwitchSession} />
+                </div>
                 <PanelSearchBox
                     value={query}
                     onChange={handleQueryChange}
@@ -974,6 +976,14 @@ function SessionList({ onCollapse, onSessionActivated, onBack }: { onCollapse?: 
 }
 
 // Task Panel Component
+function restoredDependencyLabel(edge: TaskDependencySnapshot): string {
+    const lifecycle = edge.lifecyclePolicy === 'attached' ? '依附父任务' : '独立任务';
+    const result = edge.resultVersion == null ? '尚无结果'
+        : edge.consumedResultVersion === edge.resultVersion ? '已有结果消费凭证' : '最新结果尚无消费凭证';
+    const inbox = edge.pendingInboxCount > 0 ? ` · 原运行有 ${edge.pendingInboxCount} 条待处理消息` : '';
+    return `恢复时 · ${lifecycle} · ${result}${inbox}`;
+}
+
 function TaskPanel({ tasks, onClear }: { tasks: Map<string, TaskState>; onClear: () => void }) {
     const [expandedTasks, setExpandedTasks] = useState<Set<string>>(new Set());
 
@@ -1049,6 +1059,11 @@ function TaskPanel({ tasks, onClear }: { tasks: Map<string, TaskState>; onClear:
 
                     {expandedTasks.has(taskId) && (
                         <div className="ml-9 mt-1 space-y-1">
+                            {task.restoredDependency && (
+                                <p className="text-[13px] leading-relaxed text-t2">
+                                    {restoredDependencyLabel(task.restoredDependency)}
+                                </p>
+                            )}
                             {task.progress !== undefined && (
                                 <div className="h-1.5 bg-sunken2 rounded-full overflow-hidden">
                                     <div

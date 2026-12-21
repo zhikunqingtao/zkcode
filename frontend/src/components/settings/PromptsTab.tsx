@@ -12,7 +12,7 @@ import type { McpPrompt } from '@/types';
 export function PromptsTab() {
   const {
     prompts, selectedPrompt, promptResult,
-    loadingPrompts, executingPrompt,
+    loadingPrompts, executingPrompt, promptLoadError,
     fetchPrompts, executePrompt, selectPrompt, clearPromptResult,
   } = useMcpStore();
 
@@ -66,7 +66,9 @@ export function PromptsTab() {
         </button>
       </div>
 
-      {loadingPrompts && prompts.length === 0 ? (
+      {promptLoadError ? (
+        <p role="alert" className="text-sm text-err">{promptLoadError}</p>
+      ) : loadingPrompts && prompts.length === 0 ? (
         <div className="text-center text-t3 py-8">Loading prompts...</div>
       ) : prompts.length === 0 ? (
         <div className="text-center text-t3 py-8">
@@ -84,7 +86,7 @@ export function PromptsTab() {
                 <div className="space-y-2">
                   {serverPrompts.map((prompt) => (
                     <button
-                      key={`${prompt.serverName}-${prompt.name}`}
+                      key={JSON.stringify([prompt.serverName, prompt.name])}
                       onClick={() => selectPrompt(prompt)}
                       className={`panel-control w-full text-left p-3 rounded-xl border transition-interactive duration-fast
                         focus-visible:outline-hidden focus-visible:ring-[3px] focus-visible:ring-accent2-ring
@@ -137,9 +139,10 @@ export function PromptsTab() {
                 <div className="border-t border-hairline pt-3">
                   <h5 className="text-[13px] font-semibold text-t3 uppercase mb-2">Arguments</h5>
                   <PromptArgsForm
+                    key={JSON.stringify([selectedPrompt.serverName, selectedPrompt.name, selectedPrompt.arguments])}
                     arguments={selectedPrompt.arguments}
                     onSubmit={handleExecute}
-                    executing={executingPrompt}
+                    executing={executingPrompt || loadingPrompts}
                   />
                 </div>
 

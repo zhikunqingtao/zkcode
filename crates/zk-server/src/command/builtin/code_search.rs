@@ -10,6 +10,9 @@ impl Command for CodeSearchCommand {
     fn name(&self) -> &'static str {
         "code-search"
     }
+    fn aliases(&self) -> &'static [&'static str] {
+        &["search", "find", "grep"]
+    }
     fn description(&self) -> &'static str {
         "向当前会话发起代码内容搜索请求（由 Grep 执行）"
     }

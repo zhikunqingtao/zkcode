@@ -49,8 +49,10 @@
 //! 密钥留在各 provider 的 [`crate::secret::ApiKeyRing`] 内（Debug 脱敏）；
 //! 注册表自身的 `Debug` 只输出 provider 名与模型面。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
@@ -89,6 +91,108 @@ const COMPLETION_RETRY_DELAYS_MS: [u64; COMPLETION_PERSIST_ATTEMPTS - 1] = [10, 
 tokio::task_local! {
     // Diagnostic attribution only. The ledger remains the sole allocator and owner.
     static PHYSICAL_CALL_ID: Option<Arc<str>>;
+    static BODY_CLOCK: Arc<BodyClock>;
+}
+
+/// One clock per physical attempt. Only actual response reads count, even when
+/// one transport read yields several SSE lines or replays a completed response.
+#[derive(Default)]
+struct BodyClock {
+    upload: OnceLock<Upload>,
+    headers: OnceLock<(u16, Instant)>,
+    first_byte: OnceLock<Instant>,
+    batch: AtomicU64,
+}
+
+struct Upload {
+    start: Instant,
+    size: usize,
+    progress: tokio::sync::watch::Receiver<(usize, tokio::time::Instant)>,
+}
+
+pub(crate) fn observe_upload(
+    size: usize,
+    progress: &tokio::sync::watch::Receiver<(usize, tokio::time::Instant)>,
+) {
+    let _ = BODY_CLOCK.try_with(|clock| {
+        clock.upload.get_or_init(|| Upload {
+            start: Instant::now(),
+            size,
+            progress: progress.clone(),
+        });
+    });
+}
+
+pub(crate) fn observe_headers(status: u16) {
+    let _ = BODY_CLOCK.try_with(|clock| {
+        clock.headers.get_or_init(|| (status, Instant::now()));
+    });
+}
+
+impl BodyClock {
+    fn snapshot(&self) -> Option<zk_protocol::model::LlmTransport> {
+        let upload = self.upload.get()?;
+        let offset = |at: Instant| {
+            i64::try_from(at.duration_since(upload.start).as_millis()).unwrap_or(i64::MAX)
+        };
+        Some(zk_protocol::model::LlmTransport {
+            request_bytes: i64::try_from(upload.size).ok()?,
+            consumed_bytes: i64::try_from(upload.progress.borrow().0).ok()?,
+            http_status: self.headers.get().map(|(status, _)| *status),
+            headers_ms: self.headers.get().map(|(_, at)| offset(*at)),
+            first_byte_ms: self.first_byte.get().copied().map(offset),
+            body_reads: i64::try_from(self.batch.load(AtomicOrdering::Relaxed)).ok()?,
+            elapsed_ms: offset(Instant::now()),
+        })
+    }
+}
+
+pub(crate) fn observe_body_read(chunk: &Result<bytes::Bytes, reqwest::Error>) {
+    if chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+        let _ = BODY_CLOCK.try_with(|clock| {
+            clock.first_byte.get_or_init(Instant::now);
+            clock.batch.fetch_add(1, AtomicOrdering::Relaxed);
+        });
+    }
+}
+
+#[derive(Default)]
+struct StreamTiming {
+    conversation: bool,
+    clock: Arc<BodyClock>,
+    first_output_batch: Option<u64>,
+    multiple_batches: bool,
+    replaying: bool,
+}
+
+impl StreamTiming {
+    fn observe(&mut self, event: &ProviderEvent) {
+        let generated = match event {
+            ProviderEvent::TextDelta { text } => !text.is_empty(),
+            ProviderEvent::ThinkingDelta { thinking } => !thinking.is_empty(),
+            ProviderEvent::ResponseState { .. } => {
+                self.replaying = true;
+                false
+            }
+            ProviderEvent::ToolInputDelta { delta, .. } => !self.replaying && !delta.is_empty(),
+            _ => false,
+        };
+        if generated {
+            let batch = self.clock.batch.load(AtomicOrdering::Relaxed);
+            if batch != 0 {
+                self.multiple_batches |= *self.first_output_batch.get_or_insert(batch) != batch;
+            }
+        }
+    }
+
+    fn duration_us(&self, status: LlmCallStatus) -> Option<i64> {
+        if status != LlmCallStatus::Completed || !self.multiple_batches {
+            return None;
+        }
+        i64::try_from(self.clock.first_byte.get()?.elapsed().as_micros())
+            .ok()
+            .filter(|duration| *duration > 0)
+    }
 }
 
 pub(crate) fn diagnostic_call_id() -> Option<Arc<str>> {
@@ -100,12 +204,15 @@ fn attributed_provider_stream(
     request: ChatRequest,
     cancel: CancellationToken,
     call_id: Option<&str>,
+    clock: Arc<BodyClock>,
 ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
     let call_id = call_id.map(Arc::<str>::from);
     let mut stream =
         PHYSICAL_CALL_ID.sync_scope(call_id.clone(), || provider.chat_stream(request, cancel))?;
     Ok(futures::stream::poll_fn(move |cx| {
-        PHYSICAL_CALL_ID.sync_scope(call_id.clone(), || stream.as_mut().poll_next(cx))
+        PHYSICAL_CALL_ID.sync_scope(call_id.clone(), || {
+            BODY_CLOCK.sync_scope(clock.clone(), || stream.as_mut().poll_next(cx))
+        })
     })
     .boxed())
 }
@@ -186,19 +293,22 @@ fn provider_concurrency_limit(name: &str) -> usize {
 #[derive(Clone)]
 struct ProviderSlot {
     provider: Arc<dyn ChatProvider>,
+    endpoint_digest: Option<String>,
     breaker: Arc<CircuitBreaker>,
     concurrency: Arc<Semaphore>,
     model_cooldowns: Arc<crate::model_cooldown::ModelCooldowns>,
 }
 
 /// 多提供商注册表（自身即 [`ChatProvider`]）。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ProviderRegistry {
     providers: HashMap<String, ProviderSlot>,
     order: Vec<String>,
     model_index: HashMap<String, String>,
     model_order: Vec<String>,
     default_model: String,
+    default_tier: Option<String>,
+    model_aliases: HashMap<&'static str, String>,
     fallback_chain: Vec<String>,
     retry_policy: RetryPolicy,
 }
@@ -210,6 +320,8 @@ impl std::fmt::Debug for ProviderRegistry {
             .field("models", &self.model_order)
             .field("model_index", &self.model_index)
             .field("default_model", &self.default_model)
+            .field("default_tier", &self.default_tier)
+            .field("model_aliases", &self.model_aliases.keys())
             .field("fallback_chain", &self.fallback_chain)
             .field("retry_policy", &self.retry_policy)
             .finish()
@@ -226,6 +338,7 @@ impl ProviderRegistry {
             retry_policy: RetryPolicy::foreground(),
             ..Self::default()
         }
+        .with_model_aliases(&BTreeMap::new())
     }
 
     /// 按配置列表装配（共享 HTTP client 单例）。
@@ -251,6 +364,12 @@ impl ProviderRegistry {
         let mut registry = Self::new();
         let mut default_seen = false;
         for config in configs {
+            use sha2::{Digest, Sha256};
+            let endpoint = format!(
+                "{:?}\n{}\n{}",
+                config.protocol, config.name, config.base_url
+            );
+            let digest = format!("{:x}", Sha256::digest(endpoint.as_bytes()));
             let name = config.name.clone();
             let models = config.models.clone();
             let default_model = config.default_model.clone();
@@ -262,9 +381,12 @@ impl ProviderRegistry {
                     Arc::new(AnthropicProvider::with_client(config, client.clone()))
                 }
             };
-            registry.register(name, provider, models);
+            registry.register(name.clone(), provider, models);
+            if let Some(slot) = registry.providers.get_mut(&name) {
+                slot.endpoint_digest = Some(digest);
+            }
             if !default_seen && !default_model.is_empty() {
-                registry.default_model = default_model;
+                registry = registry.with_default_model(default_model);
                 default_seen = true;
             }
         }
@@ -299,6 +421,7 @@ impl ProviderRegistry {
             name.clone(),
             ProviderSlot {
                 provider,
+                endpoint_digest: None,
                 breaker: Arc::new(CircuitBreaker::new()),
                 model_cooldowns: Arc::default(),
                 concurrency: Arc::new(Semaphore::new(provider_concurrency_limit(&name))),
@@ -319,10 +442,73 @@ impl ProviderRegistry {
     #[must_use]
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         let model = model.into();
-        if !model.trim().is_empty() {
-            self.default_model = model;
+        let model = model.trim();
+        if !model.is_empty() {
+            if crate::config::model_tier(model).is_some() && self.model_owner(model).is_none() {
+                // Keep the channel default as a concrete fallback. Re-resolve
+                // the selected tier whenever saved aliases or credentials change.
+                self.default_tier = Some(model.to_owned());
+            } else {
+                self.default_tier = None;
+                model.clone_into(&mut self.default_model);
+            }
         }
         self
+    }
+
+    /// Install saved tier overrides and higher-priority process overrides.
+    /// Targets are resolved against this registry, never against another channel.
+    #[must_use]
+    pub fn with_model_aliases(self, saved: &BTreeMap<String, String>) -> Self {
+        self.with_model_aliases_from(saved, |key| std::env::var(key).ok())
+    }
+
+    fn with_model_aliases_from(
+        mut self,
+        saved: &BTreeMap<String, String>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        self.model_aliases.clear();
+        for tier in crate::config::MODEL_TIERS {
+            let env = lookup(&format!("AGENT_MODEL_{}", tier.to_ascii_uppercase()));
+            let target = env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| saved.get(tier).map(|s| s.trim()));
+            if let Some(target) = target.filter(|s| !s.is_empty()) {
+                self.model_aliases.insert(tier, target.to_owned());
+            }
+        }
+        self
+    }
+
+    fn tier_target(&self, tier: &str) -> Option<&str> {
+        let target = self.model_aliases.get(tier)?;
+        // A legacy gateway accepts custom concrete IDs. Do not forward an
+        // unresolved tier, a retired ID or a chain of aliases to that endpoint.
+        (self.model_owner(target).is_some()
+            || (self.model_order.is_empty()
+                && self.order.len() == 1
+                && !crate::config::retired_model(target)
+                && crate::config::model_tier(target).is_none()))
+        .then_some(target)
+    }
+
+    /// Resolve only known tiers. Unknown explicit IDs remain subject to ordinary
+    /// validation, including the existing single-gateway custom model contract.
+    #[must_use]
+    pub fn resolve_model_alias<'a>(&'a self, model: &'a str) -> &'a str {
+        let model = model.trim();
+        if self.model_owner(model).is_some() {
+            return model;
+        }
+        match crate::config::model_tier(model) {
+            Some(tier) => self
+                .tier_target(tier)
+                .unwrap_or_else(|| self.effective_default_model()),
+            None => model,
+        }
     }
 
     /// 设置模型降级链（链式）。
@@ -370,6 +556,16 @@ impl ProviderRegistry {
     /// 首个模型。模型清单为空时保留 Phase 1 自定义默认模型。
     #[must_use]
     pub fn effective_default_model(&self) -> &str {
+        if let Some(model) = &self.default_tier {
+            if self.model_owner(model).is_some() {
+                return model;
+            }
+            if let Some(target) =
+                crate::config::model_tier(model).and_then(|tier| self.tier_target(tier))
+            {
+                return target;
+            }
+        }
         if self.model_order.is_empty() && self.default_model.trim().is_empty() {
             DEFAULT_MODEL
         } else if self.model_order.is_empty() || self.model_index.contains_key(&self.default_model)
@@ -424,6 +620,7 @@ impl ProviderRegistry {
     /// and breaker state while retaining the registry's physical-call ledger.
     #[must_use]
     pub fn isolated_provider(&self, name: &str, model: &str) -> Option<Self> {
+        let model = self.resolve_model_alias(model);
         if self.resolve_provider(model) != Some(name) {
             return None;
         }
@@ -440,6 +637,21 @@ impl ProviderRegistry {
         Some(isolated)
     }
 
+    /// Bind a recovery request to a configured physical model and endpoint.
+    /// No model aliases, provider fallback or automatic request retries.
+    #[must_use]
+    pub fn recovery_target(&self, model: &str) -> Option<(&str, Self)> {
+        if self.resolve_model_alias(model) != model {
+            return None;
+        }
+        let name = self.model_owner(model)?;
+        let digest = self.providers.get(name)?.endpoint_digest.as_deref()?;
+        let isolated = self
+            .isolated_provider(name, model)?
+            .with_retry_policy(RetryPolicy::none());
+        Some((digest, isolated))
+    }
+
     /// 模型的**严格**归属 provider（未注册该模型时 `None`）。
     #[must_use]
     pub fn model_owner(&self, model: &str) -> Option<&str> {
@@ -449,6 +661,7 @@ impl ProviderRegistry {
     /// 声明了模型目录时严格匹配。旧式单网关无目录时保留自定义模型透传。
     #[must_use]
     pub fn resolve_provider(&self, model: &str) -> Option<&str> {
+        let model = self.resolve_model_alias(model);
         if self.model_order.is_empty() && self.order.len() == 1 && !model.trim().is_empty() {
             return Some(self.order[0].as_str());
         }
@@ -470,19 +683,21 @@ impl ProviderRegistry {
     /// 候选模型序（请求模型 + 可路由的降级链后继，去重截断到 [`MAX_FALLBACK_DEPTH`]）。
     #[must_use]
     pub fn candidate_models(&self, model: &str) -> Vec<String> {
+        let model = self.resolve_model_alias(model);
         let mut models = vec![model.to_owned()];
         let start = self
             .fallback_chain
             .iter()
-            .position(|candidate| candidate == model)
+            .position(|candidate| self.resolve_model_alias(candidate) == model)
             .map_or(0, |index| index + 1);
         for next in self.fallback_chain.iter().skip(start) {
+            let next = self.resolve_model_alias(next);
             if models.len() >= MAX_FALLBACK_DEPTH {
                 break;
             }
             // Check before taking a slot so stale IDs cannot crowd out a valid fallback.
-            if self.resolve_provider(next).is_some() && !models.contains(next) {
-                models.push(next.clone());
+            if self.resolve_provider(next).is_some() && !models.iter().any(|m| m == next) {
+                models.push(next.to_owned());
             }
         }
         models
@@ -507,15 +722,16 @@ impl ProviderRegistry {
                 ),
             });
         }
-        let mut models = vec![request.model.clone()];
+        let mut models = vec![self.resolve_model_alias(&request.model).to_owned()];
         for model in chain {
+            let model = self.resolve_model_alias(model);
             if self.model_owner(model).is_none() {
                 return Err(ProviderError::Preflight {
                     message: format!("UNCONFIGURED_FALLBACK_MODEL: '{model}'"),
                 });
             }
-            if !models.contains(model) {
-                models.push(model.clone());
+            if !models.iter().any(|m| m == model) {
+                models.push(model.to_owned());
             }
         }
         Ok(models)
@@ -540,6 +756,7 @@ impl ProviderRegistry {
             candidates.push(Candidate {
                 model,
                 provider_name: name.to_owned(),
+                endpoint_digest: slot.endpoint_digest.clone(),
                 provider: slot.provider.clone(),
                 breaker: slot.breaker.clone(),
                 concurrency: Arc::clone(&slot.concurrency),
@@ -575,6 +792,7 @@ impl ProviderRegistry {
 struct Candidate {
     model: String,
     provider_name: String,
+    endpoint_digest: Option<String>,
     provider: Arc<dyn ChatProvider>,
     breaker: Arc<CircuitBreaker>,
     concurrency: Arc<Semaphore>,
@@ -587,10 +805,24 @@ impl Candidate {
         let mut physical = request.clone();
         physical.model.clone_from(&self.model);
 
-        // The root model was validated before the registry was called, but a
-        // fallback is a different execution target. Re-run every capability
-        // check that affects the wire request; otherwise tool/vision/thinking
-        // support here used to be inherited incorrectly from the failed model.
+        // A skill or model switch can change the primary route between turns.
+        // Never infer the owner of untagged history from the new request.
+        physical.messages.retain_mut(|message| {
+            let same_route = message.provider_state.as_ref().is_some_and(|origin| {
+                origin.model == self.model && origin.provider == self.provider_name
+            });
+            if same_route {
+                return true;
+            }
+            message.thinking = None;
+            message.provider_state = None;
+            // Stripping private state can leave an empty assistant turn.
+            message.role != crate::Role::Assistant
+                || !message.content.trim().is_empty()
+                || !message.tool_calls.is_empty()
+                || !message.images.is_empty()
+        });
+        // Re-check capabilities against the physical model before network I/O.
         if self.model != request.model {
             let capabilities = crate::capabilities_for(&self.model);
             let image_count = request
@@ -648,23 +880,35 @@ impl Candidate {
     ) -> Result<Attempt, ProviderError> {
         let requested_model = request.model.clone();
         let observer = request.call_observer.clone();
-        let pending_start = request.execution.clone().zip(observer.as_ref()).map(
-            |(attribution, _)| LlmCallStarted {
-                call_id: uuid::Uuid::new_v4().to_string(),
-                attribution,
-                provider: self.provider_name.clone(),
-                model: self.model.clone(),
-                route: serde_json::json!({
-                    "kind": request.execution.as_ref().map_or("unknown", |value| value.kind.as_str()),
-                    "requestedModel": requested_model,
-                    "reason": reason,
-                    "physicalAttempt": physical_attempt,
-                })
-                .to_string(),
-                provider_request_id: None,
-            },
-        );
+        let pending_start =
+            request
+                .execution
+                .clone()
+                .zip(observer.as_ref())
+                .map(|(attribution, _)| LlmCallStarted {
+                    call_id: uuid::Uuid::new_v4().to_string(),
+                    provider: self.provider_name.clone(),
+                    model: self.model.clone(),
+                    route: serde_json::json!({
+                        "kind": attribution.kind,
+                        "requestId": attribution.request_id.map(|id| id.to_string()),
+                        "requestedModel": requested_model,
+                        "endpointSha256": self.endpoint_digest,
+                        "reason": reason,
+                        "physicalAttempt": physical_attempt,
+                    })
+                    .to_string(),
+                    attribution,
+                    provider_request_id: None,
+                });
         let call_id = pending_start.as_ref().map(|call| call.call_id.clone());
+        let timing = StreamTiming {
+            conversation: request
+                .execution
+                .as_ref()
+                .is_some_and(|owner| owner.kind == "conversation"),
+            ..StreamTiming::default()
+        };
         let physical_request = self.physical_request(request)?;
         // An observed request is admitted durably before the concrete stream is
         // constructed. Providers are allowed to start network I/O eagerly from
@@ -685,6 +929,7 @@ impl Candidate {
                     physical_request,
                     cancel.clone(),
                     call_id.as_deref(),
+                    timing.clock.clone(),
                 )?),
                 None,
             )
@@ -694,6 +939,7 @@ impl Candidate {
             pending_provider_start,
             breaker: self.breaker.clone(),
             produced_content: false,
+            reasoning: ReasoningState::None,
             candidate: self.clone(),
             retry: RetryState::new(self.retry_policy.clone(), self.model.clone()),
             observer,
@@ -702,7 +948,8 @@ impl Candidate {
             terminal_task: None,
             lifecycle_runtime: None,
             call_id,
-            usage: None,
+            timing,
+            usage: AttemptUsage::Missing,
             last_error: None,
             lookahead_event: None,
             deferred_terminal_events: VecDeque::new(),
@@ -715,12 +962,40 @@ impl Candidate {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AttemptUsage {
+    Missing,
+    Partial(zk_protocol::Usage),
+    Complete(zk_protocol::Usage),
+}
+
+impl AttemptUsage {
+    fn counts(self) -> Option<zk_protocol::Usage> {
+        match self {
+            Self::Missing => None,
+            Self::Partial(counts) | Self::Complete(counts) => Some(counts),
+        }
+    }
+
+    fn is_complete(self) -> bool {
+        matches!(self, Self::Complete(_))
+    }
+}
+
+enum ReasoningState {
+    None,
+    Plain,
+    // Provider state can arrive before or after the visible thinking deltas.
+    ProviderState,
+}
+
 /// 进行中的一次尝试（含重启所需的候选与跨重试累计的重试账本）。
 struct Attempt {
     stream: Option<BoxStream<'static, ProviderEvent>>,
     pending_provider_start: Option<PendingProviderStart>,
     breaker: Arc<CircuitBreaker>,
     produced_content: bool,
+    reasoning: ReasoningState,
     candidate: Candidate,
     retry: RetryState,
     observer: Option<Arc<dyn LlmCallObserver>>,
@@ -735,7 +1010,8 @@ struct Attempt {
     terminal_task: Option<JoinHandle<Result<(), String>>>,
     lifecycle_runtime: Option<Handle>,
     call_id: Option<String>,
-    usage: Option<zk_protocol::Usage>,
+    timing: StreamTiming,
+    usage: AttemptUsage,
     /// Last provider error already exposed downstream without switching the
     /// physical attempt. EOF turns it into Failed; a later Finish supersedes it.
     last_error: Option<ProviderError>,
@@ -761,6 +1037,54 @@ struct PendingProviderStart {
 }
 
 impl Attempt {
+    fn terminal_error_code(&self, error: &ProviderError, request: &ChatRequest) -> String {
+        if let ProviderError::Http {
+            status: status @ (400 | 413 | 422),
+            message,
+            ..
+        } = error
+            && request
+                .execution
+                .as_ref()
+                .is_some_and(|owner| matches!(owner.kind.as_str(), "conversation" | "subAgent"))
+            && !self.produced_content
+            && self.last_error.is_none()
+            && self.usage.counts().is_none()
+            && self
+                .timing
+                .clock
+                .headers
+                .get()
+                .is_some_and(|(observed, _)| observed == status)
+            && crate::error::is_context_length_rejection(message)
+        {
+            // The server rejected the input. Keep usage unknown and record
+            // the reason separately from the observed HTTP transport status.
+            return "PROVIDER_CONTEXT_REJECTED".to_owned();
+        }
+        provider_error_code(error)
+    }
+
+    fn failed_before_dispatch(&self, error: &ProviderError) -> bool {
+        if self.produced_content
+            || self.usage.counts().is_some()
+            || !self.deferred_terminal_events.is_empty()
+        {
+            return false;
+        }
+        match error {
+            ProviderError::Preflight { .. } => true,
+            // A bare Connect from a custom provider has no upload evidence.
+            ProviderError::Connect { .. } => self.timing.clock.snapshot().is_some_and(|t| {
+                t.request_bytes > 0
+                    && t.consumed_bytes == 0
+                    && t.http_status.is_none()
+                    && t.body_reads == 0
+            }),
+            _ => false,
+        }
+    }
+
     async fn ensure_started(&mut self, cancel: &CancellationToken) -> Result<bool, String> {
         if self.permit.is_none() {
             let permit = tokio::select! {
@@ -807,6 +1131,7 @@ impl Attempt {
                     pending.request,
                     pending.cancel,
                     self.call_id.as_deref(),
+                    self.timing.clock.clone(),
                 ) {
                     Ok(stream) => stream,
                     Err(error) => {
@@ -841,7 +1166,11 @@ impl Attempt {
                 call_id,
                 model: self.model.clone(),
                 status,
-                usage: self.usage,
+                usage: self.usage.counts(),
+                usage_complete: self.usage.is_complete(),
+                stream_duration_us: self.timing.duration_us(status),
+                transport: self.timing.clock.snapshot(),
+                conversation: self.timing.conversation,
                 error_code,
             };
             let runtime = match self.lifecycle_runtime.clone() {
@@ -916,9 +1245,17 @@ impl Drop for Attempt {
         }
 
         let observer = self.observer.take();
-        let call_id = self.call_id.take();
-        let model = self.model.clone();
-        let usage = self.usage;
+        let completion = self.call_id.take().map(|call_id| LlmCallFinished {
+            call_id,
+            model: self.model.clone(),
+            status: LlmCallStatus::Cancelled,
+            usage: self.usage.counts(),
+            usage_complete: self.usage.is_complete(),
+            stream_duration_us: None,
+            transport: self.timing.clock.snapshot(),
+            conversation: self.timing.conversation,
+            error_code: Some("STREAM_DROPPED".to_owned()),
+        });
         if let Some(start_task) = self.start_task.take() {
             let Some(runtime) = runtime else {
                 tracing::error!("in-flight LLM start lost its caretaker during runtime teardown");
@@ -930,16 +1267,9 @@ impl Drop for Attempt {
                 let _permit = permit;
                 match start_task.await {
                     Ok(Ok(())) => {
-                        let (Some(observer), Some(call_id)) = (observer, call_id) else {
+                        let (Some(observer), Some(completion)) = (observer, completion) else {
                             tracing::error!("successful LLM start had no completion identity");
                             return;
-                        };
-                        let completion = LlmCallFinished {
-                            call_id,
-                            model,
-                            status: LlmCallStatus::Cancelled,
-                            usage,
-                            error_code: Some("STREAM_DROPPED".to_owned()),
                         };
                         if persist_completion_with_retry(&observer, &completion).await.is_err()
                         {
@@ -958,16 +1288,10 @@ impl Drop for Attempt {
         if !self.started {
             return;
         }
-        let (Some(runtime), Some(observer), Some(call_id)) = (runtime, observer, call_id) else {
+        let (Some(runtime), Some(observer), Some(completion)) = (runtime, observer, completion)
+        else {
             tracing::error!("started physical LLM call lost its drop completion identity");
             return;
-        };
-        let completion = LlmCallFinished {
-            call_id,
-            model,
-            status: LlmCallStatus::Cancelled,
-            usage,
-            error_code: Some("STREAM_DROPPED".to_owned()),
         };
         runtime.spawn(async move {
             let _permit = permit;
@@ -998,6 +1322,17 @@ impl ChatProvider for ProviderRegistry {
     }
 
     fn validate_request_options(&self, request: &ChatRequest) -> Result<(), ProviderError> {
+        let model = self.resolve_model_alias(&request.model);
+        let normalized;
+        let request = if model == request.model {
+            request
+        } else {
+            normalized = ChatRequest {
+                model: model.to_owned(),
+                ..request.clone()
+            };
+            &normalized
+        };
         self.request_candidate_models(request)?;
         let name = self
             .resolve_provider(&request.model)
@@ -1015,10 +1350,18 @@ impl ChatProvider for ProviderRegistry {
 
     fn chat_stream(
         &self,
-        request: ChatRequest,
+        mut request: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+        let model = self.resolve_model_alias(&request.model);
+        if model != request.model {
+            let resolved = model.to_owned();
+            request.model = resolved;
+        }
         self.validate_request_options(&request)?;
+        if let Some(owner) = &mut request.execution {
+            owner.request_id.get_or_insert_with(uuid::Uuid::new_v4);
+        }
         let models = self.request_candidate_models(&request)?;
         let candidates = self.candidates_for(models);
         if candidates.is_empty() {
@@ -1209,7 +1552,7 @@ fn fallback_stream(state: FallbackState) -> impl Stream<Item = ProviderEvent> + 
                                 .current
                                 .as_ref()
                                 .expect("current attempt checked above");
-                            (attempt.observer.is_some(), attempt.usage.is_none())
+                            (attempt.observer.is_some(), !attempt.usage.is_complete())
                         };
                         if let Err(error) = state
                             .current
@@ -1266,73 +1609,72 @@ fn fallback_stream(state: FallbackState) -> impl Stream<Item = ProviderEvent> + 
                             .candidate
                             .model_cooldowns
                             .success(&completed.candidate.model);
+                        // Bind plain reasoning to the route that produced it
+                        // before the engine persists the turn or checkpoint.
+                        if matches!(completed.reasoning, ReasoningState::Plain) {
+                            state.ready_events.push_back(ProviderEvent::ResponseState {
+                                state: crate::ProviderResponseState {
+                                    provider: completed.candidate.provider_name.clone(),
+                                    model: completed.model.clone(),
+                                    output: Vec::new(),
+                                },
+                            });
+                        }
                         state
                             .ready_events
                             .append(&mut completed.deferred_terminal_events);
                         continue;
                     }
 
-                    let (status, error_code, terminal_error) = if state.cancel.is_cancelled() {
-                        (
-                            LlmCallStatus::Cancelled,
-                            Some(provider_error_code(&ProviderError::Cancelled)),
-                            None,
-                        )
-                    } else if let Some(error) = state
-                        .current
-                        .as_ref()
-                        .expect("current attempt checked above")
-                        .last_error
-                        .clone()
-                    {
-                        (
-                            LlmCallStatus::Failed,
-                            Some(provider_error_code(&error)),
-                            Some(error),
-                        )
-                    } else {
-                        (LlmCallStatus::Completed, None, None)
-                    };
-                    if let Err(error) = state
+                    // A provider may terminate without a final event. Preserve
+                    // reported usage, but never treat bare EOF as a model finish.
+                    let attempt = state
                         .current
                         .as_mut()
-                        .expect("current attempt checked above")
-                        .finish(status, error_code)
+                        .expect("current attempt checked above");
+                    let cancelled = state.cancel.is_cancelled();
+                    let emit_error = !cancelled && attempt.last_error.is_none();
+                    let (status, error) =
+                        if cancelled {
+                            (LlmCallStatus::Cancelled, ProviderError::Cancelled)
+                        } else {
+                            let error = attempt.last_error.take().unwrap_or_else(|| {
+                                ProviderError::Stream {
+                                    code: "INCOMPLETE_MODEL_STREAM".into(),
+                                    message: "provider stream ended without a finish event".into(),
+                                }
+                            });
+                            (LlmCallStatus::Failed, error)
+                        };
+                    if let Err(ledger_error) = attempt
+                        .finish(status, Some(provider_error_code(&error)))
                         .await
                     {
                         state.current = None;
                         return Some((
                             ProviderEvent::Error {
                                 error: ProviderError::Config {
-                                    message: format!("LLM_LEDGER_FINISH_FAILED: {error}"),
+                                    message: format!("LLM_LEDGER_FINISH_FAILED: {ledger_error}"),
                                 },
                             },
                             state,
                         ));
                     }
-                    if let Some(error) = terminal_error {
-                        state
-                            .current
-                            .as_ref()
-                            .expect("current attempt checked above")
-                            .breaker
-                            .record_error(&error);
+                    if !cancelled {
+                        attempt.breaker.record_error(&error);
                     }
-                    return None;
+                    state.current = None;
+                    return emit_error.then_some((ProviderEvent::Error { error }, state));
                 }
                 Some(ProviderEvent::Error { error }) => {
-                    if let Some(attempt) = &state.current {
+                    if let Some(attempt) = &mut state.current {
                         attempt
                             .candidate
                             .model_cooldowns
                             .record(&attempt.candidate.model, &error);
-                    }
-                    if matches!(error, ProviderError::Preflight { .. })
-                        && let Some(attempt) = state.current.as_mut()
-                    {
-                        // Explicit transport proof: this request never reached the LLM.
-                        // This is not a replacement for absent provider-reported usage.
-                        attempt.usage = Some(zk_protocol::Usage::default());
+                        if attempt.failed_before_dispatch(&error) {
+                            attempt.usage = AttemptUsage::Complete(zk_protocol::Usage::default());
+                        }
                     }
                     let finish_pending = state
                         .current
@@ -1581,12 +1923,13 @@ fn fallback_stream(state: FallbackState) -> impl Stream<Item = ProviderEvent> + 
                     // terminal error arrived. Persist Failed before exposing the
                     // Error so downstream consumers may stop immediately without
                     // racing Drop into a Cancelled replacement.
-                    if let Err(ledger_error) = state
+                    let attempt = state
                         .current
                         .as_mut()
-                        .expect("current attempt checked above")
-                        .finish(LlmCallStatus::Failed, Some(provider_error_code(&error)))
-                        .await
+                        .expect("current attempt checked above");
+                    let code = attempt.terminal_error_code(&error, &state.request);
+                    if let Err(ledger_error) =
+                        attempt.finish(LlmCallStatus::Failed, Some(code)).await
                     {
                         state.current = None;
                         return Some((
@@ -1611,12 +1954,13 @@ fn fallback_stream(state: FallbackState) -> impl Stream<Item = ProviderEvent> + 
                         if let ProviderEvent::UsageUpdate { usage } = &event {
                             // Multiple usage-only trailers are legal; the final one
                             // is authoritative for the durable physical-call ledger.
-                            attempt.usage = Some(*usage);
+                            attempt.usage = AttemptUsage::Complete(*usage);
                             attempt.deferred_terminal_events.push_back(event);
                             continue;
                         }
 
                         let kind = match event {
+                            ProviderEvent::PartialUsage { .. } => "partial_usage",
                             ProviderEvent::ResponseState { .. } => "response_state",
                             ProviderEvent::TextDelta { .. } => "text_delta",
                             ProviderEvent::ThinkingDelta { .. } => "thinking_delta",
@@ -1654,17 +1998,40 @@ fn fallback_stream(state: FallbackState) -> impl Stream<Item = ProviderEvent> + 
                         | ProviderEvent::ThinkingDelta { .. }
                         | ProviderEvent::ToolUseStart { .. }
                         | ProviderEvent::ToolInputDelta { .. } => {
+                            match &event {
+                                ProviderEvent::ThinkingDelta { thinking }
+                                    if !thinking.is_empty()
+                                        && matches!(attempt.reasoning, ReasoningState::None) =>
+                                {
+                                    attempt.reasoning = ReasoningState::Plain;
+                                }
+                                ProviderEvent::ResponseState { .. } => {
+                                    attempt.reasoning = ReasoningState::ProviderState;
+                                }
+                                _ => {}
+                            }
+                            attempt.timing.observe(&event);
                             attempt.produced_content = true;
                             return Some((event, state));
                         }
+                        ProviderEvent::PartialUsage { usage } => {
+                            attempt.produced_content |= usage.output_tokens > 0;
+                            if !attempt.usage.is_complete() {
+                                attempt.usage = AttemptUsage::Partial(*usage);
+                            }
+                            return Some((event, state));
+                        }
                         ProviderEvent::UsageUpdate { usage } => {
-                            attempt.usage = Some(*usage);
+                            // Some gateways report billed output before they expose
+                            // any visible text or tool IDs. Never replay that work.
+                            attempt.produced_content |= usage.output_tokens > 0;
+                            attempt.usage = AttemptUsage::Complete(*usage);
                             return Some((event, state));
                         }
                         ProviderEvent::Finish {
                             usage: Some(usage), ..
                         } => {
-                            attempt.usage = Some(*usage);
+                            attempt.usage = AttemptUsage::Complete(*usage);
                             attempt.deferred_terminal_events.push_back(event);
                         }
                         ProviderEvent::Finish { usage: None, .. } => {
@@ -1689,6 +2056,16 @@ fn provider_error_code(error: &ProviderError) -> String {
         ProviderError::Parse { .. } => "PROVIDER_PARSE".to_owned(),
         ProviderError::Config { .. } => "PROVIDER_CONFIG".to_owned(),
         ProviderError::Preflight { .. } => "PROVIDER_PREFLIGHT".to_owned(),
+        // Preserve only the adapter's allowlisted interruption codes. A remote
+        // service can populate arbitrary text in other stream codes.
+        ProviderError::Stream { code, .. }
+            if matches!(
+                error.diagnostic_code(),
+                "MODEL_RESPONSE_INTERRUPTED" | "MODEL_CONTENT_FILTERED" | "TRUNCATED_TOOL_CALLS"
+            ) =>
+        {
+            code.clone()
+        }
         ProviderError::Stream { .. } => "PROVIDER_STREAM_ERROR".to_owned(),
     }
 }
@@ -1707,6 +2084,47 @@ mod tests {
     use tokio::sync::Notify;
 
     type ScopeObservation = (String, &'static str, Option<Arc<str>>);
+
+    #[test]
+    fn timing_requires_output_across_real_body_reads_and_a_successful_finish() {
+        let mut timing = StreamTiming::default();
+        let text = ProviderEvent::TextDelta {
+            text: "output".into(),
+        };
+        let clock = timing.clock.clone();
+        BODY_CLOCK.sync_scope(clock.clone(), || {
+            observe_body_read(&Ok(bytes::Bytes::new()));
+            assert!(clock.first_byte.get().is_none());
+            observe_body_read(&Ok(bytes::Bytes::from_static(b": heartbeat\n")));
+            let started = *clock.first_byte.get().unwrap();
+            observe_body_read(&Ok(bytes::Bytes::from_static(b"response")));
+            timing.observe(&text);
+            timing.observe(&text);
+            assert_eq!(timing.duration_us(LlmCallStatus::Completed), None);
+            observe_body_read(&Ok(bytes::Bytes::from_static(b"response 2")));
+            timing.replaying = true;
+            timing.observe(&ProviderEvent::ToolInputDelta {
+                id: "a".into(),
+                delta: "{}".into(),
+            });
+            assert_eq!(timing.duration_us(LlmCallStatus::Completed), None);
+            timing.observe(&text);
+            assert_eq!(*clock.first_byte.get().unwrap(), started);
+            assert_eq!(timing.duration_us(LlmCallStatus::Failed), None);
+            assert_eq!(timing.duration_us(LlmCallStatus::Cancelled), None);
+            std::thread::sleep(Duration::from_millis(1));
+            assert!(
+                timing
+                    .duration_us(LlmCallStatus::Completed)
+                    .is_some_and(|us| us >= 1_000)
+            );
+        });
+        assert!(
+            StreamTiming::default()
+                .duration_us(LlmCallStatus::Completed)
+                .is_none()
+        );
+    }
 
     #[derive(Default)]
     struct DiagnosticScopeProbe {
@@ -2263,6 +2681,64 @@ mod tests {
     }
 
     #[test]
+    fn registered_ids_win_and_tier_defaults_do_not_cycle() {
+        let mut registry = ProviderRegistry::new();
+        registry.register(
+            "models",
+            Arc::new(ScriptedProvider::new("models", Vec::new())),
+            vec![
+                "channel-default".into(),
+                "small".into(),
+                "other".into(),
+                "premium".into(),
+            ],
+        );
+        let saved = BTreeMap::from([
+            ("light".into(), "small".into()),
+            ("standard".into(), "small".into()),
+            ("premium".into(), "other".into()),
+        ]);
+        let registry = registry
+            .with_default_model("channel-default")
+            .with_default_model("standard")
+            .with_model_aliases_from(&saved, |key| {
+                (key == "AGENT_MODEL_LIGHT").then(|| " other ".into())
+            })
+            .with_fallback_chain(vec!["light".into(), "standard".into(), "small".into()]);
+        assert_eq!(registry.resolve_model_alias("premium"), "premium");
+        assert_eq!(registry.resolve_model_alias(" Light "), "other");
+        assert_eq!(registry.resolve_model_alias("STANDARD"), "small");
+        assert_eq!(registry.default_model(), "small");
+        assert_eq!(registry.candidate_models("light"), ["other", "small"]);
+        let stale = registry.with_model_aliases_from(&saved, |_| Some("missing".into()));
+        assert_eq!(stale.default_model(), "channel-default");
+        assert_eq!(stale.resolve_model_alias("light"), "channel-default");
+        assert_eq!(stale.resolve_model_alias("missing"), "missing");
+        assert_eq!(stale.resolve_provider("missing"), None);
+    }
+
+    #[tokio::test]
+    async fn tiers_reach_only_concrete_models_on_both_declared_and_legacy_gateways() {
+        for models in [vec![], vec!["main".into(), "custom".into()]] {
+            let mut registry = ProviderRegistry::new();
+            let provider = ScriptedProvider::new("gateway", text_then_finish("ok"));
+            let seen = provider.seen_models.clone();
+            registry.register("gateway", Arc::new(provider), models);
+            let registry = registry.with_default_model("main").with_model_aliases_from(
+                &BTreeMap::from([
+                    ("light".into(), "custom".into()),
+                    ("standard".into(), "premium".into()),
+                ]),
+                |_| None,
+            );
+            for tier in ["light", "standard", "premium"] {
+                drain(&registry, tier).await.unwrap();
+            }
+            assert_eq!(seen.lock().unwrap().as_slice(), ["custom", "main", "main"]);
+        }
+    }
+
+    #[test]
     fn isolated_provider_preserves_empty_catalog_routing_without_fallback() {
         let mut registry = ProviderRegistry::new();
         registry.register(
@@ -2487,6 +2963,12 @@ mod tests {
     async fn local_preflight_is_known_zero_while_remote_missing_usage_remains_unknown() {
         for (error, expected_usage) in [
             (
+                ProviderError::Connect {
+                    message: "custom provider without transport evidence".into(),
+                },
+                None,
+            ),
+            (
                 ProviderError::Preflight {
                     message: "CONTEXT_BUDGET_EXCEEDED".into(),
                 },
@@ -2509,7 +2991,7 @@ mod tests {
                 }],
             );
             let observer = Arc::new(RecordingCallObserver::default());
-            let mut registry = ProviderRegistry::new();
+            let mut registry = ProviderRegistry::new().with_retry_policy(RetryPolicy::none());
             registry.register("primary", Arc::new(provider), vec!["model".into()]);
             let request = ChatRequest::new("model").with_execution(
                 LlmExecutionAttribution::new("task", "run", "conversation"),
@@ -2561,6 +3043,29 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(seen.lock().expect("lock").as_slice(), ["qwen3.8-max-0902"]);
         assert!(registry.models().is_empty(), "no declared models to expose");
+    }
+
+    #[tokio::test]
+    async fn reported_generated_tokens_block_replay_even_without_visible_text() {
+        let provider = ScriptedProvider::new(
+            "primary",
+            vec![
+                ProviderEvent::UsageUpdate {
+                    usage: zk_protocol::Usage {
+                        input_tokens: 5,
+                        output_tokens: 1,
+                        ..Default::default()
+                    },
+                },
+                error_event(502),
+            ],
+        );
+        let seen = provider.seen_models.clone();
+        let mut registry = ProviderRegistry::new().with_retry_policy(RetryPolicy::immediate(2));
+        registry.register("primary", Arc::new(provider), vec!["model".into()]);
+        let events = drain(&registry, "model").await.unwrap();
+        assert!(matches!(events.last(), Some(ProviderEvent::Error { .. })));
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2649,9 +3154,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn primary_reasoning_follows_only_its_original_route_across_model_switches() {
+        let mut generated = text_then_finish("public");
+        generated.insert(
+            0,
+            ProviderEvent::ThinkingDelta {
+                thinking: "primary only".into(),
+            },
+        );
+        let primary = Arc::new(ScriptedProvider::new("moonshot", generated));
+        let other = Arc::new(ScriptedProvider::new("dashscope", text_then_finish("ok")));
+        let mut registry = ProviderRegistry::new();
+        registry.register(
+            "moonshot",
+            primary.clone(),
+            vec!["kimi-k3".into(), "kimi-k3.1-pro".into()],
+        );
+        registry.register("dashscope", other.clone(), vec!["qwen3.8-max-0902".into()]);
+
+        let events = drain(&registry, "kimi-k3").await.unwrap();
+        let [
+            ProviderEvent::ThinkingDelta { thinking },
+            ProviderEvent::TextDelta { text },
+            ProviderEvent::ResponseState { state },
+            ProviderEvent::Finish { .. },
+        ] = events.as_slice()
+        else {
+            panic!("expected reasoning origin before finish: {events:?}");
+        };
+        assert!(state.output.is_empty());
+        let public = crate::ChatMessage::assistant(text);
+        let message = public
+            .clone()
+            .with_thinking(Some(thinking.clone()))
+            .with_provider_state(Some(state.clone()));
+        for model in ["qwen3.8-max-0902", "kimi-k3.1-pro", "kimi-k3"] {
+            registry
+                .chat_stream(
+                    ChatRequest::new(model).with_message(message.clone()),
+                    CancellationToken::new(),
+                )
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+        }
+        assert_eq!(
+            other.seen_requests.lock().unwrap()[0].messages,
+            std::slice::from_ref(&public)
+        );
+        let seen = primary.seen_requests.lock().unwrap();
+        assert_eq!(seen[1].messages, [public]);
+        assert_eq!(seen[2].messages, [message]);
+    }
+
+    #[tokio::test]
+    async fn untagged_history_preserves_public_tool_context_without_guessing_an_owner() {
+        let provider = Arc::new(ScriptedProvider::new("moonshot", text_then_finish("ok")));
+        let mut registry = ProviderRegistry::new();
+        registry.register("moonshot", provider.clone(), vec!["kimi-k3".into()]);
+        let public = crate::ChatMessage::assistant_tool_calls(
+            "public",
+            vec![crate::ToolCallRequest {
+                id: "lookup".into(),
+                name: "Read".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let result = crate::ChatMessage::tool("lookup", "done");
+        let request = ChatRequest::new("kimi-k3")
+            .with_message(crate::ChatMessage::assistant("").with_thinking(Some("private".into())))
+            .with_message(public.clone().with_thinking(Some("unknown owner".into())))
+            .with_message(result.clone());
+        registry
+            .chat_stream(request, CancellationToken::new())
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            provider.seen_requests.lock().unwrap()[0].messages,
+            [public, result]
+        );
+    }
+
+    #[tokio::test]
+    async fn real_provider_state_wins_regardless_of_thinking_delta_order() {
+        let model = "openrouter/anthropic/claude-fable-5.2";
+        for state_position in [0, 1] {
+            let mut events = text_then_finish("public");
+            events.insert(
+                0,
+                ProviderEvent::ThinkingDelta {
+                    thinking: "display".into(),
+                },
+            );
+            events.insert(
+                state_position,
+                ProviderEvent::ResponseState {
+                    state: crate::ProviderResponseState {
+                        provider: "openrouter".into(),
+                        model: model.into(),
+                        output: vec![serde_json::json!({"signature":"opaque"})],
+                    },
+                },
+            );
+            let mut registry = ProviderRegistry::new()
+                .with_retry_policy(RetryPolicy::none())
+                .with_fallback_chain(vec![model.into()]);
+            registry.register(
+                "moonshot",
+                Arc::new(ScriptedProvider::new("moonshot", vec![error_event(503)])),
+                vec!["kimi-k3".into()],
+            );
+            registry.register(
+                "openrouter",
+                Arc::new(ScriptedProvider::new("openrouter", events.clone())),
+                vec![model.into()],
+            );
+            for requested in [model, "kimi-k3"] {
+                assert_eq!(drain(&registry, requested).await.unwrap(), events);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_reasoning_stays_with_its_owner_when_the_primary_returns() {
+        let primary = ScriptedProvider::new("moonshot", vec![error_event(503)]);
+        let mut generated = text_then_finish("public");
+        generated.insert(
+            0,
+            ProviderEvent::ThinkingDelta {
+                thinking: "secondary only".into(),
+            },
+        );
+        let secondary = ScriptedProvider::new("dashscope", generated);
+        let primary_seen = primary.seen_requests.clone();
+        let secondary_seen = secondary.seen_requests.clone();
+        let mut registry = ProviderRegistry::new()
+            .with_retry_policy(RetryPolicy::none())
+            .with_fallback_chain(vec!["kimi-k3".into(), "qwen3.8-max-0902".into()]);
+        registry.register("moonshot", Arc::new(primary), vec!["kimi-k3".into()]);
+        registry.register(
+            "dashscope",
+            Arc::new(secondary),
+            vec!["qwen3.8-max-0902".into()],
+        );
+        let request = ChatRequest::new("kimi-k3");
+        let events = registry
+            .chat_stream(request.clone(), CancellationToken::new())
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let state = events.into_iter().find_map(|event| match event {
+            ProviderEvent::ResponseState { state } => Some(state),
+            _ => None,
+        });
+        let message = crate::ChatMessage::assistant("public")
+            .with_thinking(Some("secondary only".into()))
+            .with_provider_state(state);
+        registry
+            .chat_stream(
+                request.with_message(message.clone()),
+                CancellationToken::new(),
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            primary_seen.lock().unwrap()[1].messages,
+            [crate::ChatMessage::assistant("public")]
+        );
+        assert_eq!(secondary_seen.lock().unwrap()[1].messages, [message]);
+    }
+
+    #[tokio::test]
     async fn fallback_clamps_output_limit_to_the_physical_model() {
         let primary = ScriptedProvider::new("moonshot", vec![error_event(503)]);
         let secondary = ScriptedProvider::new("dashscope", text_then_finish("fallback"));
+        let primary_requests = primary.seen_requests.clone();
         let secondary_requests = secondary.seen_requests.clone();
         let mut registry = ProviderRegistry::new();
         registry.register("moonshot", Arc::new(primary), vec!["kimi-k3".into()]);
@@ -2659,7 +3338,16 @@ mod tests {
         let registry = registry
             .with_fallback_chain(vec!["kimi-k3".into(), "qwen-turbo".into()])
             .with_retry_policy(RetryPolicy::none());
-        let request = ChatRequest::new("kimi-k3").with_max_tokens(100_000);
+        let message = crate::ChatMessage::assistant("prior visible answer")
+            .with_thinking(Some("model-specific reasoning".into()))
+            .with_provider_state(Some(crate::ProviderResponseState {
+                provider: "moonshot".into(),
+                model: "kimi-k3".into(),
+                output: vec![serde_json::json!({"signature":"origin-only"})],
+            }));
+        let request = ChatRequest::new("kimi-k3")
+            .with_max_tokens(100_000)
+            .with_message(message.clone());
 
         let events = registry
             .chat_stream(request, CancellationToken::new())
@@ -2671,6 +3359,11 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].model, "qwen-turbo");
         assert_eq!(seen[0].max_tokens, 8192);
+        assert_eq!(primary_requests.lock().unwrap()[0].messages[0], message);
+        assert_eq!(
+            seen[0].messages[0],
+            crate::ChatMessage::assistant("prior visible answer")
+        );
     }
 
     #[tokio::test]
@@ -2778,6 +3471,7 @@ mod tests {
                         output_tokens: 7,
                         cache_read_input_tokens: 3,
                         cache_creation_input_tokens: 2,
+                        ..Default::default()
                     }),
                 },
             ],
@@ -2856,7 +3550,11 @@ mod tests {
             ]
         );
 
+        let request_id = started[0].attribution.request_id.unwrap();
         for start in &started {
+            assert_eq!(start.attribution.request_id, Some(request_id));
+            let route: serde_json::Value = serde_json::from_str(&start.route).unwrap();
+            assert_eq!(route["requestId"], request_id.to_string());
             uuid::Uuid::parse_str(&start.call_id).expect("full UUID call id");
             assert_eq!(start.attribution.task_id, "task-1");
             assert_eq!(start.attribution.run_id, "run-1");
@@ -2886,12 +3584,14 @@ mod tests {
             output_tokens: 2,
             cache_read_input_tokens: 1,
             cache_creation_input_tokens: 0,
+            ..Default::default()
         };
         let authoritative_usage = zk_protocol::Usage {
             input_tokens: 12,
             output_tokens: 4,
             cache_read_input_tokens: 3,
             cache_creation_input_tokens: 1,
+            ..Default::default()
         };
         let provider = GatedTrailingUsageProvider {
             reached_tail: Arc::clone(&reached_tail),
@@ -2955,6 +3655,7 @@ mod tests {
             output_tokens: 8,
             cache_read_input_tokens: 5,
             cache_creation_input_tokens: 2,
+            ..Default::default()
         };
         let provider = ScriptedProvider::new(
             "moonshot",
@@ -3593,6 +4294,7 @@ mod tests {
             output_tokens: 6,
             cache_read_input_tokens: 2,
             cache_creation_input_tokens: 1,
+            ..Default::default()
         };
         let provider = GatedTrailingUsageProvider {
             reached_tail: Arc::clone(&reached_tail),
@@ -3953,6 +4655,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn physical_eof_without_finish_is_never_a_successful_generation() {
+        let usage = zk_protocol::Usage {
+            input_tokens: 15,
+            output_tokens: 3,
+            ..Default::default()
+        };
+        for events in [
+            vec![],
+            vec![
+                ProviderEvent::TextDelta {
+                    text: "partial".into(),
+                },
+                ProviderEvent::UsageUpdate { usage },
+            ],
+        ] {
+            let reported = (!events.is_empty()).then_some(usage);
+            let mut registry = ProviderRegistry::new();
+            registry.register(
+                "moonshot",
+                Arc::new(ScriptedProvider::new("moonshot", events)),
+                vec!["kimi-k3".into()],
+            );
+            let observer = Arc::new(RecordingCallObserver::default());
+            let request = ChatRequest::new("kimi-k3").with_execution(
+                LlmExecutionAttribution::new("task", "run", "conversation"),
+                observer.clone(),
+            );
+            let events = registry
+                .chat_stream(request, CancellationToken::new())
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            let finished = observer.finished.lock().unwrap();
+            assert_eq!(finished.len(), 1);
+            assert_eq!(finished[0].status, LlmCallStatus::Failed);
+            assert_eq!(
+                finished[0].error_code.as_deref(),
+                Some("INCOMPLETE_MODEL_STREAM")
+            );
+            assert_eq!(finished[0].usage, reported);
+            assert!(matches!(events.last(), Some(ProviderEvent::Error {error})
+                if !error.is_retryable() && error.diagnostic_code() == "MODEL_RESPONSE_INTERRUPTED"));
+        }
+    }
+
+    #[tokio::test]
     async fn terminating_parse_error_fails_the_physical_call_at_eof() {
         let parse_error = ProviderError::Parse {
             message: "fatal SSE framing error".to_owned(),
@@ -4228,6 +4976,33 @@ mod tests {
         let events = drain(&registry, "kimi-k3").await.expect("stream");
         assert_eq!(events.len(), 2);
         assert_eq!(seen.lock().expect("lock").as_slice(), ["kimi-k3"]);
+    }
+
+    #[test]
+    fn report_recovery_pins_the_endpoint_without_retries_or_secrets() {
+        let client = reqwest::Client::new();
+        let registry = |url: &str, key: &str| {
+            let config = ProviderConfig::with_keys(
+                "local",
+                url,
+                ApiKeyRing::single(ApiKey::new(key)),
+                "review",
+                vec!["review".into(), "secondary".into()],
+            );
+            ProviderRegistry::from_configs_with_client(vec![config], &client)
+                .with_fallback_chain(vec!["secondary".into()])
+        };
+        let original = registry("http://127.0.0.1:8080/v1", "first");
+        let rotated = registry("http://127.0.0.1:8080/v1", "second");
+        let moved = registry("http://127.0.0.1:8081/v1", "first");
+        let (digest, isolated) = original.recovery_target("review").unwrap();
+        assert_eq!(digest, rotated.recovery_target("review").unwrap().0);
+        assert_ne!(digest, moved.recovery_target("review").unwrap().0);
+        assert!(original.recovery_target("unknown").is_none());
+        assert_eq!(isolated.models(), ["review"]);
+        assert!(isolated.fallback_chain.is_empty());
+        assert_eq!(isolated.retry_policy.max_retries, 0);
+        assert_eq!(isolated.retry_policy.max_capacity_retries, 0);
     }
 
     #[test]

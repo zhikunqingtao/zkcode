@@ -57,7 +57,6 @@ pub(super) fn build_engine(state: &AppState) -> Arc<Engine> {
             }),
             tools,
             admission,
-            state.costs.clone(),
             state.file_history.clone(),
             state.hooks.clone(),
         )

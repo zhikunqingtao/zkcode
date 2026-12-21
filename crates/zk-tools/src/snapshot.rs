@@ -6,7 +6,7 @@
 //! - **写前**取旧内容，新建文件（无旧内容）不产快照（旧
 //!   `HISTORY_SNAPSHOT_NOT_APPLICABLE`）；
 //! - 旧内容 > 10 MiB 不产快照（旧同阈值判定）；
-//! - `message_id` 列写 `tool_use_id`（旧调用点传 `context.toolUseId()`）；
+//! - 同批写入统一绑定助手消息。独立调用没有助手消息时使用工具调用标识。
 //! - 失败**只告警不阻断**（旧 `HISTORY_SNAPSHOT_PERSIST_FAILED` best-effort）。
 //!
 //! 依赖方向：zk-tools 不依赖 zk-db（Phase 2 铁律），故以本 trait 反转依赖，
@@ -22,7 +22,7 @@ pub const MAX_SNAPSHOT_BYTES: usize = 10 * 1024 * 1024;
 pub struct SnapshotRequest {
     /// 会话 ID（`file_snapshots.session_id`，外键指向 sessions）。
     pub session_id: String,
-    /// 关联工具调用 ID（写入 `message_id` 列；旧同为 `toolUseId`）。
+    /// 该批写入的助手消息 ID，独立调用使用工具调用 ID。
     pub message_id: Option<String>,
     /// 目标文件绝对路径。
     pub file_path: String,

@@ -81,6 +81,7 @@ export interface TaskRuntimeSuccessResponse {
   partial: boolean;
   resultRef: string | null;
   usageSummary: Record<string, unknown>;
+  workspaceChanges?: Record<string, unknown>;
   cleanupStatus: RuntimeCleanupStatus;
   waitExpired: boolean;
   displayOutput?: string | null;
@@ -138,6 +139,17 @@ export const TASK_RUNTIME_V4_TOOL_INPUT_SCHEMAS = {
           "background"
         ],
         "type": "string"
+      },
+      "writePaths": {
+        "description": "Only for sharedWorkspace. Exact authorized workspace-relative files (e.g. src/lib.rs). No directories, globs, links or traversal. Edit/Write only. Omit for read-only delegation.",
+        "items": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array",
+        "uniqueItems": true
       }
     },
     "required": [

@@ -31,7 +31,7 @@
 //! 启用位。旧实现的 `clearSession` 在旧仓库全局 grep **无调用方**（仅
 //! `ToolController` 用 get/set），本移植同样只提供能力、不接线到会话删除。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 /// 工具展示面元数据表——`(工具名, category, permissionLevel)`。
@@ -121,6 +121,20 @@ pub fn permission_level_of(tool_name: &str) -> &'static str {
 pub struct ToolSessionState {
     /// `sessionId → (toolName → enabled)`。
     state: Mutex<HashMap<String, HashMap<String, bool>>>,
+}
+
+impl zk_engine::run_tool_scopes::SessionToolPolicy for ToolSessionState {
+    fn disabled_tools(&self, session_id: &str) -> BTreeSet<String> {
+        self.state
+            .lock()
+            .expect("tool session state mutex is never poisoned")
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, enabled)| !**enabled)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
 }
 
 impl ToolSessionState {

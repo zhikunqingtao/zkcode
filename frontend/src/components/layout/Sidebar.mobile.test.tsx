@@ -60,3 +60,21 @@ it('会话选择仅在当前会话或成功激活时返回聊天', async () => {
     await waitFor(() => expect(onSessionActivated).toHaveBeenCalledTimes(2));
     expect(activateSessionCandidate).toHaveBeenCalledTimes(3);
 });
+
+it('任务状态查找复用会话激活，失败保持可见，成功后回聊天', async () => {
+    const onSessionActivated = vi.fn();
+    render(<SidebarTabContent activeTab="sessions" onSessionActivated={onSessionActivated} />);
+    await screen.findByText('目标会话');
+    expect(vi.mocked(fetch).mock.calls.some(([path]) => String(path).includes('/workbench/tasks'))).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '按任务状态查找' }));
+    const result = await screen.findByRole('button', { name: /目标会话.*workspace/ });
+    vi.mocked(activateSessionCandidate).mockResolvedValueOnce({ status: 'failed', sessionId: 'target', error: new Error('连接失败') })
+        .mockResolvedValueOnce({ status: 'activated', sessionId: 'target' });
+    fireEvent.click(result);
+    expect(await screen.findByRole('alert')).toHaveTextContent('未能切换会话');
+    expect(onSessionActivated).not.toHaveBeenCalled();
+    fireEvent.click(result);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onSessionActivated).toHaveBeenCalledOnce();
+    expect(activateSessionCandidate).toHaveBeenLastCalledWith('target');
+});

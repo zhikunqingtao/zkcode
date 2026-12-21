@@ -8,6 +8,8 @@ export interface CommandItem {
     description: string;
     usage?: string;
     category: 'builtin' | 'skill';
+    commandType?: 'LOCAL' | 'PROMPT' | 'LOCAL_JSX';
+    aliases?: string[];
 }
 
 export function fuzzyMatch(query: string, items: CommandItem[]): CommandItem[] {

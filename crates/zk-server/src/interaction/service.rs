@@ -391,7 +391,13 @@ fn ensure_run_waiting_in_current_write(
     let Some(status) = status else {
         return Ok(TransitionResult::NotFound);
     };
-    if status == "waitingInteraction" {
+    // A synchronous Agent may be followed by another tool in the same batch.
+    // Its dependency resolver must own the wake-up. The pending row alone
+    // represents this sibling's question or permission request.
+    if matches!(
+        status.as_str(),
+        "waitingInteraction" | "waitingDependencies"
+    ) {
         return Ok(TransitionResult::Applied);
     }
     runs::mark_waiting_in_current_write(conn, run_id, reason)
@@ -1194,20 +1200,51 @@ impl DurableInteractionService {
                     {
                         return Ok(Ok(false));
                     }
-                    let deadline = before.decision_deadline_at.as_deref().unwrap_or(&before.delivery_window_ends_at);
-                    if time::parse_rfc3339_millis(deadline).is_some_and(|deadline| deadline <= now_millis) {
-                        return Ok(Err(operation_error("INTERACTION_EXPIRED", "The interaction deadline has passed")));
+                    let deadline = before
+                        .decision_deadline_at
+                        .as_deref()
+                        .unwrap_or(&before.delivery_window_ends_at);
+                    if time::parse_rfc3339_millis(deadline)
+                        .is_some_and(|deadline| deadline <= now_millis)
+                    {
+                        return Ok(Err(operation_error(
+                            "INTERACTION_EXPIRED",
+                            "The interaction deadline has passed",
+                        )));
                     }
-                    if before.kind == InteractionType::Elicitation && terminal == InteractionStatus::Answered {
-                        let prompt:Value=serde_json::from_str(&before.prompt_json)?;
-                        if let Some(multi)=prompt.get("multiSelect").and_then(Value::as_bool) {
-                            let valid=if multi {
-                                response.as_ref().and_then(Value::as_array).is_some_and(|values| {
-                                    let mut unique=std::collections::HashSet::new();
-                                    !values.is_empty() && values.len()<=16 && values.iter().all(|v|v.as_str().is_some_and(|s| !s.trim().is_empty() && s.len()<=8192 && unique.insert(s)))
-                                })
-                            } else {response.as_ref().and_then(Value::as_str).is_some_and(|s|!s.trim().is_empty() && s.len()<=32768)};
-                            if !valid {return Ok(Err(operation_error("INTERACTION_RESPONSE_INVALID", "Answer does not match the question's selection mode")));}
+                    if before.kind == InteractionType::Elicitation
+                        && terminal == InteractionStatus::Answered
+                    {
+                        let prompt: Value = serde_json::from_str(&before.prompt_json)?;
+                        if let Some(multi) = prompt.get("multiSelect").and_then(Value::as_bool) {
+                            let valid = if multi {
+                                response
+                                    .as_ref()
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|values| {
+                                        let mut unique = std::collections::HashSet::new();
+                                        !values.is_empty()
+                                            && values.len() <= 16
+                                            && values.iter().all(|v| {
+                                                v.as_str().is_some_and(|s| {
+                                                    !s.trim().is_empty()
+                                                        && s.len() <= 8192
+                                                        && unique.insert(s)
+                                                })
+                                            })
+                                    })
+                            } else {
+                                response
+                                    .as_ref()
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= 32768)
+                            };
+                            if !valid {
+                                return Ok(Err(operation_error(
+                                    "INTERACTION_RESPONSE_INVALID",
+                                    "Answer does not match the question's selection mode",
+                                )));
+                            }
                         }
                     }
                     let mut authorization: Option<AuthorizationInteractionContext> = None;
@@ -1224,14 +1261,21 @@ impl DurableInteractionService {
                                 )));
                             }
                         };
-                        if parsed.get("remember")==Some(&Value::Bool(true)) && zk_db::content::session_retention(&tx,&before.session_id)?==zk_db::content::ContentRetention::Ephemeral {
-                            return Ok(Err(operation_error("EPHEMERAL_OPERATION_UNSUPPORTED","Temporary conversations support one-time permission only")));
+                        if parsed.get("remember") == Some(&Value::Bool(true))
+                            && zk_db::content::session_retention(&tx, &before.session_id)?
+                                == zk_db::content::ContentRetention::Ephemeral
+                        {
+                            return Ok(Err(operation_error(
+                                "EPHEMERAL_OPERATION_UNSUPPORTED",
+                                "Temporary conversations support one-time permission only",
+                            )));
                         }
                         let context = match decode_authorization_context(&before) {
                             Ok(context) => context,
                             Err(rejected) => return Ok(Err(rejected)),
                         };
-                        if let Err(rejected) = validate_permission_response(&before, &context, &parsed)
+                        if let Err(rejected) =
+                            validate_permission_response(&before, &context, &parsed)
                         {
                             return Ok(Err(rejected));
                         }
@@ -1239,8 +1283,16 @@ impl DurableInteractionService {
                         authorization = Some(context);
                     }
                     // The answer and its permission context stay in the same content scope.
-                    let response_json=zk_db::content::store_optional(&tx,&before.session_id,response_json.as_deref())?;
-                    let reason=zk_db::content::store_diagnostic(&tx,&before.session_id,reason.as_deref())?;
+                    let response_json = zk_db::content::store_optional(
+                        &tx,
+                        &before.session_id,
+                        response_json.as_deref(),
+                    )?;
+                    let reason = zk_db::content::store_diagnostic(
+                        &tx,
+                        &before.session_id,
+                        reason.as_deref(),
+                    )?;
                     // 旧源 L365-370：CAS —— 只有仍 pending 且版本相符才落决策。
                     let updated = tx.execute(
                         "UPDATE interaction_requests SET status=?1,response_json=?2,decided_at=?3,\
@@ -1300,18 +1352,28 @@ impl DurableInteractionService {
                         )?;
                     }
                     append_terminal_event_in_current_write(&tx, &record)?;
-                    // 旧源 L412-418：该 Run 已无待决交互 → 恢复 running（引擎继续）。
-                    let remaining: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM interaction_requests WHERE run_id=?1 AND status='pending'",
+                    // Only the last interaction may resume an interaction wait.
+                    // Never clear a separate dependency wait or grant a late
+                    // decision after cancellation won the same write race.
+                    let (status, pending): (String, bool) = tx.query_row(
+                        "SELECT status, EXISTS(SELECT 1 FROM interaction_requests
+                           WHERE run_id=?1 AND status='pending') FROM run_envelopes WHERE id=?1",
                         params![record.run_id],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
-                    if remaining == 0 {
-                        let transition = runs::mark_running_in_current_write(&tx, &record.run_id)?;
-                        require_run_transition(
-                            transition,
-                            "resume after final interaction decision",
-                        )?;
+                    match status.as_str() {
+                        "waitingDependencies" => {}
+                        "waitingInteraction" if pending => {}
+                        _ => {
+                            // The Run transition owns rejection and error semantics
+                            // for terminal or cancelling Runs, even with siblings.
+                            let transition =
+                                runs::mark_running_in_current_write(&tx, &record.run_id)?;
+                            require_run_transition(
+                                transition,
+                                "resume after interaction decision",
+                            )?;
+                        }
                     }
                     tx.commit()?;
                     Ok(Ok(true))

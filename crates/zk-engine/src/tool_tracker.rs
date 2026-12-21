@@ -106,6 +106,18 @@ impl ToolCallTracker {
         }
     }
 
+    /// A rejected batch has one cause. Non-started siblings must neither
+    /// trigger a recovery hint nor reset a preceding real failure streak.
+    pub(crate) fn record_not_started(&mut self, tool_name: &str) {
+        self.history.push(ToolCallRecord {
+            tool_name: tool_name.to_owned(),
+            success: false,
+            error_message: Some("TOOL_NOT_STARTED".into()),
+            timestamp: Instant::now(),
+            recovery_relevant: false,
+        });
+    }
+
     /// Issue at most one hint per uninterrupted failure streak, preserving the
     /// error counter used by the fixed Rust termination gate.
     pub fn take_recovery_hint(&mut self) -> bool {
@@ -206,6 +218,21 @@ mod tests {
     use super::*;
 
     /// 场景 1：连续（恢复相关）错误使 `consecutive_errors` 递增。
+    #[test]
+    fn never_started_siblings_do_not_change_the_failure_streak() {
+        let mut tracker = ToolCallTracker::new();
+        tracker.record("Missing", false, Some("unknown".into()));
+        for _ in 0..7 {
+            tracker.record_not_started("Read");
+        }
+        assert_eq!(tracker.total_records(), 8);
+        assert_eq!(tracker.consecutive_errors(), 1);
+        assert!(!tracker.take_recovery_hint());
+        assert!(!tracker.is_window_all_failed(3));
+        tracker.record("Read", false, Some("TOOL_NOT_STARTED".into()));
+        assert_eq!(tracker.consecutive_errors(), 2);
+    }
+
     #[test]
     fn consecutive_errors_increment_on_recovery_relevant_failures() {
         let mut tracker = ToolCallTracker::new();

@@ -1001,6 +1001,27 @@ impl Db {
         .await
     }
 
+    /// Pin the first effective prompt on a live persistent Run. This metadata
+    /// does not advance lifecycle versions or put the prompt in the writer queue.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] when the write cannot be completed.
+    pub async fn record_run_prompt(&self, run_id: &str, prompt: &str) -> Result<(), DbError> {
+        let run_id = run_id.to_owned();
+        let fingerprint = sha256_hex(prompt)[..16].to_owned();
+        self.with_writer(move |conn| {
+            conn.execute(
+                "UPDATE run_envelopes SET prompt_hash=?1
+                 WHERE id=?2 AND prompt_hash IS NULL AND terminal_at IS NULL
+                   AND EXISTS (SELECT 1 FROM sessions s
+                               WHERE s.id=run_envelopes.session_id AND s.content_retention='persistent')",
+                params![fingerprint, run_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Persist the latest observed turn count while a Run is still active.
     /// Terminalization remains owned by the atomic `TaskResult` commit.
     ///
@@ -1359,6 +1380,35 @@ fn map_event_row(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<RunEventV
     })
 }
 
+/// Journey alerts have no Run hint on the wire. Never infer their owner from
+/// the latest conversation, or fall back to ephemeral delivery on a mismatch.
+fn verification_outbox_source(
+    conn: &Connection,
+    session_id: &str,
+    payload: &Value,
+) -> Result<(String, String, String), DbError> {
+    let invalid = || DbError::Invalid("WS_OUTBOX_VERIFY_MISMATCH".into());
+    let bundle_id = payload["bundleId"].as_str().ok_or_else(invalid)?;
+    let (run_id, task_id, timestamp) =
+        crate::evidence::failed_journey_owner(conn, session_id, bundle_id)?.ok_or_else(invalid)?;
+    let expected =
+        zk_protocol::ServerMessage::failed_journey_attention(session_id, bundle_id, &timestamp);
+    if *payload != serde_json::to_value(expected)? {
+        return Err(invalid());
+    }
+    let already_sent: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run_event_log
+         WHERE run_id=?1 AND event_type='ws_verify_attention'
+           AND json_extract(event_data,'$.data.bundleId')=?2)",
+        [&run_id, bundle_id],
+        |row| row.get(0),
+    )?;
+    if already_sent {
+        return Err(DbError::Conflict("WS_OUTBOX_VERIFY_DUPLICATE".into()));
+    }
+    Ok((run_id, task_id.clone(), task_id))
+}
+
 impl Db {
     /// Resolve a source Session/Task/Run, insert the outbound payload into the
     /// transactional Run outbox, and return its global row identity.
@@ -1392,7 +1442,13 @@ impl Db {
         let payload = payload.clone();
         self.with_writer(move |conn| {
             let tx = conn.transaction()?;
-            let source: Option<(String, String, String)> = if matches!(event_type.as_str(),"ws_task_boundary"|"ws_assistant_segment_complete"|"ws_system_message") {
+            let source: Option<(String, String, String)> = if event_type == "ws_verify_attention" {
+                if root_session_id != source_session_id || source_run_id_hint.is_some()
+                    || source_task_id_hint.is_some() || tool_use_id.is_some() {
+                    return Err(DbError::Invalid("WS_OUTBOX_VERIFY_MISMATCH".into()));
+                }
+                Some(verification_outbox_source(&tx, &source_session_id, &payload)?)
+            } else if matches!(event_type.as_str(),"ws_task_boundary"|"ws_assistant_segment_complete"|"ws_system_message") {
                 let message_id = if event_type == "ws_system_message" {
                     payload.get("message").and_then(|message| message.get("uuid"))
                 } else {

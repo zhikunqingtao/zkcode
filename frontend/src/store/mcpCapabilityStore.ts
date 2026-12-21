@@ -1,192 +1,181 @@
 import { create } from 'zustand';
-import { immer } from 'zustand/middleware/immer';
 import { subscribeWithSelector } from 'zustand/middleware';
 
 export interface McpCapabilityDefinition {
   id: string;
-  name: string;
-  toolName: string;
+  name?: string;
+  toolName?: string;
   url: string;
-  apiKeyConfig: string;
+  apiKeyConfig?: string;
   apiKeyDefault?: string;
-  domain: string;
-  category: string;
-  briefDescription: string;
+  domain?: string;
+  category?: string;
+  briefDescription?: string;
   videoCallSummary?: string;
-  description: string;
-  input: Record<string, unknown>;
-  output: Record<string, unknown>;
+  description?: string;
+  input?: Record<string, unknown>;
+  output?: Record<string, unknown>;
   timeoutMs: number;
   enabled: boolean;
   videoCallEnabled: boolean;
-  // schema 1.1 新增字段（Rust 注册表下发，透传不丢弃）
   serverKey?: string;
   transportType?: string;
 }
+
+type TestResult = { status: 'reachable' | 'unreachable' | 'error' };
 
 export interface McpCapabilityStoreState {
   capabilities: McpCapabilityDefinition[];
   domains: string[];
   activeDomain: string | null;
   loading: boolean;
+  changing: string | null;
+  error: string | null;
   total: number;
   enabledCount: number;
-  testResults: Record<string, { status: string; error?: string }>;
+  testResults: Record<string, TestResult>;
 
-  loadCapabilities: (domain?: string) => Promise<void>;
-  loadDomains: () => Promise<void>;
+  loadCapabilities: () => Promise<void>;
   setActiveDomain: (domain: string | null) => void;
   toggleCapability: (id: string, enabled: boolean) => Promise<{ status: string }>;
-  updateCapability: (id: string, data: McpCapabilityDefinition) => Promise<void>;
-  addCapability: (data: McpCapabilityDefinition) => Promise<void>;
-  deleteCapability: (id: string) => Promise<void>;
-  testCapability: (id: string) => Promise<{ status: string; error?: string }>;
+  updateCapability: (id: string, data: McpCapabilityDefinition) => Promise<boolean>;
+  addCapability: (data: McpCapabilityDefinition) => Promise<boolean>;
+  deleteCapability: (id: string) => Promise<boolean>;
+  testCapability: (id: string) => Promise<TestResult>;
 }
 
-/**
- * 后端返回的原始能力条目：schema 1.1 契约字段为 url；
- * 旧注册表/旧缓存数据可能仍携带 sseUrl（Rust 侧落盘写 url、读兼容 sseUrl）。
- */
-type RawMcpCapability = Omit<McpCapabilityDefinition, 'url'> & {
-  url?: string;
-  sseUrl?: string;
-};
+const endpoint = '/api/mcp/capabilities';
 
-/**
- * 契约归一化：将 url ?? sseUrl 统一映射到 url，并剔除旧的 sseUrl 字段；
- * serverKey/transportType 等 schema 1.1 字段随展开原样保留。
- * store 内部状态与后续 PUT/POST 请求体因此只依赖 url 契约，
- * 避免旧字段残留导致编辑保存时后端 url 被置空覆盖。
- */
-function normalizeCapability(raw: RawMcpCapability): McpCapabilityDefinition {
-  const { sseUrl, ...rest } = raw;
-  return { ...rest, url: raw.url ?? sseUrl ?? '' };
+function toolPath(id: string) {
+  if (!id || id === '.' || id === '..') throw new Error('工具标识无效');
+  return endpoint + '/' + encodeURIComponent(id);
+}
+
+async function request(path: string, options?: RequestInit) {
+  const response = await fetch(path, options);
+  if (!response.ok) throw new Error('MCP 工具请求失败');
+  return response.json();
+}
+
+// The Rust service omits optional fields. Preserve unmapped fields (including
+// local access policy) on PUT, but always send the current URL dialect.
+function normalizeCapability(value: unknown): McpCapabilityDefinition {
+  if (!value || typeof value !== 'object') throw new Error('工具定义无效');
+  const { sseUrl, ...raw } = value as McpCapabilityDefinition & { sseUrl?: string };
+  if (typeof raw.id !== 'string' || !raw.id.trim() || typeof raw.enabled !== 'boolean' ||
+      !Number.isSafeInteger(raw.timeoutMs) || typeof raw.videoCallEnabled !== 'boolean' ||
+      [raw.name, raw.toolName, raw.domain, raw.briefDescription, raw.description, raw.serverKey,
+        raw.transportType, raw.apiKeyConfig, raw.url, sseUrl].some(v => v != null && typeof v !== 'string')) {
+    throw new Error('工具定义无效');
+  }
+  return { ...raw, url: raw.url ?? sseUrl ?? '' };
+}
+
+// Search and domain selection are views of a single unfiltered catalog. Even
+// after a toggle the counts must include the tools outside the current filter.
+function catalog(capabilities: McpCapabilityDefinition[], activeDomain: string | null) {
+  const domains = [...new Set(capabilities.flatMap(cap => cap.domain ? [cap.domain] : []))].sort();
+  return {
+    capabilities, domains, total: capabilities.length,
+    enabledCount: capabilities.filter(cap => cap.enabled).length,
+    activeDomain: activeDomain && domains.includes(activeDomain) ? activeDomain : null,
+    testResults: {},
+  };
 }
 
 export const useMcpCapabilityStore = create<McpCapabilityStoreState>()(
-  subscribeWithSelector(immer((set, get) => ({
-    capabilities: [],
-    domains: [],
-    activeDomain: null,
-    loading: false,
-    total: 0,
-    enabledCount: 0,
-    testResults: {},
-
-    loadCapabilities: async (domain?: string) => {
-      set(d => { d.loading = true; });
+  subscribeWithSelector((set, get) => {
+    let revision = 0;
+    const reload = async () => {
+      const current = ++revision;
+      set({ loading: true, error: null });
       try {
-        const params = new URLSearchParams();
-        if (domain) params.set('domain', domain);
-        const resp = await fetch(`/api/mcp/capabilities?${params}`);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = await resp.json();
-        set(d => {
-          d.capabilities = (data.capabilities ?? []).map(normalizeCapability);
-          d.total = data.total ?? 0;
-          d.enabledCount = data.enabledCount ?? 0;
-          d.loading = false;
-        });
-      } catch (e) {
-        console.error('[McpCapabilityStore] loadCapabilities failed:', e);
-        set(d => { d.loading = false; });
+        const data = await request(endpoint);
+        if (!Array.isArray(data.capabilities)) throw new Error('目录无效');
+        const next = catalog(data.capabilities.map(normalizeCapability), get().activeDomain);
+        if (data.total !== next.total || data.enabledCount !== next.enabledCount ||
+            new Set(next.capabilities.map(cap => cap.id)).size !== next.total) throw new Error('目录不一致');
+        if (current === revision) set(next);
+      } catch {
+        if (current === revision) set({ ...catalog([], null), error: '读取 MCP 工具目录失败，请刷新。' });
+      } finally {
+        if (current === revision) set({ loading: false });
       }
-    },
+    };
 
-    loadDomains: async () => {
+    const mutate = async (id: string, operation: () => Promise<McpCapabilityDefinition[]>) => {
+      if (get().changing !== null || get().loading) return false;
+      set({ changing: id, error: null });
       try {
-        const resp = await fetch('/api/mcp/capabilities/domains');
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = await resp.json();
-        set(d => { d.domains = data.domains ?? []; });
-      } catch (e) {
-        console.error('[McpCapabilityStore] loadDomains failed:', e);
+        const capabilities = await operation();
+        set(catalog(capabilities, get().activeDomain));
+        return true;
+      } catch {
+        // Connection setup can fail after the preference was persisted.
+        // Reconcile via GET; never replay the write or infer rollback.
+        await reload();
+        set({ error: get().error
+          ? '无法确认工具更改结果或读取最新目录，请刷新后核对。'
+          : '工具更改未完整确认，已重新读取目录。请核对配置和服务状态。' });
+        return false;
+      } finally {
+        set({ changing: null });
       }
-    },
+    };
 
-    setActiveDomain: (domain) => {
-      set(d => { d.activeDomain = domain; });
-      get().loadCapabilities(domain ?? undefined);
-    },
+    const save = (id: string, data: McpCapabilityDefinition, method: 'POST' | 'PUT') =>
+      mutate(id, async () => {
+        const result = normalizeCapability(await request(method === 'POST' ? endpoint : toolPath(id), {
+          method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+        }));
+        if (result.id !== id) throw new Error('工具保存回执不匹配');
+        const current = get().capabilities;
+        if (method === 'POST') return [...current.filter(cap => cap.id !== id), result];
+        return current.map(cap => cap.id === id ? result : cap);
+      });
 
-    toggleCapability: async (id, enabled) => {
-      try {
-        const resp = await fetch(
-          `/api/mcp/capabilities/${id}/toggle?enabled=${enabled}`,
-          { method: 'PATCH' }
-        );
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const result = await resp.json();
-        set(d => {
-          const idx = d.capabilities.findIndex(c => c.id === id);
-          if (idx >= 0) d.capabilities[idx].enabled = enabled;
-          d.enabledCount = d.capabilities.filter(c => c.enabled).length;
+    return {
+      ...catalog([], null), loading: false, changing: null, error: null,
+      loadCapabilities: async () => { if (get().changing === null) await reload(); },
+      setActiveDomain: activeDomain => set({ activeDomain }),
+      toggleCapability: async (id, enabled) => {
+        let status = 'error';
+        const confirmed = await mutate(id, async () => {
+          const result = await request(toolPath(id) + '/toggle?enabled=' + enabled, { method: 'PATCH' });
+          const valid = enabled
+            ? ['connected', 'failed', 'needs_auth', 'pending', 'disabled', 'degraded', 'service_disabled']
+            : ['disabled', 'service_disabled'];
+          if (result.id !== id || result.enabled !== enabled || !valid.includes(result.status)) {
+            throw new Error('工具开关回执不匹配');
+          }
+          status = result.status;
+          return get().capabilities.map(cap => cap.id === id ? { ...cap, enabled } : cap);
         });
-        return { status: result.status };
-      } catch (e) {
-        console.error('[McpCapabilityStore] toggleCapability failed:', e);
-        return { status: 'error' };
-      }
-    },
-
-    updateCapability: async (id, data) => {
-      try {
-        const resp = await fetch(`/api/mcp/capabilities/${id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const updated = await resp.json();
-        set(d => {
-          const idx = d.capabilities.findIndex(c => c.id === id);
-          if (idx >= 0) d.capabilities[idx] = normalizeCapability(updated);
-        });
-      } catch (e) {
-        console.error('[McpCapabilityStore] updateCapability failed:', e);
-      }
-    },
-
-    addCapability: async (data) => {
-      try {
-        const resp = await fetch('/api/mcp/capabilities', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const created = await resp.json();
-        set(d => { d.capabilities.push(normalizeCapability(created)); d.total++; });
-      } catch (e) {
-        console.error('[McpCapabilityStore] addCapability failed:', e);
-      }
-    },
-
-    deleteCapability: async (id) => {
-      try {
-        const resp = await fetch(`/api/mcp/capabilities/${id}`, { method: 'DELETE' });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        set(d => {
-          d.capabilities = d.capabilities.filter(c => c.id !== id);
-          d.total--;
-        });
-      } catch (e) {
-        console.error('[McpCapabilityStore] deleteCapability failed:', e);
-      }
-    },
-
-    testCapability: async (id) => {
-      try {
-        const resp = await fetch(`/api/mcp/capabilities/${id}/test`, { method: 'POST' });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const result = await resp.json();
-        set(d => { d.testResults[id] = result; });
+        return { status: confirmed ? status : 'error' };
+      },
+      updateCapability: (id, data) => save(id, data, 'PUT'),
+      addCapability: data => save(data.id, data, 'POST'),
+      deleteCapability: id => mutate(id, async () => {
+        const result = await request(toolPath(id), { method: 'DELETE' });
+        if (result.success !== true) throw new Error('工具删除回执无效');
+        return get().capabilities.filter(cap => cap.id !== id);
+      }),
+      testCapability: async id => {
+        if (get().changing !== null || get().loading) return { status: 'error' };
+        set({ changing: id, error: null });
+        let result: TestResult = { status: 'error' };
+        try {
+          const probe = await request(toolPath(id) + '/test', { method: 'POST' });
+          if (probe.id === id && (probe.status === 'reachable' || probe.status === 'unreachable')) {
+            result = { status: probe.status };
+          }
+        } catch {
+          // A refused or failed probe is distinct from a successful "unreachable" response.
+        } finally {
+          set(state => ({ changing: null, testResults: { ...state.testResults, [id]: result } }));
+        }
         return result;
-      } catch (e) {
-        const errResult = { status: 'error', error: String(e) };
-        set(d => { d.testResults[id] = errResult; });
-        return errResult;
-      }
-    },
-  })))
+      },
+    };
+  })
 );

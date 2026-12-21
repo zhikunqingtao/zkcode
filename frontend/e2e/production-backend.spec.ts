@@ -1,7 +1,7 @@
 import { expect, test } from './support/production-test';
 import AxeBuilder from '@axe-core/playwright';
 
-const MODEL = 'qwen3.8-max-0902';
+const MODEL = 'dashscope/qwen4-max';
 const ANSWER = '来自脚本 Provider 的持久化回复';
 
 test('real backend: legacy simple preference opens the developer UI and retains diagram and math rendering', async ({ page, request }) => {
@@ -90,6 +90,12 @@ test('real backend: browser chat is durable before message_complete', async ({ p
   expect(conversation[1].type).toBe('assistant');
   expect(conversation[1].content.some(block => block.text === ANSWER)).toBe(true);
 
+  const reported = { inputTokens: 13, outputTokens: 8, cacheReadInputTokens: 4, cacheReadReported: true };
+  expect(conversation[1]).toMatchObject({ usage: reported });
+  expect(frames.find(frame => frame.type === 'message_complete')?.committedMessages).toEqual(
+    expect.arrayContaining([expect.objectContaining({ type: 'assistant', usage: expect.objectContaining(reported) })]),
+  );
+
   const runsResponse = await request.get(
     `/api/runs/session/${encodeURIComponent(created.sessionId)}?limit=10`,
     { headers: { 'X-Session-Id': created.sessionId } },
@@ -102,6 +108,7 @@ test('real backend: browser chat is durable before message_complete', async ({ p
   }>;
   expect(runs).toHaveLength(1);
   expect(runs[0]).toMatchObject({
+    promptHash: expect.stringMatching(/^[a-f0-9]{16}$/),
     status: 'completed',
     exitReason: 'modelFinished',
   });
@@ -126,6 +133,100 @@ test('real backend: browser chat is durable before message_complete', async ({ p
   await expect(page.getByRole('main').getByText(nonce).filter({ visible: true }).first()).toBeVisible();
   await expect(page.locator('.turn-card')).toHaveCount(1);
   await page.screenshot({ path: test.info().outputPath('chat-durable.png'), fullPage: true });
+  await expect(page.getByRole('group', { name: '模型用量' })).toContainText('21 tok');
+  for (const width of [1024, 1280, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const header = page.locator('header.app-header');
+    await expect(header.getByRole('button', { name: '查看会话详情' })).toBeVisible();
+    await expect.poll(() => header.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+  }
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.getByRole('button', { name: '查看会话详情' }).click();
+    const detail = page.getByRole('dialog', { name: '会话详情' });
+    const report = detail.getByRole('region', { name: '最近一次任务' });
+    await expect(report.getByText('执行已结束', { exact: true })).toBeVisible();
+    await expect(report.getByText('核验 · 未核验')).toBeVisible();
+    await expect(report.getByText('本轮无交付文件记录')).toBeVisible();
+    await expect(report.getByText('业务要求已通过 0/1')).toBeVisible();
+    await report.getByRole('button', { name: '本轮要求' }).click();
+    await expect(report.getByText(nonce, { exact: false })).toBeVisible();
+    await report.getByRole('button', { name: '回复原文' }).click();
+    await expect(report.getByText(ANSWER).last()).toBeVisible();
+    await report.getByRole('button', { name: /要求核验/ }).click();
+    await expect(report.getByText('技术检查', { exact: true })).toBeVisible();
+    await report.getByRole('button', { name: '最近工具记录 · 共 0 条' }).click();
+    await expect(report.getByText(/已结束的工具调用/)).toBeVisible();
+    const history = page.waitForRequest(req => req.url().endsWith('/api/evidence/session/' + created.sessionId));
+    await report.getByRole('button', { name: '网页与接口验证失败记录' }).click();
+    expect((await history).headers()['x-session-id']).toBe(created.sessionId);
+    await expect(report.getByText('本会话未查到机器判定失败的网页或接口验证记录。')).toBeVisible();
+    await report.getByRole('button', { name: '网页与接口验证失败记录' }).click();
+    await report.getByRole('button', { name: '会话文件检查点比较' }).click();
+    await expect(report.getByText(/检查点文件（/)).toBeVisible();
+    await expect(report.getByRole('alert')).toHaveCount(0);
+    await expect.poll(() => detail.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+    await detail.getByRole('button', { name: '关闭', exact: true }).click();
+  }
+  await page.getByRole('button', { name: '查看模型用量详情' }).click();
+  const usage = page.getByRole('dialog', { name: '模型用量' });
+  await expect(usage.getByRole('table')).toContainText(MODEL);
+  await usage.getByLabel('用量分组').selectOption('agent_type');
+  await expect(usage.getByRole('table')).toContainText('query');
+});
+
+test('real backend: command aliases insert a draft and preserve the target', async ({ page, request }) => {
+  const create = await request.post('/api/sessions', { data: { model: MODEL } });
+  expect(create.status()).toBe(201);
+  const { sessionId } = await create.json() as { sessionId: string };
+  await page.addInitScript(id => {
+    sessionStorage.setItem('zkcode.activeSessionId', id);
+    localStorage.setItem('zhikun.turn-view.v1', JSON.stringify({ state: { density: 'balanced', expandOverrides: {} }, version: 2 }));
+  }, sessionId);
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: '查看会话详情' })).toContainText('已连接');
+  const input = page.getByRole('textbox', { name: '输入消息' });
+  await input.fill('/sym');
+  await page.getByRole('option', { name: /\/symbols/ }).click();
+  await expect(input).toHaveValue('/symbols ');
+  await input.fill('/symbols src/space  here.ts');
+  await page.getByRole('button', { name: '发送消息' }).click();
+  await expect(page.getByText(ANSWER).first()).toBeVisible();
+  const persisted = await request.get(`/api/sessions/${sessionId}/messages?limit=20`);
+  expect(persisted.ok()).toBe(true);
+  expect(JSON.stringify((await persisted.json()).messages)).toContain('src/space  here.ts');
+});
+
+test('real backend: interrupted stream retains visible text and failure across reload', async ({ page, request }) => {
+  const create = await request.post('/api/sessions', { data: { model: MODEL } });
+  expect(create.status()).toBe(201);
+  const { sessionId } = await create.json() as { sessionId: string };
+  await page.addInitScript(id => {
+    sessionStorage.setItem('zkcode.activeSessionId', id);
+    localStorage.setItem('zhikun.turn-view.v1', JSON.stringify({ state: { density: 'balanced', expandOverrides: {} }, version: 2 }));
+  }, sessionId);
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: '查看会话详情' })).toContainText('已连接');
+  await page.getByRole('textbox', { name: '输入消息' }).fill('interrupted-stream-regression');
+  await page.getByRole('button', { name: '发送消息' }).click();
+  const turn = page.getByTestId('turn-card-0');
+  const assertPartial = async () => {
+    await expect(turn.getByRole('img', { name: '失败', exact: true })).toBeVisible();
+    await expect(turn.getByText('已收到的部分回答', { exact: true })).toBeVisible();
+  };
+  await assertPartial();
+  const persisted = await request.get(`/api/sessions/${sessionId}/messages?limit=20`);
+  expect(persisted.ok()).toBe(true);
+  expect((await persisted.json()).messages).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'assistant', content: expect.arrayContaining([
+      expect.objectContaining({ text: '已收到的部分回答' }),
+    ]) }),
+    expect.objectContaining({ subtype: 'task_boundary', metadata: expect.objectContaining({
+      runtimeDiagnostic: expect.objectContaining({ status: 'failed', code: 'MODEL_RESPONSE_INTERRUPTED' }),
+    }) }),
+  ]));
+  await page.reload();
+  await assertPartial();
 });
 
 test('real backend: failed Run remains visible after committed snapshot and reload', async ({ page, request }) => {
@@ -172,6 +273,7 @@ test('real backend: failed Run remains visible after committed snapshot and relo
   await page.reload();
   await expect(page.getByRole('button', { name: '查看会话详情' })).toContainText('已连接');
   await assertFailedTurn();
+  await page.getByRole('button', { name: '查看模型用量详情' }).click();
   await expect(page.getByTitle(/当前会话成本.*费用未知/)).toContainText('费用未知');
   await page.screenshot({ path: test.info().outputPath('failed-run-durable.png'), fullPage: true });
 });
@@ -217,7 +319,7 @@ test('real backend: settings, Skill management, and revisioned memory use native
   await expect(page.getByRole('textbox', { name: '记忆条目 1 内容' })).toHaveValue(content);
 });
 
-for (const [mergeModel, pricingStatus] of [[MODEL, 'known'], ['qwen3.8-flash', 'unknown']] as const) {
+for (const [mergeModel, pricingStatus] of [[MODEL, 'known'], ['qwen4-max', 'unknown']] as const) {
 test(`real backend: merge UI preserves ${pricingStatus} pricing, durable handoff and primary permission`, async ({ page, request }) => {
   for (let index = 0; index < 2; index++) {
     const response = await request.post('/api/sessions', { data: { model: MODEL, permissionMode: 'DONT_ASK' } });
@@ -315,6 +417,29 @@ test('real backend: persisted editor chords, Vim and session execution controls 
   const effort = settings.getByRole('combobox', { name: '当前会话推理强度' });
   await expect(effort).toBeEnabled();
   const headers = { 'X-Session-Id': sessionId };
+  const deadline = settings.getByRole('combobox', { name: '当前会话任务时限' });
+  await expect(deadline).toHaveValue('5400');
+  for (const seconds of [21600, 60]) {
+    await deadline.selectOption(String(seconds));
+    await expect.poll(async () => (await (await request.get(`/api/sessions/${sessionId}/execution-preferences`, { headers })).json()).timeoutSeconds).toBe(seconds);
+    await expect(deadline).toBeEnabled();
+  }
+  const toggle = settings.getByText('会话工具开关', { exact: true });
+  await toggle.click();
+  const allowRead = settings.getByRole('checkbox', { name: '允许使用 Read', exact: true });
+  await expect(allowRead).toBeChecked();
+  await allowRead.click();
+  await expect(allowRead).not.toBeChecked();
+  await expect(allowRead).toBeEnabled();
+  await toggle.click();
+  await expect(allowRead).toHaveCount(0);
+  await toggle.click();
+  await expect(allowRead).toBeVisible();
+  await expect(allowRead).not.toBeChecked();
+  await allowRead.click();
+  await expect(allowRead).toBeChecked();
+  await expect(allowRead).toBeEnabled();
+  await toggle.click();
   const before = await (await request.get(`/api/sessions/${sessionId}/execution-preferences`, { headers })).json();
   const unsupportedCreate = await request.post('/api/sessions', { data: { model: MODEL } });
   expect(unsupportedCreate.status()).toBe(201);
@@ -345,6 +470,7 @@ test('real backend: persisted editor chords, Vim and session execution controls 
   const { sessionId: otherId } = await another.json();
   const untouched = await (await request.get(`/api/sessions/${otherId}/execution-preferences`, { headers: { 'X-Session-Id': otherId } })).json();
   expect(untouched.effort).toBe('auto'); expect(untouched.fast).toBe(false);
+  expect(untouched.timeoutSeconds).toBeNull();
   const reset = await request.put('/api/config', { data: { editorPreferences: { vimEnabled: false, keybindings: {} } } });
   expect(reset.ok()).toBe(true);
 });
@@ -391,6 +517,13 @@ test('real backend: session navigation preserves drafts and bind needs no duplic
   await input.fill('desktop draft B');
   await page.locator(`[title^="${ids[0]} ·"]`).click();
   await expect(input).toHaveValue('desktop draft A');
+  await page.getByRole('button', { name: '按任务状态查找' }).click();
+  const finder = page.getByRole('dialog', { name: '按任务状态查找' });
+  await finder.getByRole('button').filter({ hasText: ids[1].slice(0, 8) }).click();
+  await expect(input).toHaveValue('desktop draft B');
+  await page.getByRole('button', { name: '按任务状态查找' }).click();
+  await finder.getByRole('button').filter({ hasText: ids[0].slice(0, 8) }).click();
+  await expect(input).toHaveValue('desktop draft A');
   expect(interactionReads).toEqual([]);
   const before = await (await request.get(`/api/sessions/${ids[0]}/messages?limit=20`)).json();
   expect(before.messages).toEqual([]);
@@ -408,8 +541,89 @@ test('real backend: main page and MCP controls pass WCAG in light and dark theme
     expect(main.violations).toEqual([]);
     await page.getByRole('button', { name: 'MCP 管理', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'MCP 管理', exact: true })).toBeVisible();
+    const tools = page.getByRole('region', { name: 'MCP 工具管理' });
+    await expect(tools.getByRole('button', { name: '刷新', exact: true })).toBeEnabled();
     const mcp = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa']).analyze();
     expect(mcp.violations).toEqual([]);
     await page.getByRole('dialog', { name: 'MCP 管理', exact: true }).getByRole('button', { name: '关闭', exact: true }).click();
   }
+});
+
+test('real backend: Activity restores an offline Read, records review and never replays checks', async ({ page, request, baseURL }) => {
+  const created = await request.post('/api/sessions', { data: { model: MODEL, permissionMode: 'AUTO_APPROVE' } });
+  expect(created.status()).toBe(201);
+  const { sessionId } = await created.json();
+  const run = await request.post('/api/query', {
+    headers: { Origin: baseURL! }, data: { sessionId, prompt: 'theme-tool-regression activity', tools: ['Read'] },
+  });
+  expect(run.status()).toBe(200);
+  expect((await run.json()).toolCalls).toMatchObject([{ tool: 'Read', isError: false }]);
+  const url = `/api/sessions/${sessionId}/activities`;
+  const snapshot = await (await request.get(url)).json();
+  expect(snapshot).toMatchObject({ total: 1, hasMore: false, activities: [{ toolName: 'Read', executionStatus: 'succeeded' }] });
+  expect(JSON.stringify(snapshot)).not.toContain('isolated-theme-evidence');
+  const writes: string[] = [];
+  page.on('request', item => {
+    if (/\/(verify\/run-checks|activities\/[^/]+\/decision)$/.test(item.url())) writes.push(item.url());
+  });
+  await page.addInitScript(id => sessionStorage.setItem('zkcode.activeSessionId', id), sessionId);
+  async function openActivity() {
+    await page.goto('/');
+    await expect(page.getByRole('button', { name: '查看会话详情' })).toContainText('已连接');
+    await page.getByRole('combobox', { name: '侧栏面板' }).selectOption('apos');
+    const card = page.getByTestId('activity-card-l1').filter({ hasText: 'Read · 调用完成' });
+    await expect(card).toHaveCount(1);
+    await card.click();
+  }
+  await openActivity();
+  expect(writes).toEqual([]);
+  await page.getByRole('button', { name: '详情', exact: true }).click();
+  const details = page.getByRole('dialog', { name: 'Read · 调用完成' });
+  await expect(details.getByText(/未加载文件明细/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(details).toHaveCount(0);
+  await page.getByTitle('批准此操作', { exact: true }).click();
+  await expect(page.getByText('已批准 ✓', { exact: true })).toBeVisible();
+  await openActivity();
+  await expect(page.getByText('已批准 ✓', { exact: true })).toBeVisible();
+  expect(writes).toHaveLength(1);
+  expect((await (await request.get(url)).json()).activities[0]).toMatchObject({
+    id: snapshot.activities[0].id, decision: 'approved', executionStatus: 'succeeded',
+  });
+});
+
+test('real backend: keyboard undo and selected rewind use the original editing session', async ({ page, request, baseURL }) => {
+  const created = await request.post('/api/sessions', { data: { model: MODEL, permissionMode: 'AUTO_APPROVE' } });
+  expect(created.status()).toBe(201);
+  const { sessionId } = await created.json();
+  const result = await request.post('/api/query', {
+    headers: { Origin: baseURL! }, data: { sessionId, prompt: 'checkpoint-keyboard-regression', tools: ['Read', 'Edit'] },
+  });
+  expect((await result.json()).toolCalls).toMatchObject([{ tool: 'Read', isError: false }, { tool: 'Edit', isError: false }]);
+  await page.addInitScript(id => sessionStorage.setItem('zkcode.activeSessionId', id), sessionId);
+  const commands: string[] = [];
+  page.on('websocket', socket => socket.on('framesent', frame => {
+    if (typeof frame.payload !== 'string' || !frame.payload.includes('"slash_command"')) return;
+    commands.push(JSON.parse(frame.payload).command);
+  }));
+  const catalog = page.waitForResponse(response => response.url().endsWith('/api/commands') && response.ok());
+  await page.goto('/');
+  await catalog;
+  await expect(page.getByRole('button', { name: '查看会话详情' })).toContainText('已连接');
+  const input = page.getByRole('textbox', { name: '输入消息' });
+  await input.fill('/undo');
+  await input.press('Enter');
+  await expect(page.getByText(/Undo complete.*restored 1 file/).first()).toBeVisible();
+  await input.fill('/rewind');
+  await input.press('Enter');
+  const check = page.getByRole('checkbox', { name: /checkpoint\.txt/ });
+  await expect(check).not.toBeChecked();
+  await check.check();
+  await page.getByRole('button', { name: '预览所选文件' }).click();
+  // The newest checkpoint is the undo backup. Both byte counts include CRLF.
+  await expect(page.getByText(/checkpoint\.txt：当前 19 → 恢复 7 字节/)).toBeVisible();
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button', { name: '确认回退' }).click();
+  await expect(page.getByText(/文件回退完成：已恢复 1 个文件/)).toBeVisible();
+  expect(commands).toEqual(['undo', 'rewind']);
 });

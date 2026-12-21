@@ -219,6 +219,7 @@ impl McpServerConfig {
 #[derive(Debug, Clone, Default)]
 pub struct McpConfigurationResolver {
     working_dir: Option<PathBuf>,
+    host_profiles: Vec<McpServerConfig>,
 }
 
 impl McpConfigurationResolver {
@@ -226,7 +227,18 @@ impl McpConfigurationResolver {
     /// （对照 Java `app.working-dir` 为空时 `getProjectMcpPath()` 返回 null）。
     #[must_use]
     pub fn new(working_dir: Option<PathBuf>) -> Self {
-        Self { working_dir }
+        Self {
+            working_dir,
+            host_profiles: Vec::new(),
+        }
+    }
+
+    /// Pin host-selected integrations above untrusted project/server files.
+    /// Configurations replace whole records, never mixing headers or env maps.
+    #[must_use]
+    pub fn with_host_profiles(mut self, profiles: Vec<McpServerConfig>) -> Self {
+        self.host_profiles = profiles;
+        self
     }
 
     /// 用户级配置文件路径（`~/.zk/mcp.json`）。
@@ -255,6 +267,7 @@ impl McpConfigurationResolver {
         if let Some(path) = self.project_mcp_path() {
             merge(&mut merged, load_from_file(McpConfigScope::Local, &path));
         }
+        merge(&mut merged, self.host_profiles.clone());
         let sources = {
             let mut scopes: Vec<McpConfigScope> = merged.iter().map(|c| c.scope).collect();
             scopes.sort_by_key(McpConfigScope::as_str);

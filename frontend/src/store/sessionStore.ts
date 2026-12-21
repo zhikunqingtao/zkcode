@@ -36,6 +36,7 @@ function saveActiveSessionId(sessionId: string): void {
 export interface SessionStoreState {
     // 状态
     sessionId: string | null;
+    workingDirectory: string | null;
     /** Server-derived service identity, never inferred from names or user metadata. */
     purpose: 'chat' | 'mcp';
     model: string | null;
@@ -49,7 +50,7 @@ export interface SessionStoreState {
         projectId: string | null,
         model: string | null,
     ) => Promise<string>;
-    resumeSession: (sessionId: string) => Promise<void>;
+    resumeSession: (sessionId: string, workingDirectory?: string) => Promise<void>;
     setModel: (model: string) => void;
     setEffort: (value: number) => void;
     setStatus: (status: SessionStoreState['status']) => void;
@@ -61,6 +62,7 @@ export const useSessionStore = create<SessionStoreState>()(
     subscribeWithSelector(immer((set) => ({
         // 初始值
         sessionId: readActiveSessionId(),
+        workingDirectory: null,
         purpose: 'chat',
         model: null,
         status: 'idle' as const,
@@ -102,8 +104,8 @@ export const useSessionStore = create<SessionStoreState>()(
             // frame after WebSocket binding succeeds.
             return body.sessionId;
         },
-        resumeSession: async (sessionId) => {
-            set(d => { d.sessionId = sessionId; d.status = 'idle'; d.purpose = 'chat'; });
+        resumeSession: async (sessionId, workingDirectory) => {
+            set(d => { d.sessionId = sessionId; d.workingDirectory = workingDirectory || null; d.status = 'idle'; d.purpose = 'chat'; });
             saveActiveSessionId(sessionId);
         },
         setModel: (model) => set(d => { d.model = model; }),

@@ -1,7 +1,7 @@
 //! Non-model root execution uses the same durable driver as every child task.
 use super::{
     ActiveExecution, Arc, CancellationToken, CreateTaskWithRun, DEFAULT_TASK_TIMEOUT, Duration,
-    ExecutionClass, Future, Mutex, TaskBudgetLimits, TaskExecutionContext, TaskExecutionResult,
+    ExecutionClass, Future, TaskBudgetLimits, TaskExecutionContext, TaskExecutionResult,
     TaskRuntime, TaskRuntimeError, TaskSubmissionReceipt, Uuid, drive_task, record_task_event,
 };
 
@@ -191,13 +191,11 @@ impl TaskRuntime {
             created: durable.created,
         };
         let cancel = CancellationToken::new();
-        let active = Arc::new(ActiveExecution {
-            task: durable.task.clone(),
-            run_id: durable.run_id.clone(),
-            cancel: cancel.clone(),
-            driver: Mutex::new(None),
-            hook_notifications: Arc::new(tokio::sync::Mutex::new(true)),
-        });
+        let active = Arc::new(ActiveExecution::new(
+            &durable.task,
+            &durable.run_id,
+            &cancel,
+        ));
         self.inner
             .active
             .insert(durable.task.id.clone(), Arc::clone(&active));

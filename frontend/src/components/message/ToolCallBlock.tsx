@@ -17,9 +17,9 @@
 import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import {
     ChevronRight, Wrench, Loader2,
-    Check, XCircle, ShieldAlert,
+    Check, XCircle, ShieldAlert, CircleHelp, CircleSlash,
 } from 'lucide-react';
-import { structuredResultSchema, parseExternalResourceResult, parseEditDiffResult } from '@/utils/structuredToolResult';
+import { structuredResultSchema, parseExternalResourceResult, parseEditDiffResult, toolCancellationLabel } from '@/utils/structuredToolResult';
 import type { ToolCallState } from '@/types';
 import CodeBlock from './CodeBlock';
 import { TerminalRenderer } from './renderers/TerminalRenderer';
@@ -27,6 +27,7 @@ import { DiffRenderer, diffStats } from './renderers/DiffRenderer';
 import { SearchResultRenderer } from './renderers/SearchResultRenderer';
 import { FileListRenderer } from './renderers/FileListRenderer';
 import ExternalResourceRenderer from './renderers/ExternalResourceRenderer';
+import { McpToolProgressIndicator } from '../mcp/McpToolProgressIndicator';
 import ToolProgressBar from '../visualization/shared/ToolProgressBar';
 import MiniLogViewer from '../visualization/shared/MiniLogViewer';
 import { useSessionStore } from '@/store/sessionStore';
@@ -49,6 +50,7 @@ export const STATUS_CONFIG = {
     running:           { icon: Loader2, color: 'text-accent2-ink', label: 'Running',    spin: true  },
     completed:         { icon: Check,   color: 'text-ok',      label: 'Completed',  spin: false },
     error:             { icon: XCircle, color: 'text-err',     label: 'Error',      spin: false },
+    interrupted:       { icon: CircleHelp, color: 'text-warn', label: '执行状态未确认', spin: false },
     permission_needed: { icon: ShieldAlert, color: 'text-warn', label: 'Permission', spin: false },
 } as const;
 
@@ -150,7 +152,10 @@ const ToolCallBlock: React.FC<ToolCallBlockProps> = ({ toolUseId, toolCall, expa
     // 结果区默认折叠，避免长结果默认刷屏
     const [resultExpanded, setResultExpanded] = useState(false);
 
-    const statusCfg = STATUS_CONFIG[toolCall.status];
+    const cancellation = toolCancellationLabel(toolCall.result?.metadata);
+    const statusCfg = cancellation
+        ? { icon: CircleSlash, color: 'text-warn', label: cancellation, spin: false }
+        : STATUS_CONFIG[toolCall.status];
     const StatusIcon = statusCfg.icon;
 
     const toggleExpanded = useCallback(() => setInternalExpanded(prev => !prev), []);
@@ -252,6 +257,9 @@ const ToolCallBlock: React.FC<ToolCallBlockProps> = ({ toolUseId, toolCall, expa
                 </span>
             </button>
 
+            {toolCall.status === 'running' && runId && toolCall.toolName.startsWith('mcp__') && (
+                <McpToolProgressIndicator runId={runId} toolUseId={toolCall.toolUseId ?? toolUseId} />
+            )}
             {expanded && (
                 <>
                     {/* Progress */}
@@ -314,7 +322,9 @@ const ToolCallBlock: React.FC<ToolCallBlockProps> = ({ toolUseId, toolCall, expa
                                     className={`transition-transform duration-base ${resultExpanded ? 'rotate-90' : ''}`}
                                 />
                                 Result
-                                {toolCall.result.isError && (
+                                {cancellation ? (
+                                    <span className="text-warn ml-1">({cancellation})</span>
+                                ) : toolCall.result.isError && (
                                     <span className="text-err ml-1">(error)</span>
                                 )}
                             </button>
@@ -393,13 +403,15 @@ const ToolResultRenderer: React.FC<ToolResultRendererProps> = ({
     ) : null;
 
 
-    if (isError) {
+    const cancellation = toolCancellationLabel(metadata);
+    if (cancellation || isError) {
         return (
             <div>
-                <div className="rounded-[10px] border border-err bg-errsoft px-3 py-2 text-sm text-err font-mono text-[13px] leading-[1.65]">
+                <div className={`rounded-[10px] border px-3 py-2 font-mono text-[13px] leading-[1.65] ${cancellation
+                    ? 'border-warn text-warn' : 'border-err bg-errsoft text-err'}`}>
                     <div className="flex items-center gap-1.5 mb-1 font-medium">
-                        <XCircle size={14} />
-                        Error
+                        {cancellation ? <CircleSlash size={14} /> : <XCircle size={14} />}
+                        {cancellation ?? 'Error'}
                     </div>
                     <pre className="whitespace-pre-wrap text-[13px]">{displayContent}</pre>
                 </div>

@@ -100,6 +100,7 @@ pub(super) async fn execute(
                 .await
                 .map_err(|code| failure(&code, "Browser session cleanup is not confirmed"))?;
                 state.db.delete_session(&session).await?;
+                state.file_history.forget_session(&session);
                 Response::Deleted
             }
             Operation::Compact => Response::Compacted(save_compaction(&state, &detail).await?.0),
@@ -239,6 +240,7 @@ async fn run_owned(
             .await
             .map_err(|code| failure(&code, "Browser session cleanup is not confirmed"))?;
         state.db.delete_session(&session).await?;
+        state.file_history.forget_session(&session);
     }
     Ok(outcome)
 }

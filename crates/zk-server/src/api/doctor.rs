@@ -28,15 +28,8 @@
 //! | `llm_providers` | `command/impl/DoctorCommand.java:43-47`（`LLM Providers`） | 旧 `/doctor` 斜杠命令的检查项；判据同为「是否有已注册 provider」，不发网络请求 |
 //! | `python_service` | `command/impl/DoctorCommand.java:138-157`（`Python Service`） | 同上；Rust 侧读进程内侧车状态而非再打一次 `/api/health`（探测由侧车 30s 轮询承担） |
 //!
-//! 旧 `jvm_memory`（`HealthController:104-109`）**未复刻**：它读的是 JVM 托管
-//! 堆（`Runtime.totalMemory/freeMemory/maxMemory`），Rust 无托管堆等价物；
-//! 若改测 RSS 需引入新依赖（`sysinfo`），超出本 Step 范围。其"运行时资源可
-//! 观测"的意图由 `runtime` 检查的进程 uptime 承接。
-//!
-//! # 超时
-//!
-//! 旧 `checkExternalTool` 用 `process.waitFor()` **无超时**等待；本移植保持
-//! 同一语义（不自行加超时改变可观察行为）。
+//! 复用 Monitor 的进程 RSS 探测与工作区所在文件系统的可用空间。
+//! 每个外部命令最多运行三秒。
 
 use std::process::Stdio;
 use std::time::Instant;
@@ -100,6 +93,10 @@ impl DoctorCheck {
         }
     }
 
+    pub(crate) fn message(&self) -> &str {
+        self.message.as_deref().unwrap_or("无法读取")
+    }
+
     /// 状态词（`ok` / `warning` / `error`）。
     ///
     /// 对外可见（Batch 3）：`/doctor` 斜杠命令复用本模块的探测函数，但输出
@@ -128,7 +125,7 @@ fn elapsed_millis(start: Instant) -> u64 {
     )
 )]
 pub(crate) async fn doctor(State(state): State<AppState>) -> Json<DoctorReport> {
-    let checks = vec![
+    let mut checks = vec![
         runtime_check(&state),
         check_external_tool("git", "git", &["--version"]).await,
         check_external_tool("ripgrep", "rg", &["--version"]).await,
@@ -136,12 +133,77 @@ pub(crate) async fn doctor(State(state): State<AppState>) -> Json<DoctorReport> 
         llm_providers_check(&state),
         python_service_check(&state),
     ];
+    checks.extend(resource_checks(state.config.workspace_default_root.clone().into()).await);
     Json(DoctorReport { checks })
 }
 
 /// 运行时检查（旧 `java` 检查：状态恒 `ok`，`version` 取运行时版本，
 /// `message` 为「runtime available」）。进程 uptime 并入 message——承接旧
 /// `jvm_memory` 的运行时可观测意图（见模块文档）。
+fn resource_report(memory: Option<u64>, free: Option<u128>) -> [DoctorCheck; 2] {
+    let check = |name, value: Option<String>, warning| {
+        DoctorCheck::new(
+            name,
+            if warning || value.is_none() {
+                STATUS_WARNING
+            } else {
+                STATUS_OK
+            },
+            None,
+            Some(value.unwrap_or_else(|| "无法读取".to_owned())),
+            None,
+        )
+    };
+    [
+        check(
+            "process_memory",
+            memory.map(|n| format!("RSS {} MiB", n >> 20)),
+            false,
+        ),
+        check(
+            "disk_space",
+            free.map(|n| format!("可用 {} MiB", n >> 20)),
+            free.is_some_and(|n| n < (1 << 30)),
+        ),
+    ]
+}
+
+pub(crate) async fn resource_checks(root: std::path::PathBuf) -> [DoctorCheck; 2] {
+    tokio::task::spawn_blocking(move || {
+        let memory = zk_tools::monitor::current_process_memory().filter(|&rss| rss > 0);
+        let free = nix::sys::statvfs::statvfs(root.as_path())
+            .ok()
+            .map(|fs| u128::from(fs.blocks_available()) * u128::from(fs.fragment_size()));
+        resource_report(memory, free)
+    })
+    .await
+    .unwrap_or_else(|_| resource_report(None, None))
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    #[test]
+    fn missing_metrics_and_low_space_do_not_pass() {
+        let [rss, disk] = resource_report(Some(2 << 20), Some(1 << 30));
+        assert_eq!((rss.status(), rss.message()), (STATUS_OK, "RSS 2 MiB"));
+        assert_eq!(
+            (disk.status(), disk.message()),
+            (STATUS_OK, "可用 1024 MiB")
+        );
+        assert_eq!(
+            resource_report(None, Some((1 << 30) - 1))[1].status(),
+            STATUS_WARNING
+        );
+        assert!(
+            resource_report(None, None)
+                .iter()
+                .all(|c| c.status() == STATUS_WARNING)
+        );
+    }
+}
+
 fn runtime_check(state: &AppState) -> DoctorCheck {
     let uptime_secs = state.started_at.elapsed().as_secs();
     DoctorCheck::new(
@@ -168,11 +230,24 @@ pub(crate) async fn check_external_tool(
     args: &[&str],
 ) -> DoctorCheck {
     let start = Instant::now();
-    let output = tokio::process::Command::new(command)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await;
+    let Ok(output) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new(command)
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    else {
+        return DoctorCheck::new(
+            name,
+            STATUS_WARNING,
+            None,
+            Some(format!("{name} probe timed out")),
+            Some(elapsed_millis(start)),
+        );
+    };
     let latency = elapsed_millis(start);
     match output {
         Ok(output) if output.status.success() => {

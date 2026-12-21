@@ -1,15 +1,5 @@
-/**
- * EvidenceStore — RV-4 证据包可视化状态管理
- *
- * 维护：
- * 1. 当前查看的证据包详情（fetchBundle 拉取）
- * 2. 会话证据包列表（fetchSessionBundles 拉取）
- * 3. 后端通过 STOMP 推送的 verify_attention 待审批通知列表
- *
- * 与 journeyVerifyStore 保持一致：使用 Zustand create()，并暴露到 window 供 E2E 访问。
- */
-
 import { create } from 'zustand';
+import { useSessionStore } from './sessionStore';
 
 export interface EvidenceItem {
     id: string;
@@ -17,7 +7,8 @@ export interface EvidenceItem {
     type: string;
     summary: string | null;
     blobSha256: string | null;
-    meta: Record<string, any>;
+    producerInvocationId?: string | null;
+    meta: Record<string, unknown> | null;
 }
 
 export interface EvidenceBundle {
@@ -39,99 +30,116 @@ export interface EvidenceBundle {
     createdAt: string;
 }
 
+/** Notification metadata is not a decision, a permission or a verification result. */
 export interface VerifyAttention {
-    /** 固定为 "verify_attention" */
-    type: string;
     sessionId: string;
+    runId: string;
     bundleId: string;
-    verdict: string;
-    claim: string;
-    summary: string;
-    requiresApproval: boolean;
-    /** ISO-8601 或客户端接收时间 */
     timestamp: string;
 }
 
+export function isEvidenceBundle(value: unknown, sessionId: string): value is EvidenceBundle {
+    if (!value || typeof value !== 'object') return false;
+    const row = value as Partial<EvidenceBundle>;
+    return row.sessionId === sessionId && typeof row.bundleId === 'string' && !!row.bundleId
+        && typeof row.kind === 'string' && typeof row.createdAt === 'string'
+        && typeof row.verdict === 'string' && (row.claim == null || typeof row.claim === 'string')
+        && ['machine', 'human', 'modelAssertion'].includes(row.origin ?? '')
+        && Array.isArray(row.items) && row.items.every(item =>
+            typeof item?.id === 'string' && typeof item.type === 'string'
+            && (item.summary == null || typeof item.summary === 'string')
+            && (item.blobSha256 == null || typeof item.blobSha256 === 'string'));
+}
+
+export function isFailedJourney(bundle: EvidenceBundle): boolean {
+    return bundle.verdict === 'failed' && bundle.origin === 'machine' && bundle.agentId === null
+        && ['browser_journey', 'http_journey'].includes(bundle.kind)
+        && typeof bundle.runId === 'string' && !!bundle.runId
+        && typeof bundle.producerInvocationId === 'string' && !!bundle.producerInvocationId;
+}
+
 interface EvidenceState {
+    revision: number;
     currentBundle: EvidenceBundle | null;
-    sessionBundles: EvidenceBundle[];
+    historySessionId: string | null;
+    sessionBundles: VerifyAttention[];
     loading: boolean;
     error: string | null;
     attentions: VerifyAttention[];
-
-    fetchBundle: (bundleId: string) => Promise<void>;
-    fetchSessionBundles: (sessionId: string) => Promise<void>;
+    fetchSessionBundles: (sessionId: string) => () => void;
     addAttention: (attention: VerifyAttention) => void;
     dismissAttention: (bundleId: string) => void;
     clearCurrentBundle: () => void;
+    reset: () => void;
 }
 
-const initialState = {
-    currentBundle: null as EvidenceBundle | null,
-    sessionBundles: [] as EvidenceBundle[],
+const initial = {
+    currentBundle: null,
+    historySessionId: null,
+    sessionBundles: [],
     loading: false,
-    error: null as string | null,
-    attentions: [] as VerifyAttention[],
+    error: null,
+    attentions: [],
 };
 
+let historyRequest: AbortController | null = null;
 export const useEvidenceStore = create<EvidenceState>((set, get) => ({
-    ...initialState,
-
-    fetchBundle: async (bundleId: string) => {
-        if (!bundleId) return;
-        set({ loading: true, error: null });
-        try {
-            const resp = await fetch(`/api/evidence/${encodeURIComponent(bundleId)}`);
-            if (!resp.ok) {
-                throw new Error(`HTTP ${resp.status}`);
+    revision: 0,
+    ...initial,
+    // Only the explicit history button reads the full REST list. Store IDs,
+    // never the complete history of metadata, screenshots or claims.
+    fetchSessionBundles: sessionId => {
+        if (!sessionId || useSessionStore.getState().sessionId !== sessionId) return () => {};
+        historyRequest?.abort();
+        const controller = new AbortController();
+        historyRequest = controller;
+        const { signal } = controller;
+        const current = () => !signal.aborted && historyRequest === controller
+            && useSessionStore.getState().sessionId === sessionId;
+        set({ loading: true, historySessionId: null, sessionBundles: [], error: null });
+        const deadline = window.setTimeout(() => {
+            if (!current()) return;
+            controller.abort();
+            set({ loading: false, error: '读取验证记录超时。' });
+        }, 15000);
+        void fetch(`/api/evidence/session/${encodeURIComponent(sessionId)}`, {
+            headers: { 'X-Session-Id': sessionId }, cache: 'no-store', redirect: 'error', signal,
+        }).then(async response => {
+            if (!response.ok) throw new Error();
+            const rows: unknown = await response.json();
+            if (!current()) return;
+            if (!Array.isArray(rows) || !rows.every(row => isEvidenceBundle(row, sessionId))) throw new Error();
+            const sessionBundles = rows.filter(isFailedJourney)
+                .map(row => ({ bundleId: row.bundleId, sessionId, runId: row.runId!, timestamp: row.createdAt }));
+            set({ sessionBundles, historySessionId: sessionId, loading: false });
+        }).catch(() => {
+            if (current()) set({ loading: false, error: '未能读取当前会话的验证记录。' });
+        }).finally(() => window.clearTimeout(deadline));
+        return () => {
+            window.clearTimeout(deadline);
+            controller.abort();
+            if (historyRequest === controller) {
+                historyRequest = null;
+                set({ loading: false, historySessionId: null, sessionBundles: [], error: null });
             }
-            const bundle = (await resp.json()) as EvidenceBundle;
-            set({ currentBundle: bundle, loading: false });
-        } catch (err) {
-            console.error('[Evidence] fetchBundle failed:', err);
-            set({
-                loading: false,
-                error: err instanceof Error ? err.message : 'Failed to load evidence bundle',
-            });
-        }
+        };
     },
-
-    fetchSessionBundles: async (sessionId: string) => {
-        if (!sessionId) return;
-        set({ loading: true, error: null });
-        try {
-            const resp = await fetch(`/api/evidence/session/${encodeURIComponent(sessionId)}`);
-            if (!resp.ok) {
-                throw new Error(`HTTP ${resp.status}`);
-            }
-            const bundles = (await resp.json()) as EvidenceBundle[];
-            set({ sessionBundles: Array.isArray(bundles) ? bundles : [], loading: false });
-        } catch (err) {
-            console.error('[Evidence] fetchSessionBundles failed:', err);
-            set({
-                loading: false,
-                error: err instanceof Error ? err.message : 'Failed to load session bundles',
-            });
-        }
+    addAttention: attention => {
+        if (attention.sessionId !== useSessionStore.getState().sessionId) return;
+        const { attentions } = get();
+        if (attentions.some(row => row.bundleId === attention.bundleId)) return;
+        set({ attentions: [attention, ...attentions].slice(0, 50) });
     },
-
-    addAttention: (attention: VerifyAttention) => {
-        if (!attention || !attention.bundleId) return;
-        // 去重：相同 bundleId 视为同一通知，刷新到列表头部
-        const existing = get().attentions.filter((a) => a.bundleId !== attention.bundleId);
-        set({ attentions: [attention, ...existing] });
+    dismissAttention: bundleId => set(state => ({
+        attentions: state.attentions.filter(row => row.bundleId !== bundleId),
+    })),
+    clearCurrentBundle: () => set({ currentBundle: null }),
+    reset: () => {
+        historyRequest?.abort();
+        historyRequest = null;
+        set({ ...initial, revision: get().revision + 1 });
     },
-
-    dismissAttention: (bundleId: string) =>
-        set((state) => ({
-            attentions: state.attentions.filter((a) => a.bundleId !== bundleId),
-        })),
-
-    clearCurrentBundle: () => set({ currentBundle: null, error: null }),
 }));
 
-// 暴露到 window 以便 E2E 测试访问同一实例（与 journeyVerifyStore / anomalyStore 一致）
-if (typeof window !== 'undefined') {
-    (window as unknown as { __evidenceStore__?: typeof useEvidenceStore }).__evidenceStore__ =
-        useEvidenceStore;
-}
+// Also clear on returning home without a new session_restored frame.
+useSessionStore.subscribe(state => state.sessionId, () => useEvidenceStore.getState().reset());

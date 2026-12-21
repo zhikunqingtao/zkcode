@@ -254,8 +254,24 @@ pub(crate) async fn update_capability(
 ) -> Result<Response, ApiError> {
     let updated = parse_definition(&body, &id)?;
     validate_capability_definition(&updated).map_err(capability_security_error)?;
+    let previous = state.mcp_capabilities.find_by_id(&id);
     match state.mcp_capabilities.update_capability(&id, updated) {
-        Ok(definition) => Ok(ok_json(capability_view(&definition))),
+        Ok(definition) => {
+            if let Some(manager) = state.mcp_slot().get()
+                && previous.as_ref() != Some(&definition)
+            {
+                let name = definition.extract_server_key();
+                if let Some(old) = previous
+                    && old.extract_server_key() != name
+                {
+                    manager
+                        .refresh_registry_server(&old.extract_server_key())
+                        .await;
+                }
+                manager.refresh_registry_server(&name).await;
+            }
+            Ok(ok_json(capability_view(&definition)))
+        }
         // 旧端 `catch (IllegalArgumentException)` 覆盖整段 → 一律 404 空体。
         Err(RegistryError::NotFound(_) | RegistryError::AlreadyExists(_)) => Ok(not_found()),
     }
@@ -282,7 +298,14 @@ pub(crate) async fn add_capability(
         serde_json::from_slice(&body).map_err(|_| ApiError::invalid_request_body())?;
     validate_capability_definition(&definition).map_err(capability_security_error)?;
     match state.mcp_capabilities.add_capability(definition) {
-        Ok(created) => Ok((StatusCode::CREATED, Json(capability_view(&created))).into_response()),
+        Ok(created) => {
+            if let Some(manager) = state.mcp_slot().get() {
+                manager
+                    .refresh_registry_server(&created.extract_server_key())
+                    .await;
+            }
+            Ok((StatusCode::CREATED, Json(capability_view(&created))).into_response())
+        }
         Err(RegistryError::NotFound(_) | RegistryError::AlreadyExists(_)) => {
             Ok(bad_request_empty())
         }
@@ -306,7 +329,13 @@ pub(crate) async fn delete_capability(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let previous = state.mcp_capabilities.find_by_id(&id);
     if state.mcp_capabilities.delete_capability(&id) {
+        if let (Some(previous), Some(manager)) = (previous, state.mcp_slot().get()) {
+            manager
+                .refresh_registry_server(&previous.extract_server_key())
+                .await;
+        }
         ok_json(json!({ "success": true }))
     } else {
         not_found()
@@ -371,17 +400,9 @@ pub(crate) async fn toggle_capability(
             connection.status().as_str().to_ascii_lowercase()
         }
     } else {
-        // 同服务器多工具保护——仅当无其他启用能力共享该 serverKey 才摘除（怪癖 5）。
-        let server_key = definition.extract_server_key();
-        let other_enabled = registry
-            .list_enabled()
-            .iter()
-            .any(|other| other.id != id && other.extract_server_key() == server_key);
-        if other_enabled {
-            manager.refresh_service_tools(&server_key);
-        } else {
-            let _removed = manager.remove_server(&server_key).await;
-        }
+        manager
+            .refresh_registry_server(&definition.extract_server_key())
+            .await;
         "disabled".to_owned()
     };
     Ok(ok_json(

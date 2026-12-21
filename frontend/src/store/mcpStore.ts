@@ -7,7 +7,7 @@
 import { create } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
 import { subscribeWithSelector } from 'zustand/middleware';
-import type { McpTool, McpResource, McpResourceContent, McpPrompt, McpPromptExecuteResult } from '@/types';
+import type { McpToolProgressPayload, McpTool, McpResource, McpResourceContent, McpPrompt, McpPromptExecuteResult } from '@/types';
 
 /** MCP 服务器健康状态 */
 export interface McpHealthState {
@@ -19,30 +19,7 @@ export interface McpHealthState {
 }
 
 /** M4 MCP 工具调用 inflight 进度 */
-export interface McpInflightCall {
-    progressToken: string;
-    serverName: string;
-    toolName: string;
-    progress: number;
-    total: number;
-    message: string;
-    updatedAt: number;
-}
-
-/** M4 后端推送的 mcp_tool_progress 负载 */
-export interface McpToolProgressPayload {
-    type: 'mcp_tool_progress';
-    progressToken: string;
-    serverName: string;
-    toolName: string;
-    progress: number;
-    total: number;
-    message: string;
-    runId?: string;
-    toolUseId?: string;
-    terminal: boolean;
-    ts?: number;
-}
+export type McpInflightCall = Pick<McpToolProgressPayload, 'runId' | 'toolUseId' | 'progress' | 'total'>;
 
 export interface McpStoreState {
     mcpTools: Map<string, McpTool[]>;
@@ -64,6 +41,8 @@ export interface McpStoreState {
     selectedPrompt: McpPrompt | null;
     promptResult: McpPromptExecuteResult | null;
     loadingPrompts: boolean;
+    promptLoadError: string | null;
+    removeServiceDiscovery: (serverName: string) => void;
     executingPrompt: boolean;
 
     updateMcpTools: (data: { serverId: string; tools: McpTool[] }) => void;
@@ -74,8 +53,6 @@ export interface McpStoreState {
     updateMcpProgress: (data: McpToolProgressPayload) => void;
     /** M4 移除 inflight 进度（工具调用结束后调用） */
     removeMcpProgress: (progressToken: string) => void;
-    /** M4 取消正在执行的 MCP 工具调用 — 发送中断信号到后端 */
-    cancelMcpCall: (progressToken: string) => void;
     /** 从后端获取所有 MCP 资源 */
     fetchResources: (server?: string) => Promise<void>;
     /** 读取指定资源内容 */
@@ -92,8 +69,39 @@ export interface McpStoreState {
     clearPromptResult: () => void;
 }
 
+let promptListRevision = 0;
+let promptExecutionRevision = 0;
+
+function parsePrompts(payload: { prompts?: Record<string, McpPrompt[]> }): McpPrompt[] {
+    if (!payload.prompts || typeof payload.prompts !== 'object' || Array.isArray(payload.prompts)) {
+        throw new Error('提示模板目录无效');
+    }
+    return Object.entries(payload.prompts).flatMap(([serverName, list]) => {
+        if (!Array.isArray(list)) throw new Error('提示模板列表无效');
+        const names = new Set<string>();
+        return list.map(prompt => {
+            if (!serverName || prompt?.serverName !== serverName || typeof prompt.name !== 'string' ||
+                !prompt.name.trim() || names.has(prompt.name) || !Array.isArray(prompt.arguments) ||
+                (prompt.description != null && typeof prompt.description !== 'string') ||
+                prompt.arguments.some(arg => typeof arg?.name !== 'string' || !arg.name.trim() ||
+                    (arg.description != null && typeof arg.description !== 'string') ||
+                    (arg.required != null && typeof arg.required !== 'boolean')) ||
+                new Set(prompt.arguments.map(arg => arg.name)).size !== prompt.arguments.length) {
+                throw new Error('提示模板定义无效');
+            }
+            names.add(prompt.name);
+            return {
+                serverName, name: prompt.name, description: prompt.description ?? '',
+                arguments: prompt.arguments.map(arg => ({
+                    name: arg.name, required: arg.required ?? false, description: arg.description ?? '',
+                })),
+            };
+        });
+    });
+}
+
 export const useMcpStore = create<McpStoreState>()(
-    subscribeWithSelector(immer((set, _get) => ({
+    subscribeWithSelector(immer((set, get) => ({
         mcpTools: new Map(),
         mcpHealthStates: new Map(),
         inflightMcpCalls: new Map(),
@@ -105,6 +113,7 @@ export const useMcpStore = create<McpStoreState>()(
         selectedPrompt: null,
         promptResult: null,
         loadingPrompts: false,
+        promptLoadError: null,
         executingPrompt: false,
 
         updateMcpTools: (data) => set(d => {
@@ -122,32 +131,16 @@ export const useMcpStore = create<McpStoreState>()(
                 d.inflightMcpCalls.delete(data.progressToken);
                 return;
             }
-            d.inflightMcpCalls.set(data.progressToken, {
-                progressToken: data.progressToken,
-                serverName: data.serverName,
-                toolName: data.toolName,
-                progress: data.progress ?? 0,
-                total: data.total ?? 0,
-                message: data.message ?? '',
-                updatedAt: Date.now(),
-            });
+            // Remote labels and messages can contain user data. Keep only
+            // the metrics needed by a live, unambiguously owned tool card.
+            const { runId, toolUseId, progress, total } = data;
+            if (runId && toolUseId) {
+                d.inflightMcpCalls.set(data.progressToken, { runId, toolUseId, progress, total });
+            }
         }),
         removeMcpProgress: (progressToken) => set(d => {
             d.inflightMcpCalls.delete(progressToken);
         }),
-        cancelMcpCall: (progressToken) => {
-            // 中断请求 — 复用全局中断通道（后端 AbortContext 会触发
-            // notifications/cancelled 发送到 MCP 服务器）。
-            void import('@/api/stompClient').then(({ sendInterrupt }) => {
-                try {
-                    sendInterrupt();
-                } catch (e) {
-                    console.warn('[McpStore] cancelMcpCall failed:', e);
-                }
-            });
-            // 乐观清除本地状态
-            set(d => { d.inflightMcpCalls.delete(progressToken); });
-        },
         selectResource: (resource) => set(d => {
             d.selectedResource = resource;
             d.resourceContent = null;
@@ -202,68 +195,89 @@ export const useMcpStore = create<McpStoreState>()(
             }
         },
 
-        // ── Prompt 方法 ──
-        fetchPrompts: async (server?: string) => {
-            set(d => { d.loadingPrompts = true; });
-            try {
-                const params = server ? `?server=${encodeURIComponent(server)}` : '';
-                const resp = await fetch(`/api/mcp/prompts${params}`);
-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                const data = await resp.json();
-                const allPrompts: McpPrompt[] = [];
-                if (data.prompts && typeof data.prompts === 'object') {
-                    for (const [sName, promptList] of Object.entries(data.prompts)) {
-                        for (const p of (promptList as any[])) {
-                            allPrompts.push({
-                                name: p.name,
-                                description: p.description || '',
-                                serverName: sName,
-                                arguments: (p.arguments || []).map((a: any) => ({
-                                    name: a.name,
-                                    description: a.description || '',
-                                    required: a.required ?? false,
-                                })),
-                            });
-                        }
-                    }
+        removeServiceDiscovery: serverName => {
+            ++promptListRevision;
+            if (get().selectedPrompt?.serverName === serverName) ++promptExecutionRevision;
+            set(d => {
+                d.mcpTools.delete(serverName);
+                d.resources.delete(serverName);
+                if (d.selectedResource?.serverName === serverName) {
+                    d.selectedResource = null;
+                    d.resourceContent = null;
                 }
-                set(d => { d.prompts = allPrompts; });
-            } catch (e) {
-                console.error('[McpStore] fetchPrompts failed:', e);
+                d.loadingPrompts = false;
+                d.prompts = d.prompts.filter(prompt => prompt.serverName !== serverName);
+                if (d.selectedPrompt?.serverName === serverName) {
+                    d.selectedPrompt = null;
+                    d.promptResult = null;
+                    d.executingPrompt = false;
+                }
+            });
+        },
+
+        fetchPrompts: async (server?: string) => {
+            const revision = ++promptListRevision;
+            set({ loadingPrompts: true, promptLoadError: null });
+            try {
+                const params = server ? '?server=' + encodeURIComponent(server) : '';
+                const resp = await fetch('/api/mcp/prompts' + params);
+                if (!resp.ok) throw new Error('提示模板请求失败');
+                const prompts = parsePrompts(await resp.json());
+                if (revision !== promptListRevision) return;
+                const current = get().selectedPrompt;
+                const selectedPrompt = current && prompts.find(item =>
+                    item.name === current.name && item.serverName === current.serverName) || null;
+                if (!selectedPrompt || JSON.stringify(selectedPrompt.arguments) !== JSON.stringify(current?.arguments)) {
+                    ++promptExecutionRevision;
+                    set({ promptResult: null, executingPrompt: false });
+                }
+                set({ prompts, selectedPrompt });
+            } catch {
+                if (revision !== promptListRevision) return;
+                ++promptExecutionRevision;
+                set({ prompts: [], selectedPrompt: null, promptResult: null, executingPrompt: false,
+                    promptLoadError: '读取提示模板失败，请核对服务连接后刷新。' });
             } finally {
-                set(d => { d.loadingPrompts = false; });
+                if (revision === promptListRevision) set({ loadingPrompts: false });
             }
         },
 
-        executePrompt: async (name: string, serverName: string, args: Record<string, string>) => {
-            set(d => { d.executingPrompt = true; d.promptResult = null; });
+        executePrompt: async (name, serverName, args) => {
+            const { selectedPrompt, executingPrompt, loadingPrompts } = get();
+            if (loadingPrompts || executingPrompt || selectedPrompt?.name !== name ||
+                selectedPrompt.serverName !== serverName) return;
+            const revision = ++promptExecutionRevision;
+            // Only the selected server's declarations can leave this form.
+            const values = Object.fromEntries(selectedPrompt.arguments.flatMap(({ name: key }) =>
+                Object.hasOwn(args, key) ? [[key, args[key]]] : []));
+            set({ executingPrompt: true, promptResult: null });
             try {
                 const resp = await fetch('/api/mcp/prompts/execute', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ promptName: name, server: serverName, arguments: args }),
+                    body: JSON.stringify({ promptName: name, server: serverName, arguments: values }),
                 });
-                const data = await resp.json();
-                set(d => { d.promptResult = data as McpPromptExecuteResult; });
-            } catch (e) {
-                set(d => {
-                    d.promptResult = {
-                        success: false,
-                        serverName,
-                        promptName: name,
-                        error: e instanceof Error ? e.message : 'Unknown error',
-                    };
-                });
+                const result: McpPromptExecuteResult = await resp.json();
+                if (revision !== promptExecutionRevision) return;
+                if (!resp.ok || result.success !== true || result.serverName !== serverName ||
+                    result.promptName !== name || !Array.isArray(result.messages) ||
+                    result.messages.some(msg => typeof msg?.role !== 'string' || typeof msg.content !== 'string')) {
+                    throw new Error('提示模板响应无效');
+                }
+                set({ promptResult: { success: true, serverName, promptName: name, messages: result.messages } });
+            } catch {
+                if (revision === promptExecutionRevision) set({ promptResult: {
+                    success: false, serverName, promptName: name, error: '未取得匹配的提示模板结果，请核对参数与服务状态。',
+                } });
             } finally {
-                set(d => { d.executingPrompt = false; });
+                if (revision === promptExecutionRevision) set({ executingPrompt: false });
             }
         },
 
-        selectPrompt: (prompt) => set(d => {
-            d.selectedPrompt = prompt;
-            d.promptResult = null;
-        }),
-
-        clearPromptResult: () => set(d => { d.promptResult = null; }),
+        selectPrompt: selectedPrompt => {
+            ++promptExecutionRevision;
+            set({ selectedPrompt, promptResult: null, executingPrompt: false });
+        },
+        clearPromptResult: () => set({ promptResult: null }),
     })))
 );

@@ -46,7 +46,6 @@ pub mod memory_retrieval;
 // Batch 7b Step 4/5：自修正循环（编译错误/测试失败解析器 + 主控）。消费方为
 // 引擎多轮循环，Feature Flag `SELF_CORRECTION_LOOP` 门控。
 pub mod correction;
-pub mod cost;
 pub mod engine;
 pub mod env_info;
 mod execution_resources;
@@ -114,11 +113,10 @@ pub use correction::loop_ctrl::{
     detect_and_prepare_correction, should_abort,
 };
 pub use correction::{ParsedError, ParsedTestFailure};
-pub use cost::{CostTracker, NoopCostTracker};
 pub use engine::{
     ConversationCancellation, ConversationLease, ConversationPreferenceSource,
     ConversationRunOptions, DEFAULT_ROOT_DEADLINE, Engine, ExternalToolCall, ExternalToolResult,
-    RootTaskBudgetPolicy, RunCancellationPort, TrustedImageUrlCheck,
+    ROOT_DEADLINE_CEILING, RootTaskBudgetPolicy, RunCancellationPort, TrustedImageUrlCheck,
 };
 pub use env_info::environment_section;
 pub use execution_resources::ExecutionSupervisor;

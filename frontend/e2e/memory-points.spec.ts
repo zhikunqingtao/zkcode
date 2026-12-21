@@ -15,7 +15,7 @@ async function seedTheme(page: any, mode: 'light' | 'dark' | 'glass') {
     await page.addInitScript((t: any) => {
         try {
             window.localStorage.setItem('ai-coder-config', JSON.stringify({
-                state: { theme: t, locale: 'zh-CN', autoCompact: { enabled: true, threshold: 80 }, verbose: false, expandedView: false, outputStyle: { availableStyles: [], activeStyleName: null }, defaultModel: 'qwen3.8-max-0902' },
+                state: { theme: t, locale: 'zh-CN', autoCompact: { enabled: true, threshold: 80 }, verbose: false, expandedView: false, outputStyle: { availableStyles: [], activeStyleName: null }, defaultModel: 'dashscope/qwen4-max' },
                 version: 2,
             }));
         } catch { /* 默认兜底 */ }
@@ -30,7 +30,7 @@ async function seedTheme(page: any, mode: 'light' | 'dark' | 'glass') {
 
 test.describe('六记忆点截图归档', () => {
 
-    test('① 空态 Hero「今天想构建什么？」', async ({ page }) => {
+    test('① 空态 Hero「今天想创造什么？」', async ({ page }) => {
         await seedTheme(page, 'light');
         await page.goto('/');
         await expect(page.getByText('今天想')).toBeVisible({ timeout: 15000 });

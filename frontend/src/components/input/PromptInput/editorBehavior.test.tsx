@@ -7,21 +7,61 @@ import { usePermissionStore } from '@/store/permissionStore';
 import { usePromptDraftStore } from '@/store/promptDraftStore';
 import { useSessionStore } from '@/store/sessionStore';
 import { useAppUiStore } from '@/store/appUiStore';
+import { useCommandStore } from '@/store/commandStore';
 
 function composer(runActive = false) {
     const submit = vi.fn().mockResolvedValue(true); const interrupt = vi.fn();
-    render(<PromptInput sessionId="editor-test" onSubmit={submit} onSlashCommand={vi.fn().mockResolvedValue(true)} onInterrupt={interrupt} onImmediateInterrupt={interrupt} disabled={false} runActive={runActive} compacting={false} permissionMode="dont_ask" messages={[]} commands={[]} />);
-    return { input: screen.getByRole('textbox', { name: '输入消息' }) as HTMLTextAreaElement, submit, interrupt };
+    const slash = vi.fn().mockResolvedValue(true);
+    render(<PromptInput sessionId="editor-test" onSubmit={submit} onSlashCommand={slash} onInterrupt={interrupt} onImmediateInterrupt={interrupt} disabled={false} runActive={runActive} compacting={false} permissionMode="dont_ask" messages={[]} commands={[]} />);
+    return { input: screen.getByRole('textbox', { name: '输入消息' }) as HTMLTextAreaElement, submit, interrupt, slash };
 }
+const previousScroll = HTMLElement.prototype.scrollIntoView;
 beforeEach(() => {
+    HTMLElement.prototype.scrollIntoView = vi.fn();
     useEditorPreferencesStore.setState({ preferences: { vimEnabled: false, keybindings: {} }, loading: false, saving: false });
     useDialogStore.setState({ activeDialog: null });
     usePermissionStore.setState({ pendingPermissions: [] });
     useAppUiStore.setState({ elicitationDialog: null });
     useSessionStore.setState({ sessionId: 'editor-test' });
     usePromptDraftStore.setState({ drafts: {} });
+    useCommandStore.setState({ commands: [
+        { name: 'undo', description: 'Undo', category: 'builtin', commandType: 'LOCAL' },
+        { name: 'rewind', description: 'Rewind', category: 'builtin', commandType: 'LOCAL_JSX', aliases: ['restore'] },
+        { name: 'review', description: 'Review', category: 'builtin', commandType: 'PROMPT' },
+    ] });
 });
-afterEach(cleanup);
+afterEach(() => {
+    cleanup();
+    HTMLElement.prototype.scrollIntoView = previousScroll;
+});
+it('submits an exact /undo once from the textarea without accepting partial commands or IME Enter', async () => {
+    const { input, submit, slash } = composer();
+    for (const value of ['/und', '/review']) {
+        fireEvent.change(input, { target: { value } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+    }
+    fireEvent.change(input, { target: { value: '/undo' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', repeat: true });
+    expect(slash).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(input).toHaveValue(''));
+    expect(slash).toHaveBeenCalledExactlyOnceWith('/undo');
+    expect(submit).not.toHaveBeenCalled();
+});
+it('uses the configured submit key for /rewind and exact local aliases', async () => {
+    useEditorPreferencesStore.setState({ preferences: { vimEnabled: false, keybindings: { 'chat:submit': 'ctrl+enter' } } });
+    const { input, submit, slash } = composer();
+    for (const value of ['/rewind', '/restore']) {
+        fireEvent.change(input, { target: { value } });
+        expect(fireEvent.keyDown(input, { key: 'Enter' })).toBe(true);
+        expect(fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true })).toBe(false);
+        await waitFor(() => expect(input).toHaveValue(''));
+    }
+    expect(slash.mock.calls).toEqual([['/rewind'], ['/restore']]);
+    expect(submit).not.toHaveBeenCalled();
+});
 it('dispatches the configured submit key and leaves an unmapped Enter to native editing', async () => {
     useEditorPreferencesStore.setState({ preferences: { vimEnabled: false, keybindings: { 'chat:submit': 'ctrl+enter' } } });
     const { input, submit } = composer();

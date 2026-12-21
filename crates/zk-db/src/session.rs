@@ -48,10 +48,14 @@ pub struct SessionRuntimeRestore {
     pub run_snapshot: Option<RunEnvelopeView>,
     /// Complete Task tree owned by the root Session at the same snapshot boundary.
     pub task_tree: Vec<RuntimeTaskRecord>,
+    /// Original parent attempts and child delivery state from the same transaction.
+    pub task_dependencies: Vec<crate::TaskDependencySnapshot>,
     /// Global `run_event_log.id` high-water mark for the complete root Run tree.
     pub snapshot_event_seq: i64,
     /// Non-terminal invocations across the recursive Run tree.
     pub active_tool_calls: Vec<RestoredToolCall>,
+    /// First page of root chat tool receipts at the same event boundary.
+    pub activity_page: crate::ActivityPage,
     /// Recursive direct usage plus application-wide cost.
     pub cost_summary: RestoreCostSummary,
 }
@@ -78,11 +82,13 @@ pub struct RestoredToolCall {
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreCostSummary {
-    /// Cost of the current recursive Run tree in USD.
+    /// Latest root task, including earlier attempts and child runs, in USD.
+    pub turn_cost: Option<f64>,
+    /// All settled calls owned by this root session, in USD.
     pub session_cost: f64,
     /// Cost of all persisted physical calls in USD.
     pub total_cost: f64,
-    /// Token usage of the current recursive Run tree.
+    /// Settled usage for the session, including internal child transcripts.
     pub usage: Usage,
     /// False when any physical call lacks authoritative usage.
     pub usage_complete: bool,
@@ -92,24 +98,9 @@ pub struct RestoreCostSummary {
     pub total_pricing_status: String,
 }
 
-fn pricing_status(conn: &Connection, session_id: &str) -> Result<(bool, bool), DbError> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM llm_calls c JOIN tasks t ON t.id=c.task_id
-                       WHERE t.session_id=?1 AND c.status!='started' AND c.cost_nanos_usd IS NULL),
-                EXISTS(SELECT 1 FROM llm_calls WHERE status!='started' AND cost_nanos_usd IS NULL)",
-        [session_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?)
-}
-
-#[allow(clippy::cast_precision_loss)] // UI projection intentionally converts exact nanos to USD
-fn nanos_to_usd(nanos: i64) -> f64 {
-    nanos as f64 / 1_000_000_000.0
-}
-
 /// 摘要行 SELECT。会话类型是结构化列，只有 root 会话进入用户列表；
 /// internal transcript 不再依赖易漏标的 metadata JSON 模糊匹配。
-const SUMMARY_SELECT: &str = r"
+pub(crate) const SUMMARY_SELECT: &str = r"
     SELECT s.id, s.title, s.model, s.working_dir, s.total_cost_usd, s.permission_mode,
            COALESCE((SELECT r.status='running' FROM run_envelopes r WHERE r.session_id=s.id AND r.parent_run_id IS NULL ORDER BY r.created_at DESC,r.id DESC LIMIT 1),0) AS running,
            (SELECT operation_id FROM session_merge_locks l WHERE l.session_id=s.id) AS merge_operation_id,
@@ -129,7 +120,9 @@ fn iso_to_millis(iso: &str) -> i64 {
 }
 
 /// 摘要行映射（含游标编码所需的 `updated_at` ISO 原文）。
-fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SessionSummary, String)> {
+pub(crate) fn map_summary_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(SessionSummary, String)> {
     let id: String = row.get("id")?;
     let title: Option<String> = row.get("title")?;
     let model: String = row.get("model")?;
@@ -280,7 +273,9 @@ fn snapshot_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option
         output_tokens: row.get(6)?,
         created_at,
         seq_num: row.get(8)?,
-        meta,
+        // Compare the same origin-derived flag the snapshot writer saw, only
+        // after strictly parsing the stored metadata. Never trust a supplied flag.
+        meta: crate::message::origin_meta(row.get_ref(10)?.as_str()?, meta),
     }))
 }
 
@@ -294,7 +289,7 @@ fn load_snapshot_history(
 ) -> Result<Option<Vec<MessageRecord>>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT id,session_id,role,content_json,stop_reason,input_tokens,output_tokens,
-                created_at,seq_num,metadata_json
+                created_at,seq_num,metadata_json,origin
            FROM messages WHERE session_id=?1 ORDER BY seq_num",
     )?;
     let mut rows = stmt.query([session_id])?;
@@ -672,6 +667,27 @@ impl crate::Db {
             .await
     }
 
+    /// Read canonical history and unconsumed child references in one snapshot.
+    ///
+    /// # Errors
+    /// Propagates content and database errors without writing to the transcript.
+    pub async fn get_session_for_replay(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(SessionDetail, Vec<crate::InterruptedChildResult>)>, DbError> {
+        let session_id = session_id.to_owned();
+        self.with_reader(move |conn| {
+            let tx = conn.transaction()?;
+            let Some(detail) = load_session_detail(&tx, &session_id)? else {
+                return Ok(None);
+            };
+            let results = crate::task_dependencies::interrupted_child_results(&tx, &detail)?;
+            tx.commit()?;
+            Ok(Some((detail, results)))
+        })
+        .await
+    }
+
     /// Read canonical content with display-only root-run diagnostics.
     ///
     /// # Errors
@@ -697,14 +713,31 @@ impl crate::Db {
         .await
     }
 
-    /// Whether finished physical calls have unknown prices (session, application).
+    /// Whether the session or application still has pending or unpriced usage.
     ///
     /// # Errors
     /// Errors must be shown as unavailable by callers, never converted to known zero.
     pub async fn get_pricing_status(&self, session_id: &str) -> Result<(bool, bool), DbError> {
-        let session_id = session_id.to_owned();
-        self.with_reader(move |conn| pricing_status(conn, &session_id))
-            .await
+        let summary = self.cost_summary(session_id).await?;
+        Ok((
+            summary.session_pricing_status == "unknown",
+            summary.total_pricing_status == "unknown",
+        ))
+    }
+
+    /// Settled session and persistent global costs for commands and live updates.
+    ///
+    /// # Errors
+    /// A ledger read failure must not be reported as a free call.
+    pub async fn cost_summary(&self, session_id: &str) -> Result<RestoreCostSummary, DbError> {
+        let id = session_id.to_owned();
+        self.with_reader(move |conn| {
+            let tx = conn.transaction()?;
+            let summary = crate::usage::cost_summary_in_snapshot(&tx, &id)?;
+            tx.commit()?;
+            Ok(summary)
+        })
+        .await
     }
 
     /// Read messages, root Run, event high-water mark, active tool invocations,
@@ -731,7 +764,7 @@ impl crate::Db {
                 .query_row(
                     "SELECT * FROM run_envelopes
                      WHERE session_id=?1 AND parent_run_id IS NULL
-                     ORDER BY started_at DESC,id DESC LIMIT 1",
+                     ORDER BY started_at DESC,rowid DESC LIMIT 1",
                     params![session_id],
                     |row| map_envelope_row(&tx, row),
                 )
@@ -750,11 +783,9 @@ impl crate::Db {
                 tasks
             };
 
+            let task_dependencies = crate::task_dependencies::load(&tx, &session_id, None)?;
             let mut snapshot_event_seq = 0;
             let mut active_tool_calls = Vec::new();
-            let mut session_cost_nanos = 0_i64;
-            let mut usage = Usage::default();
-            let mut usage_complete = true;
             if let Some(root_run) = run_snapshot.as_ref() {
                 snapshot_event_seq = tx.query_row(
                     "WITH RECURSIVE tree(id) AS (
@@ -826,76 +857,20 @@ impl crate::Db {
                     });
                 }
                 drop(stmt);
-
-                let ledger: (i64, i64, i64, i64, i64, i64) = tx.query_row(
-                    "WITH RECURSIVE tree(id) AS (
-                         SELECT id FROM run_envelopes WHERE id=?1
-                         UNION ALL
-                         SELECT child.id FROM run_envelopes child
-                         JOIN tree parent ON child.parent_run_id=parent.id
-                     )
-                     SELECT COALESCE(SUM(call.input_tokens),0),
-                            COALESCE(SUM(call.output_tokens),0),
-                            COALESCE(SUM(call.cache_read_tokens),0),
-                            COALESCE(SUM(call.cache_create_tokens),0),
-                            COALESCE(SUM(call.cost_nanos_usd),0),
-                            COALESCE(MIN(call.usage_complete),1)
-                     FROM llm_calls call JOIN tree ON tree.id=call.run_id",
-                    params![root_run.id],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    },
-                )?;
-                usage = Usage {
-                    input_tokens: ledger.0,
-                    output_tokens: ledger.1,
-                    cache_read_input_tokens: ledger.2,
-                    cache_creation_input_tokens: ledger.3,
-                };
-                session_cost_nanos = ledger.4;
-                usage_complete = ledger.5 == 1;
             }
-            let total_cost_nanos: i64 = tx.query_row(
-                "SELECT COALESCE(SUM(cost_nanos_usd),0) FROM llm_calls",
-                [],
-                |row| row.get(0),
-            )?;
-            let (session_pricing_status, total_pricing_status) =
-                match pricing_status(&tx, &session_id) {
-                    Ok((session_unknown, total_unknown)) => (
-                        if session_unknown { "unknown" } else { "known" }.to_owned(),
-                        if total_unknown { "unknown" } else { "known" }.to_owned(),
-                    ),
-                    Err(error) => {
-                        tracing::warn!(
-                            code = error.diagnostic_code(),
-                            "pricing display status unavailable"
-                        );
-                        ("unavailable".to_owned(), "unavailable".to_owned())
-                    }
-                };
+            let cost_summary = crate::usage::cost_summary_in_snapshot(&tx, &session_id)?;
+            let activity_page =
+                crate::activity::history_in_snapshot(&tx, &session_id, None, 0, 50)?;
             tx.commit()?;
             Ok(Some(SessionRuntimeRestore {
                 detail,
                 run_snapshot,
                 task_tree,
+                task_dependencies,
                 snapshot_event_seq,
                 active_tool_calls,
-                cost_summary: RestoreCostSummary {
-                    session_cost: nanos_to_usd(session_cost_nanos),
-                    total_cost: nanos_to_usd(total_cost_nanos),
-                    usage,
-                    usage_complete,
-                    session_pricing_status,
-                    total_pricing_status,
-                },
+                activity_page,
+                cost_summary,
             }))
         })
         .await
@@ -1246,6 +1221,7 @@ fn load_session_detail(
             output_tokens: out_tok,
             cache_read_input_tokens: cache_read,
             cache_creation_input_tokens: cache_create,
+            ..Usage::default()
         },
         total_cost_usd: cost_usd,
         summary,

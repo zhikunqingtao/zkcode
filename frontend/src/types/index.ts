@@ -7,6 +7,7 @@
 
 import type {
     RuntimeCleanupStatus,
+    RuntimeResultStatus,
     RuntimeRunStatus,
     RuntimeTaskStatus,
     RuntimeVerificationStatus,
@@ -37,9 +38,14 @@ export type Message =
     | { type: 'visualization'; uuid: string; timestamp: number;
         viewType: string; props: Record<string, unknown> };
 
+// Local projection on a sealed assistant block. Symbols stay out of JSON
+// transcripts and cannot be supplied by remote tool metadata.
+export const UNRESOLVED_TOOL = Symbol('unresolvedTool');
+
 export type ContentBlock =
     | { type: 'text'; text: string }
     | { type: 'tool_use'; toolUseId: string; toolName: string; input: Record<string, unknown>;
+        [UNRESOLVED_TOOL]?: { partitionKey: string; status: 'interrupted' | 'permission_needed' };
         result?: ToolResult }
     | { type: 'tool_result'; toolUseId: string; content: string; isError: boolean;
         metadata?: Record<string, unknown> }
@@ -54,6 +60,9 @@ export interface Usage {
     outputTokens: number;
     cacheReadInputTokens: number;
     cacheCreationInputTokens: number;
+    cacheReadReported?: boolean;
+    /** 已包含在缓存写入量中。 */
+    cacheLongWriteTokens?: number;
 }
 
 // ==================== WebSocket v4 运行时信封 ====================
@@ -142,6 +151,7 @@ export interface RuntimeTaskSnapshot {
     parentTaskId: string | null;
     rootTaskId: string;
     currentRunId: string | null;
+    creatorRunId?: string | null;
     description: string;
     taskType: string;
     status: RuntimeTaskStatus;
@@ -151,13 +161,35 @@ export interface RuntimeTaskSnapshot {
     createdAt: string;
 }
 
+/** Read-only delivery evidence for the attempts in a single restore snapshot. */
+export interface TaskDependencySnapshot {
+    rootTaskId: string;
+    parentTaskId: string;
+    parentRunId: string;
+    /** Verified successor of the creating parent run for this consumed result. */
+    parentTakeoverRunId?: string;
+    parentStatus: RuntimeTaskStatus;
+    parentRunStatus: RuntimeRunStatus;
+    childTaskId: string;
+    childRunId: string;
+    childSessionId: string;
+    childStatus: RuntimeTaskStatus;
+    creatorToolUseId: string | null;
+    lifecyclePolicy: 'attached' | 'detached';
+    required: boolean;
+    resultVersion: number | null;
+    resultStatus: RuntimeResultStatus | null;
+    consumedResultVersion: number | null;
+    pendingInboxCount: number;
+}
+
 export interface SessionRestoredPayload {
     type: 'session_restored';
     bindRequestId: string;
     bindingEpoch: number;
     protocolVersion: typeof WS_PROTOCOL_VERSION;
     messages: Message[];
-    metadata: { sessionId: string; model: string; permissionMode: string; status: string; purpose?: 'chat' | 'mcp' };
+    metadata: { sessionId: string; workingDirectory?: string; model: string; permissionMode: string; status: string; purpose?: 'chat' | 'mcp' };
     totalCount?: number;
     hasMore?: boolean;
     compactSummary?: string | null;
@@ -173,7 +205,8 @@ export interface SessionRestoredPayload {
     }>;
     runSnapshot?: RuntimeRunSnapshot | null;
     taskTree?: RuntimeTaskSnapshot[];
-    costSummary?: { sessionCost?: number; totalCost?: number; usage?: Usage; usageComplete?: boolean; sessionPricingStatus?: PricingStatus; totalPricingStatus?: PricingStatus };
+    taskDependencies?: TaskDependencySnapshot[];
+    costSummary?: { turnCost?: number | null; sessionCost?: number; totalCost?: number; usage?: Usage; usageComplete?: boolean; sessionPricingStatus?: PricingStatus; totalPricingStatus?: PricingStatus };
 }
 export interface ProtocolErrorPayload { type: 'protocol_error'; code: string; supportedVersion: number; bindRequestId?: string; bindingEpoch?: number }
 export interface MessageCompletePayload {
@@ -221,7 +254,11 @@ export interface TaskBoundaryPayload {
 }
 /** Provider 错误码 — 与后端 error 事件契约约定的 errorCode 取值 */
 export type ProviderErrorCode = 'PROVIDER_PAYMENT_REQUIRED' | 'PROVIDER_FORBIDDEN' | 'PROVIDER_RATE_LIMITED' | 'PROVIDER_ERROR' | 'PROVIDER_UNREACHABLE';
-export interface ErrorPayload { type: 'error'; code?: string; requestId?: string; message: string; retryable?: boolean; errorCode?: ProviderErrorCode; httpStatus?: number }
+export interface ErrorPayload {
+    type: 'error'; code?: string; requestId?: string; message: string; retryable?: boolean;
+    errorCode?: ProviderErrorCode | 'MODEL_RESPONSE_INTERRUPTED'; httpStatus?: number;
+    upstreamOutcome?: 'unknown'; usageStatus?: 'unknown';
+}
 export interface CompactEventPayload { type: 'compact_event'; phase: string; usagePercent: number; currentTokens: number }
 export interface TokenWarningPayload { type: 'token_warning'; currentTokens: number; maxTokens: number; usagePercent: number; warningLevel: string }
 export interface InterruptAckPayload { type: 'interrupt_ack'; reason: string }
@@ -314,6 +351,8 @@ export interface SwarmStateUpdatePayload {
 }
 
 export interface WorkerSnapshot {
+    runId?: string;
+    anomalyRules?: Array<'loop_detection' | 'error_cascade' | 'stall_detection'>;
     workerId: string;
     status: 'STARTING' | 'WORKING' | 'IDLE' | 'TERMINATED';
     currentTask: string;
@@ -345,7 +384,19 @@ export interface ToolPermissionDeniedPayload {
     toolName: string;
 }
 
+export interface VerifyAttentionPayload {
+    type: 'verify_attention';
+    sessionId: string;
+    bundleId: string;
+    verdict: string;
+    claim?: string;
+    summary?: string;
+    requiresApproval: boolean;
+    timestamp: string;
+}
+
 export type ServerMessagePayload =
+    | VerifyAttentionPayload
     | StreamDeltaPayload
     | ThinkingDeltaPayload
     | ToolUseStartPayload
@@ -435,7 +486,7 @@ export interface ToolCallState {
     runtimePartitionKey?: string;
     toolName: string;
     input: unknown;
-    status: 'preparing' | 'pending' | 'running' | 'completed' | 'error' | 'permission_needed';
+    status: 'preparing' | 'pending' | 'running' | 'completed' | 'error' | 'permission_needed' | 'interrupted';
     error?: string;
     result?: ToolResult;
     progress?: string;
@@ -572,6 +623,7 @@ export interface TaskState {
     agentType?: string;
     parentTaskId?: string;
     runtimeStatus?: RuntimeTaskStatus;
+    restoredDependency?: TaskDependencySnapshot;
     createdAt: number;
 }
 
@@ -728,6 +780,9 @@ export interface Command {
     description: string;
     group?: string;
     hidden?: boolean;
+    /** Prompt shortcuts fill the draft first, before dispatching a model request. */
+    previewPrompt?: boolean;
+    aliases?: string[];
     /** Canonical Skill identity; name remains the user-facing command label. */
     skillId?: string;
 }

@@ -18,6 +18,7 @@ use crate::{Db, DbError};
 pub struct TaskDiagnostic {
     pub task: TaskDiagnosticTask,
     pub attempts: Vec<TaskDiagnosticRun>,
+    pub dependencies: Vec<crate::TaskDependencySnapshot>,
     pub tool_invocations: Vec<TaskDiagnosticToolInvocation>,
     pub execution_resources: Vec<TaskDiagnosticExecutionResource>,
     pub results: Vec<TaskDiagnosticResult>,
@@ -68,6 +69,7 @@ pub struct TaskDiagnosticRun {
     pub startup_epoch: i64,
     pub checkpoint_id: Option<String>,
     pub parent_run_id: Option<String>,
+    pub pending_inbox_count: i64,
     pub status: String,
     pub version: i64,
     pub agent_type: Option<String>,
@@ -161,6 +163,7 @@ pub struct TaskDiagnosticReceipt {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskDiagnosticLlmCall {
+    pub transport: Option<zk_protocol::model::LlmTransport>,
     pub call_id: String,
     pub task_id: String,
     pub run_id: String,
@@ -248,11 +251,16 @@ impl Db {
                 return Ok(None);
             };
             let attempts = load_runs(&transaction, &task_id)?;
-            let tool_invocations = load_invocations(&transaction, &task_id)?;
+            let dependencies = crate::task_dependencies::load(
+                &transaction,
+                &task.root_session_id,
+                Some(&task.root_task_id),
+            )?;
+            let tool_invocations = load_invocations(&transaction, &task)?;
             let execution_resources = load_resources(&transaction, &task_id)?;
             let results = load_results(&transaction, &task_id)?;
             let receipts = load_receipts(&transaction, &task_id)?;
-            let llm_calls = load_llm_calls(&transaction, &task_id)?;
+            let llm_calls = load_llm_calls(&transaction, &task)?;
             let checkpoints = load_checkpoints(&transaction, &task_id)?;
             let resume_eligibility = assess_resume_eligibility(
                 &task,
@@ -267,6 +275,7 @@ impl Db {
             Ok(Some(TaskDiagnostic {
                 task,
                 attempts,
+                dependencies,
                 tool_invocations,
                 execution_resources,
                 results,
@@ -341,7 +350,10 @@ fn load_runs(
                 status,version,agent_type,model,prompt_hash,started_at,finished_at,terminal_at,
                 exit_reason,requested_exit_reason,verification_status,cleanup_status,abort_reason,
                 input_tokens,output_tokens,cache_read_tokens,cache_create_tokens,cost_nanos_usd,
-                usage_complete,tool_call_count,turn_count,created_at,updated_at
+                usage_complete,tool_call_count,turn_count,created_at,updated_at,
+                (SELECT COUNT(*) FROM task_inbox_messages inbox
+                 WHERE inbox.task_id=?1 AND inbox.target_run_id=run_envelopes.id
+                   AND inbox.status IN ('queued','delivered'))
            FROM run_envelopes WHERE task_id=?1 ORDER BY attempt,id",
     )?;
     let rows = statement.query_map(params![task_id], |row| {
@@ -376,6 +388,7 @@ fn load_runs(
             turn_count: row.get(27)?,
             created_at: row.get(28)?,
             updated_at: row.get(29)?,
+            pending_inbox_count: row.get(30)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -383,7 +396,7 @@ fn load_runs(
 
 fn load_invocations(
     transaction: &Transaction<'_>,
-    task_id: &str,
+    task: &TaskDiagnosticTask,
 ) -> Result<Vec<TaskDiagnosticToolInvocation>, DbError> {
     let mut statement = transaction.prepare(
         "SELECT invocation_id,task_id,run_id,tool_use_id,tool_name,status,error_code,
@@ -391,7 +404,7 @@ fn load_invocations(
                 version,started_at,terminal_at,created_at,updated_at
            FROM tool_invocations WHERE task_id=?1 ORDER BY created_at,invocation_id",
     )?;
-    let rows = statement.query_map(params![task_id], |row| {
+    let rows = statement.query_map(params![task.task_id], |row| {
         Ok(TaskDiagnosticToolInvocation {
             invocation_id: row.get(0)?,
             task_id: row.get(1)?,
@@ -401,7 +414,7 @@ fn load_invocations(
             status: row.get(5)?,
             error_code: crate::runtime_ledger::load_ledger_diagnostic(
                 transaction,
-                &crate::content::task_session(transaction, task_id)?,
+                &task.session_id,
                 row.get(6)?,
             )?,
             side_effect_class: row.get(7)?,
@@ -497,27 +510,36 @@ fn load_receipts(
 
 fn load_llm_calls(
     transaction: &Transaction<'_>,
-    task_id: &str,
+    task: &TaskDiagnosticTask,
 ) -> Result<Vec<TaskDiagnosticLlmCall>, DbError> {
     let mut statement = transaction.prepare(
         "SELECT call_id,task_id,run_id,provider,model,route,status,input_tokens,output_tokens,
                 cache_read_tokens,cache_create_tokens,cost_nanos_usd,reserved_input_tokens,
                 reserved_output_tokens,reserved_cost_nanos_usd,usage_complete,error_code,
-                started_at,finished_at,created_at,updated_at
-           FROM llm_calls WHERE task_id=?1 ORDER BY started_at,call_id",
+                started_at,finished_at,created_at,updated_at,
+                request_bytes,consumed_bytes,http_status,headers_ms,first_byte_ms,body_reads,transport_elapsed_ms
+           FROM llm_calls WHERE task_id=?1 ORDER BY started_at,rowid",
     )?;
-    let rows = statement.query_map(params![task_id], |row| {
+    let rows = statement.query_map(params![task.task_id], |row| {
         Ok(TaskDiagnosticLlmCall {
+            transport: match row.get("transport_elapsed_ms")? {
+                Some(elapsed_ms) => Some(zk_protocol::model::LlmTransport {
+                    elapsed_ms,
+                    request_bytes: row.get("request_bytes")?,
+                    consumed_bytes: row.get("consumed_bytes")?,
+                    http_status: row.get("http_status")?,
+                    headers_ms: row.get("headers_ms")?,
+                    first_byte_ms: row.get("first_byte_ms")?,
+                    body_reads: row.get("body_reads")?,
+                }),
+                None => None,
+            },
             call_id: row.get(0)?,
             task_id: row.get(1)?,
             run_id: row.get(2)?,
             provider: row.get(3)?,
             model: row.get(4)?,
-            route: crate::content::load_diagnostic(
-                transaction,
-                &crate::content::task_session(transaction, task_id)?,
-                row.get(5)?,
-            )?,
+            route: crate::content::load_diagnostic(transaction, &task.session_id, row.get(5)?)?,
             status: row.get(6)?,
             input_tokens: row.get(7)?,
             output_tokens: row.get(8)?,
@@ -530,7 +552,7 @@ fn load_llm_calls(
             usage_complete: row.get::<_, i64>(15)? != 0,
             error_code: crate::runtime_ledger::load_ledger_diagnostic(
                 transaction,
-                &crate::content::task_session(transaction, task_id)?,
+                &task.session_id,
                 row.get(16)?,
             )?,
             started_at: row.get(17)?,
@@ -597,6 +619,12 @@ fn assess_resume_eligibility(
                 reasons.push(TaskResumeIneligibilityReason::one(
                     "EXIT_REASON_NOT_SERVICE_RESTART",
                 ));
+            }
+            if run.pending_inbox_count > 0 {
+                reasons.push(TaskResumeIneligibilityReason {
+                    code: "INBOX_PENDING".to_owned(),
+                    count: Some(run.pending_inbox_count),
+                });
             }
             if task.status != "needsAttention" {
                 reasons.push(TaskResumeIneligibilityReason::one(
@@ -687,11 +715,13 @@ fn assess_resume_eligibility(
                 .iter()
                 .filter(|call| call.run_id == run.run_id && !call.usage_complete)
                 .count();
-            if !task.usage_complete || !run.usage_complete || incomplete_calls > 0 {
+            if incomplete_calls > 0 {
                 reasons.push(TaskResumeIneligibilityReason::counted(
                     "USAGE_INCOMPLETE",
                     incomplete_calls,
                 ));
+            } else if !task.usage_complete || !run.usage_complete {
+                reasons.push(TaskResumeIneligibilityReason::one("USAGE_INCOMPLETE"));
             }
             let active_calls = llm_calls
                 .iter()

@@ -1,4 +1,5 @@
-import type { ContentBlock, Message, ToolCallState, ToolResult } from '@/types';
+import type { Message } from '@/types';
+import { projectToolHistory } from './toolHistory';
 
 export interface TurnFileOperation {
     id: string;
@@ -7,27 +8,14 @@ export interface TurnFileOperation {
     content?: string;
 }
 export interface TurnFileChange { path: string; operations: TurnFileOperation[]; }
-type ToolUse = Extract<ContentBlock, { type: 'tool_use' }>;
 
-/** Only native Edit/Write contracts are verified. Never infer mutations from paths or shell text. */
-export function projectTurnFileChanges(messages: Message[], live?: Map<string, ToolCallState>): TurnFileChange[] {
-    const uses = new Map<string, ToolUse>();
-    const results = new Map<string, ToolResult>();
-    for (const message of messages) {
-        if (message.type !== 'assistant' && message.type !== 'user') continue;
-        for (const block of message.content) {
-            if (block.type === 'tool_use' && message.type === 'assistant') {
-                uses.set(block.toolUseId, block);
-                if (block.result) results.set(block.toolUseId, block.result);
-            } else if (block.type === 'tool_result') results.set(block.toolUseId, block);
-        }
-    }
+/** Live completion and snapshot restore both bind the actual receipt to its
+ * owning block. Looking it up again by provider ID can borrow another Run's edit. */
+export function projectTurnFileChanges(messages: Message[]): TurnFileChange[] {
     const files = new Map<string, TurnFileChange>();
-    for (const [id, use] of uses) {
+    for (const { id, block: use } of projectToolHistory(messages).calls) {
         if (use.toolName !== 'Edit' && use.toolName !== 'Write') continue;
-        const active = live?.get(id);
-        if (active && active.status !== 'completed') continue;
-        const result = active?.result ?? results.get(id);
+        const result = use.result;
         if (!result || result.isError !== false) continue;
         const meta = result.metadata;
         if (meta?.executionStatus && meta.executionStatus !== 'succeeded') continue;
@@ -39,7 +27,7 @@ export function projectTurnFileChanges(messages: Message[], live?: Map<string, T
             : /^(?:create|update): ([^\r\n]+)$/.exec(result.content);
         const path = meta?.filePath ?? receipt?.[1];
         if (typeof path !== 'string' || !path.trim()) continue;
-        const input = active?.input ?? use.input;
+        const input = use.input;
         const params = input && typeof input === 'object' && !Array.isArray(input)
             ? input as Record<string, unknown> : {};
         let operation: TurnFileOperation;

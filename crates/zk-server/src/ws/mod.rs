@@ -61,16 +61,12 @@ pub use hub::{BindError, WsHub};
 /// WS 协议版本的单一权威来自 `zk-protocol`。服务端不再维护兼容版本常量。
 pub use zk_protocol::WS_PROTOCOL_VERSION;
 
-/// 旧 `WebSocketController.CRITICAL_MESSAGE_TYPES`（L254-260）**15 条**逐字快照
-///（任务规格表述「14 种」与旧源码实查不符，以代码为准：旧集合实为 15 条）。
-///
-/// 其中 `tool_finished` / `run_completed` / `run_failed` 不在 zk-protocol 54
-/// variant 集合内（旧系统幽灵类型，无直推调用点），字符串保留以忠实旧集，
-/// 实际不可达——与 54 variant 的有效交集为 12 条。
+/// 保留旧 `WebSocketController.CRITICAL_MESSAGE_TYPES` 的 15 条，并覆盖
+/// 会话边界、补充输入和失败验证提醒等不能随增量丢弃的事件。
 ///
 /// 语义：critical = 离线/背压时必须暂存重放（per-session pending 队列）；
 /// 其余（含 `stream_delta` / `thinking_delta` 高频 delta 类）= 可丢弃。
-pub const CRITICAL_MESSAGE_TYPES: [&str; 18] = [
+pub const CRITICAL_MESSAGE_TYPES: [&str; 19] = [
     "system_message",
     "assistant_segment_complete",
     "task_boundary",
@@ -89,6 +85,7 @@ pub const CRITICAL_MESSAGE_TYPES: [&str; 18] = [
     "tool_use_start",
     "run_input_applied",
     "run_input_rejected",
+    "verify_attention",
 ];
 
 /// 消息类型是否属于 critical 档（旧 `isCriticalMessage` 语义）。
@@ -110,6 +107,22 @@ pub fn is_critical_message(kind: &str) -> bool {
 /// Phase 1 默认 [`NoopEngineHook`]：解析成功即 debug 日志（对齐任务规格
 /// 「其余解析成功即回 appropriate ack 或忽略并 debug 日志」）。
 pub trait EngineHook: Send + Sync {
+    /// A server-resolved skill carries per-run policy, never client-supplied options.
+    /// Hooks without run policy support must not silently drop its restrictions.
+    fn try_on_skill(
+        &self,
+        _session_id: &str,
+        _prompt: String,
+        _options: zk_engine::ConversationRunOptions,
+    ) -> Option<zk_protocol::ServerMessage> {
+        Some(zk_protocol::ServerMessage::Error {
+            request_id: None,
+            code: "SKILL_ENGINE_UNAVAILABLE".into(),
+            message: "技能运行服务尚未就绪".into(),
+            retryable: false,
+        })
+    }
+
     /// 已绑定会话的连接收到非通道类上行消息（`user_message` / `interrupt` /
     /// `set_model` 等 13 种）。`bind_session` / `ping` / `interaction_ack`
     /// 由 ws 层本地处理，不经此接口。
@@ -144,7 +157,7 @@ impl EngineHook for NoopEngineHook {
 mod tests {
     use super::*;
 
-    /// critical 集合与旧源码逐字互锁（15 条 + 3 条幽灵类型说明）。
+    /// 旧协议事件和验证失败提醒都需要在背压时暂存。
     #[test]
     fn critical_set_matches_legacy_snapshot() {
         for kind in CRITICAL_MESSAGE_TYPES {
@@ -154,6 +167,7 @@ mod tests {
         assert!(is_critical_message("tool_finished"));
         assert!(is_critical_message("run_completed"));
         assert!(is_critical_message("run_failed"));
+        assert!(is_critical_message("verify_attention"));
         // 高频 delta 类必须是非 critical（可丢弃档）。
         for delta in [
             "stream_delta",

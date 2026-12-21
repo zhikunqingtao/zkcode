@@ -1,12 +1,12 @@
 import { create } from 'zustand';
 export interface ExecutionPreferences {
-    revision: number; effort: string; fast: boolean; effectiveModel: string; fastAvailable: boolean; supportedEfforts: string[]; validationError?: string;
+    revision: number; effort: string; fast: boolean; timeoutSeconds?: number | null; effectiveModel: string; fastAvailable: boolean; supportedEfforts: string[]; validationError?: string;
 }
 interface Entry { value?: ExecutionPreferences; loading: boolean; saving: boolean; error: string | null }
 interface ExecutionPreferencesState {
     sessions: Record<string, Entry>;
     load: (sessionId: string) => Promise<void>;
-    update: (sessionId: string, patch: { effort?: string; fast?: boolean }) => Promise<boolean>;
+    update: (sessionId: string, patch: { effort?: string; fast?: boolean; timeoutSeconds?: number }) => Promise<boolean>;
 }
 const generations = new Map<string, number>();
 const validate = (value: unknown): ExecutionPreferences => {

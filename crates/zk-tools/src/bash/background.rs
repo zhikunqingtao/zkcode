@@ -35,11 +35,17 @@ impl Tool for BackgroundBashTool {
     fn child_view(&self) -> Option<Arc<dyn Tool>> {
         Some(Arc::new(BashTool))
     }
+    fn stops_batch(&self, output: &ToolOutput) -> bool {
+        BashTool.stops_batch(output) || crate::task_tools::failed_submission(output)
+    }
     fn produces_declared_artifacts(&self) -> bool {
         true
     }
     fn parameters(&self) -> Value {
-        BashTool.parameters()
+        let mut schema = BashTool.parameters();
+        schema["properties"]["temporary_service"] = json!({"type":"boolean",
+            "description":"Only with is_background=true, for a temporary development server. Stops with this run. Build/test jobs must keep this false."});
+        schema
     }
     fn timeout(&self) -> std::time::Duration {
         BashTool.timeout()
@@ -52,6 +58,19 @@ impl Tool for BackgroundBashTool {
     }
     fn execute(&self, input: Value, ctx: ToolContext) -> BoxFuture<'_, ToolOutput> {
         Box::pin(async move {
+            if input
+                .get("temporary_service")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                return failure("BASH_SERVICE_INVALID", "temporary_service must be boolean");
+            }
+            let temporary_service = input["temporary_service"] == true;
+            if temporary_service && input["is_background"] != true {
+                return failure(
+                    "BASH_SERVICE_INVALID",
+                    "temporary_service requires background execution",
+                );
+            }
             if input.get("is_background").and_then(Value::as_bool) != Some(true) {
                 return BashTool.execute(input, ctx).await;
             }
@@ -93,7 +112,12 @@ impl Tool for BackgroundBashTool {
                 task_type: "shell".into(),
                 lifecycle: "attached".into(),
                 command: Some(command),
-                timeout_ms: Some(timeout),
+                temporary_service,
+                timeout_ms: Some(if temporary_service && input.get("timeout").is_none() {
+                    super::BASH_MAX_TIMEOUT_MS
+                } else {
+                    timeout
+                }),
                 authorized_shell_cwd: ctx.authorized_shell_cwd().map(std::path::Path::to_path_buf),
                 parent_run_id: run.to_owned(),
                 working_directory: ctx.working_dir().to_owned(),
@@ -156,6 +180,33 @@ mod tests {
         assert_eq!(request.command.as_deref(), Some("printf 'literal $value'"));
         assert_eq!(request.timeout_ms, Some(7000));
     }
+    #[tokio::test]
+    async fn temporary_service_must_be_a_bounded_background_command() {
+        let port = Arc::new(RecordingPort(Mutex::new(Vec::new())));
+        let tool = BackgroundBashTool::new(port.clone());
+        let denied = tool
+            .execute(
+                json!({"command":"true","temporary_service":true}),
+                context(),
+            )
+            .await;
+        assert!(denied.is_error);
+        let _ = tool
+            .execute(
+                json!({"command":"true","is_background":true,"temporary_service":true}),
+                context(),
+            )
+            .await;
+        let requests = port.0.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].lifecycle, "attached");
+        assert!(requests[0].temporary_service);
+        assert_eq!(
+            requests[0].timeout_ms,
+            Some(crate::bash::BASH_MAX_TIMEOUT_MS)
+        );
+    }
+
     #[tokio::test]
     async fn ambiguous_background_output_and_cancelled_owner_never_submit() {
         let port = Arc::new(RecordingPort(Mutex::new(Vec::new())));

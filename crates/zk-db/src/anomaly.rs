@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{Db, DbError};
+use rusqlite::OptionalExtension;
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_CONTEXT_BYTES: usize = 64 * 1024;
@@ -34,7 +35,121 @@ pub struct AnomalyEventRecord {
     pub context_snapshot: Option<Value>,
 }
 
+impl AnomalyEventRecord {
+    /// Stable server-owned cancellation marker. Never substitute request text.
+    pub const WORKER_ABORT_DETAIL: &'static str = "Team worker cancellation requested";
+}
+
+// Team names can be reused. Require the actual bound queue entry, child
+// transcript and original parent Run, not just a matching task identifier.
+fn worker_run(
+    conn: &rusqlite::Connection,
+    team: &str,
+    session: &str,
+    worker: &str,
+    attempt: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    conn.query_row(
+        "SELECT r.id FROM team_definitions d
+         JOIN sessions s ON s.id=d.session_id AND s.kind='root' AND s.content_retention='persistent'
+         JOIN team_work_items q ON q.team_id=d.id AND q.status='bound'
+         JOIN tasks t ON t.id=q.task_id AND t.session_id=s.id
+           AND t.parent_task_id=q.parent_task_id AND t.creator_run_id=q.parent_run_id
+           AND t.creator_tool_use_id=q.id AND t.task_type='agent'
+         JOIN run_envelopes parent ON parent.id=q.parent_run_id
+           AND parent.task_id=q.parent_task_id AND parent.session_id=s.id
+         JOIN run_envelopes r ON r.task_id=t.id AND r.parent_run_id=parent.id
+         JOIN sessions child ON child.id=r.session_id AND child.kind='internal'
+           AND child.parent_session_id=s.id AND child.parent_task_id=t.id
+         WHERE d.id=?1 AND s.id=?2 AND t.id=?3 AND r.id=COALESCE(?4,t.current_run_id)
+           AND json_extract(t.execution_config_json,'$.teamId')=d.id",
+        rusqlite::params![team, session, worker, attempt],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 impl Db {
+    /// Resolve the current attempt of a worker owned by this team and session.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] when ownership cannot be read.
+    pub async fn owned_team_worker_run(
+        &self,
+        team: &str,
+        session: &str,
+        worker: &str,
+    ) -> Result<Option<String>, DbError> {
+        let (team, session, worker) = (team.to_owned(), session.to_owned(), worker.to_owned());
+        self.with_reader(move |conn| worker_run(conn, &team, &session, &worker, None))
+            .await
+    }
+
+    /// Project a durable single-worker stop intent into the anomaly ledger.
+    /// A repeated request can repair a missed audit after a storage failure.
+    /// A team-wide stop, deadline or already finished task never creates one.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on lost ownership, conflicting audit or storage failure.
+    pub async fn record_worker_abort(
+        &self,
+        team: &str,
+        session: &str,
+        worker: &str,
+        run: &str,
+    ) -> Result<bool, DbError> {
+        let (team, session, worker, run) = (
+            team.to_owned(),
+            session.to_owned(),
+            worker.to_owned(),
+            run.to_owned(),
+        );
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            if worker_run(&tx, &team, &session, &worker, Some(&run))?.is_none() {
+                return Err(DbError::Invalid("WORKER_ABORT_OWNER_CHANGED".into()));
+            }
+            let id = format!("worker-abort:{run}");
+            let existing: Option<bool> = tx
+                .query_row(
+                    "SELECT swarm_id=?2 AND worker_id=?3 AND rule_id='worker_abort'
+                   AND json_extract(context_snapshot,'$.runId')=?4
+                 FROM anomaly_events WHERE id=?1",
+                    [&id, &team, &worker, &run],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match existing {
+                Some(true) => return Ok(true),
+                Some(false) => return Err(DbError::Conflict("WORKER_ABORT_AUDIT_MISMATCH".into())),
+                None => {}
+            }
+            let inserted = tx.execute(
+                "INSERT INTO anomaly_events
+                   (id,swarm_id,worker_id,rule_id,severity,message,detected_at,context_snapshot)
+                 SELECT ?1,?2,?3,'worker_abort','warning',?4,ts,
+                        json_object('runId',?5,'cancelRequested',json('true'))
+                 FROM run_event_log WHERE run_id=?5 AND event_type='task_cancelling'
+                   AND json_extract(event_data,'$.data.taskId')=?3
+                   AND json_extract(event_data,'$.data.exitReason')=?6
+                   AND json_extract(event_data,'$.data.reason')=?4
+                 ORDER BY seq LIMIT 1",
+                rusqlite::params![
+                    id,
+                    team,
+                    worker,
+                    AnomalyEventRecord::WORKER_ABORT_DETAIL,
+                    run,
+                    crate::run::EXIT_USER_CANCELLED
+                ],
+            )?;
+            tx.commit()?;
+            Ok(inserted == 1)
+        })
+        .await
+    }
+
     /// Insert one immutable detection event.
     ///
     /// # Errors

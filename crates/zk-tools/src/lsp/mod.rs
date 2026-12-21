@@ -1,4 +1,5 @@
 //! Run-owned, read-only language intelligence over actual supervised LSP servers.
+mod impact;
 mod rpc;
 mod sandbox;
 mod toolchains;
@@ -107,18 +108,15 @@ impl Manager {
                 .get(language)
                 .cloned()
                 .ok_or("LSP_LANGUAGE_NOT_INSTALLED")?;
-            let state = self
-                .manifest
-                .parent()
-                .ok_or("LSP_MANIFEST_PATH_INVALID")?
-                .join("state")
-                .join(self.context.run_id().ok_or("LSP_RUN_REQUIRED")?)
-                .join(crate::atomic::sha256_hex(
-                    workspace.to_string_lossy().as_bytes(),
-                ));
-            tokio::fs::create_dir_all(&state)
-                .await
-                .map_err(|_| "LSP_STATE_DIRECTORY_FAILED")?;
+            // macOS sandbox paths are physical. The host may supply a manifest
+            // via /var or another alias. Keep the writable grant canonical and
+            // reject redirections below the installation root.
+            let state = prepare_state(
+                &installation.home,
+                self.context.run_id().ok_or("LSP_RUN_REQUIRED")?,
+                workspace,
+            )
+            .await?;
             self.state_directories.lock().await.insert(state.clone());
             let context = self.context.clone().with_working_dir(workspace);
             let language = language.to_owned();
@@ -189,6 +187,25 @@ impl Manager {
             _ => Err("LSP_CLEANUP_UNCONFIRMED".into()),
         }
     }
+}
+async fn prepare_state(home: &Path, run: &str, workspace: &Path) -> Result<PathBuf, String> {
+    let hash = crate::atomic::sha256_hex(workspace.to_string_lossy().as_bytes());
+    let mut state = home.to_owned();
+    for component in ["state", run, &hash] {
+        state.push(component);
+        if let Err(e) = tokio::fs::create_dir(&state).await
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err("LSP_STATE_DIRECTORY_FAILED".into());
+        }
+        if !tokio::fs::symlink_metadata(&state)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return Err("LSP_STATE_DIRECTORY_INVALID".into());
+        }
+    }
+    Ok(state)
 }
 struct Scope {
     manager: Arc<Manager>,
@@ -262,10 +279,23 @@ impl Tool for LspTool {
         "LSP"
     }
     fn description(&self) -> &'static str {
-        "Read-only semantic code intelligence using installed TypeScript/JavaScript, Python, Rust, Go and Java language servers. Definitions, references, hover, symbols, diagnostics, implementations and call hierarchy. Lines/columns are 1-based Unicode character offsets. Workspace symbols requires language when file_path is omitted. No automatic package downloads, build scripts or workspace edits."
+        "Read-only TypeScript/JavaScript, Python, Rust, Go and Java language servers. Definitions, references, hover, symbols, diagnostics, implementations and call hierarchy. changeImpact estimates direct callers of functions, methods and constructors overlapping file_path at line through endLine inclusive. UNKNOWN indicates insufficient coverage. Inputs use 1-based Unicode positions. Workspace symbols requires language without file_path. No automatic downloads, build scripts or edits."
     }
     fn parameters(&self) -> Value {
-        json!({"type":"object","additionalProperties":false,"anyOf":[{"required":["action"]},{"required":["operation"]}],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics","implementation","prepareCallHierarchy","incomingCalls","outgoingCalls"]},"operation":{"type":"string","enum":["goToDefinition","findReferences","hover","documentSymbol","workspaceSymbol","goToImplementation","prepareCallHierarchy","incomingCalls","outgoingCalls"]},"character":{"type":"integer","minimum":1},"file_path":{"type":"string"},"filePath":{"type":"string"},"line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1},"query":{"type":"string"},"language":{"type":"string","enum":["typescript","javascript","python","rust","go","java"]}}})
+        json!({
+            "type":"object","additionalProperties":false,
+            "anyOf":[{"required":["action"]},{"required":["operation"]}],
+            "properties":{
+                "action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics","implementation","prepareCallHierarchy","incomingCalls","outgoingCalls","changeImpact"]},
+                "operation":{"type":"string","enum":["goToDefinition","findReferences","hover","documentSymbol","workspaceSymbol","goToImplementation","prepareCallHierarchy","incomingCalls","outgoingCalls","changeImpact"]},
+                "character":{"type":"integer","minimum":1},
+                "file_path":{"type":"string"},"filePath":{"type":"string"},
+                "line":{"type":"integer","minimum":1},
+                "endLine":{"type":"integer","minimum":1,"description":"changeImpact only, defaults to line"},
+                "column":{"type":"integer","minimum":1},"query":{"type":"string"},
+                "language":{"type":"string","enum":["typescript","javascript","python","rust","go","java"]}
+            }
+        })
     }
     fn timeout(&self) -> Duration {
         Duration::from_mins(3)
@@ -354,6 +384,7 @@ impl LspTool {
                 | "prepareCallHierarchy"
                 | "incomingCalls"
                 | "outgoingCalls"
+                | "changeImpact"
         ) {
             return Err("LSP_ACTION_UNSUPPORTED".into());
         }
@@ -378,9 +409,9 @@ impl LspTool {
         let slot = self.manager.slot(language, &workspace).await?;
         let _operation = slot.operation.lock().await;
         let peer = self.manager.peer(&slot, language, &workspace).await?;
-        let (uri, text, version) = if let Some(file) = file {
+        let (uri, text, version) = if let Some(file) = &file {
             let text = read_document(file.clone()).await?;
-            let uri = url::Url::from_file_path(&file)
+            let uri = url::Url::from_file_path(file)
                 .map_err(|()| "LSP_FILE_URI_INVALID")?
                 .to_string();
             let hash = crate::atomic::sha256_hex(text.as_bytes());
@@ -390,7 +421,7 @@ impl LspTool {
             if previous.as_ref().is_none_or(|(old, _)| old != &hash) {
                 peer.clear_diagnostics(&uri);
                 match previous{
-                    None=>peer.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri,"languageId":document_language(&file,language),"version":version,"text":text}})).await?,
+                    None=>peer.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri,"languageId":document_language(file,language),"version":version,"text":text}})).await?,
                     Some(_)=>peer.notify("textDocument/didChange",json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]})).await?,
                 }
                 documents.insert(uri.clone(), (hash, version));
@@ -405,7 +436,7 @@ impl LspTool {
             "references" => "textDocument/references",
             "hover" => "textDocument/hover",
             "symbols" if uri.is_none() || workspace_symbols => "workspace/symbol",
-            "symbols" => "textDocument/documentSymbol",
+            "symbols" | "changeImpact" => "textDocument/documentSymbol",
             "diagnostics" => "textDocument/diagnostic",
             "implementation" => "textDocument/implementation",
             "prepareCallHierarchy" | "incomingCalls" | "outgoingCalls" => {
@@ -417,7 +448,7 @@ impl LspTool {
             Some(uri) => json!({"textDocument":{"uri":uri}}),
             None => json!({"query":input.get("query").and_then(Value::as_str).unwrap_or("")}),
         };
-        if !matches!(action, "symbols" | "diagnostics") {
+        if !matches!(action, "symbols" | "diagnostics" | "changeImpact") {
             params["position"] = position(
                 text.as_deref().ok_or("LSP_FILE_REQUIRED")?,
                 input
@@ -434,7 +465,21 @@ impl LspTool {
         if action == "references" {
             params["context"] = json!({"includeDeclaration":true});
         }
-        let result = if action == "diagnostics" {
+        let result = if action == "changeImpact" {
+            let snapshot = text.as_deref().ok_or("LSP_FILE_REQUIRED")?;
+            let report = impact::analyze(
+                &peer,
+                &context.cancel,
+                uri.as_deref().ok_or("LSP_FILE_REQUIRED")?,
+                &workspace,
+                impact::Lines::parse(&input, snapshot)?,
+            )
+            .await?;
+            if read_document(file.ok_or("LSP_FILE_REQUIRED")?).await? != snapshot {
+                return Err("LSP_DOCUMENT_CHANGED".into());
+            }
+            report
+        } else if action == "diagnostics" {
             let uri = uri.as_deref().ok_or("LSP_FILE_REQUIRED")?;
             if peer
                 .capabilities
@@ -597,6 +642,19 @@ fn restrict_locations(value: Value, readable_roots: &[PathBuf], omitted: &mut us
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_state_rejects_redirected_subdirectories() {
+        let home = std::env::temp_dir().join(format!("zk-lsp-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join("unrelated")).unwrap();
+        std::os::unix::fs::symlink(home.join("unrelated"), home.join("state")).unwrap();
+        assert_eq!(
+            prepare_state(&home, "my-run", &home).await.unwrap_err(),
+            "LSP_STATE_DIRECTORY_INVALID"
+        );
+        assert!(!home.join("unrelated/my-run").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
     #[test]
     fn converts_unicode_character_columns_to_utf16() {
         assert_eq!(

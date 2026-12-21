@@ -637,9 +637,8 @@ pub(crate) async fn prepare_with_cancel(
             result_text(completed)?.to_owned(),
         );
     }
-    let (previous_tokens, previous_cost, usage_complete) =
-        state.db.merge_summary_usage(&op.operation_id, None).await?;
-    if !usage_complete {
+    let previous = state.db.merge_summary_usage(&op.operation_id).await?;
+    if !previous.usage_complete {
         return Err(failure("MERGE_PRIOR_USAGE_UNKNOWN"));
     }
     let policy = &state.config.root_task_budget_policy;
@@ -650,8 +649,8 @@ pub(crate) async fn prepare_with_cancel(
             None => Ok(None),
         }
     };
-    let token_limit = remaining(policy.token_limit, previous_tokens)?;
-    let cost_limit_nanos_usd = remaining(policy.cost_limit_nanos_usd, previous_cost)?;
+    let token_limit = remaining(policy.token_limit, previous.tokens)?;
+    let cost_limit_nanos_usd = remaining(policy.cost_limit_nanos_usd, previous.cost_nanos_usd)?;
     let (billing, _created_at) = state
         .db
         .create_merge_billing_session(
@@ -956,8 +955,10 @@ mod tests {
             let usage = self.report_usage.then_some(zk_protocol::Usage {
                 input_tokens: 13,
                 output_tokens: 8,
-                cache_read_input_tokens: 0,
-                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 9,
+                cache_creation_input_tokens: 2,
+                cache_read_reported: true,
+                ..zk_protocol::Usage::default()
             });
             Ok(Box::pin(stream::iter(vec![ProviderEvent::TextDelta{text:r#"{"schemaVersion":2,"items":[{"section":"changes","content":"A recorded change; historical reference only","status":"recorded","evidence":["i1"]}]}"#.into()},ProviderEvent::Finish{finish_reason:FinishReason::EndTurn,usage}])))
         }
@@ -1084,7 +1085,7 @@ mod tests {
     }
     #[tokio::test]
     async fn summaries_are_tool_free_durable_charged_and_reused_after_resume() {
-        let (state, op, provider) = fixture(true, false).await;
+        let (mut state, op, provider) = fixture(true, false).await;
         prepare(&state, &op).await.unwrap();
         let calls = provider.calls.load(Ordering::SeqCst);
         assert!(calls >= 3);
@@ -1106,11 +1107,16 @@ mod tests {
         }
         let usage = state
             .db
-            .merge_summary_usage(&op.operation_id, None)
+            .merge_summary_usage(&op.operation_id)
             .await
             .unwrap();
-        assert_eq!(usage.0, 21 * i64::try_from(calls).unwrap());
-        assert!(usage.1 > 0 && usage.2);
+        assert_eq!(usage.tokens, 21 * i64::try_from(calls).unwrap());
+        assert!(usage.cost_nanos_usd > 0 && usage.usage_complete);
+        // One token remains. All units are reusable, so resume requires no
+        // generation and must not consume the cached part of the input again.
+        Arc::make_mut(&mut state.config)
+            .root_task_budget_policy
+            .token_limit = Some(usage.tokens + 1);
         state
             .db
             .pause_session_merge(op.operation_id.clone(), op.run_epoch, "test restart".into())
@@ -1142,13 +1148,14 @@ mod tests {
             .await
             .unwrap();
         assert!(done.target_available);
+        assert_eq!(done.usage, usage);
         for source in &op.request.source_session_ids {
             assert!(state.db.delete_session(source).await.unwrap());
         }
         assert_eq!(
             state
                 .db
-                .merge_summary_usage(&op.operation_id, None)
+                .merge_summary_usage(&op.operation_id)
                 .await
                 .unwrap(),
             usage
@@ -1172,10 +1179,10 @@ mod tests {
         assert!(
             !state
                 .db
-                .merge_summary_usage(&op.operation_id, None)
+                .merge_summary_usage(&op.operation_id)
                 .await
                 .unwrap()
-                .2
+                .usage_complete
         );
         state
             .db
@@ -1356,10 +1363,10 @@ mod tests {
         assert_eq!(
             state
                 .db
-                .merge_summary_usage(&op.operation_id, None)
+                .merge_summary_usage(&op.operation_id)
                 .await
                 .unwrap()
-                .1,
+                .cost_nanos_usd,
             0
         );
         assert!(

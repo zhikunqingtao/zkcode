@@ -307,6 +307,22 @@ impl Tool for CatalogAgentTool {
     }
 }
 
+struct CatalogMemoryTool;
+impl Tool for CatalogMemoryTool {
+    fn name(&self) -> &'static str {
+        "Memory"
+    }
+    fn description(&self) -> &'static str {
+        "catalog only"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type":"object"})
+    }
+    fn execute(&self, _: serde_json::Value, _: ToolContext) -> BoxFuture<'_, ToolOutput> {
+        panic!("prompt assembly must not execute Memory")
+    }
+}
+
 struct FixtureSearchBackend;
 
 impl SearchBackend for FixtureSearchBackend {
@@ -315,6 +331,7 @@ impl SearchBackend for FixtureSearchBackend {
         _request: SearchRequest,
     ) -> BoxFuture<'_, Result<Vec<SearchResult>, SearchBackendError>> {
         Box::pin(futures::future::ready(Ok(vec![SearchResult {
+            content: None,
             title: "Durable agents".to_owned(),
             url: "https://example.com/agents#overview".to_owned(),
             snippet: "A stable search finding.".to_owned(),
@@ -373,10 +390,18 @@ impl Tool for FixtureVerifyJourney {
             if outcome == "invalid" {
                 return ToolOutput::ok("completed without a receipt");
             }
-            let failed = outcome == "failed";
+            if outcome == "transport" {
+                return ToolOutput::error("transport failed before verification");
+            }
+            let failed = matches!(outcome, "failed" | "http_failed" | "postprocessing_failure");
             let receipt = EvidenceReceipt {
                 schema_version: EVIDENCE_RECEIPT_SCHEMA_VERSION,
-                kind: "browser_journey".into(),
+                kind: if outcome == "http_failed" {
+                    "http_journey"
+                } else {
+                    "browser_journey"
+                }
+                .into(),
                 claim: Some("page is usable".into()),
                 verdict: if failed {
                     EvidenceReceiptVerdict::Failed
@@ -593,6 +618,41 @@ async fn stop_hook_requests_one_counted_correction_and_preserves_accounting() {
         .unwrap();
     assert_eq!(calls, 2);
     assert!(db.get_session(&session).await.unwrap().unwrap().messages.iter().any(|message| message.content.iter().any(|block|matches!(block, StoredBlock::Text{text} if text=="original user requirement"))));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn prompt_memory_is_ranked_by_user_query_even_when_a_hook_appends_context() {
+    let (engine, provider, _, db, session, root) = hook_fixture(
+        vec![events(vec![ProviderEvent::Finish {
+            finish_reason: FinishReason::EndTurn,
+            usage: Some(usage(3, 2)),
+        }])],
+        "USER_PROMPT_SUBMIT",
+        "transform",
+        r#"printf '%s' '{"input":{"text":"bananas"}}'"#,
+    )
+    .await;
+    for title in ["apples", "bananas"] {
+        db.create_memory(
+            MemoryTarget::project(root.to_str().unwrap()).unwrap(),
+            MemoryUpsert {
+                id: None,
+                category: "fact".into(),
+                title: title.into(),
+                content: title.into(),
+                keywords: None,
+                source: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    run(&engine, &session, "apples").await;
+    let request = provider.request_at(0);
+    assert!(request.messages.last().unwrap().content.contains("bananas"));
+    let prompt = &request.system_segments.last().unwrap().text;
+    assert!(prompt.find("title: apples").unwrap() < prompt.find("title: bananas").unwrap());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1165,6 +1225,19 @@ async fn single_turn_streams_and_persists() {
     assert!(!request.system_segments[1].cache_control);
     assert!(!request.system_segments[0].text.contains("/tmp"));
     let system_prompt = request.system_text().expect("system prompt");
+    let digest = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(system_prompt.as_bytes())
+    );
+    assert_eq!(
+        db.find_run_by_id(run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .prompt_hash
+            .as_deref(),
+        Some(&digest[..16])
+    );
     assert!(system_prompt.starts_with("你是一个交互式 AI 编码助手"));
     assert!(system_prompt.contains("# 执行任务"));
     assert!(system_prompt.contains(" - 主工作目录：/tmp\n"));
@@ -1234,6 +1307,56 @@ async fn single_turn_streams_and_persists() {
         result.result.final_message_id.as_deref(),
         Some(assistant.id.as_str())
     );
+}
+
+#[tokio::test]
+async fn elapsed_time_is_not_regranted_to_ordinary_extended_or_short_runs() {
+    let db = Db::open_in_memory().unwrap();
+    let model = "qwen3.8-max-0902";
+    // Simulate a request accepted earlier, without waiting for hours in CI.
+    for (requested, total_minutes, elapsed_minutes) in [
+        (None, 90_i64, 31_i64),
+        (Some(Duration::from_hours(6)), 360, 336),
+        (Some(Duration::from_mins(1)), 1, 0),
+    ] {
+        let session = db.create_session(model, "/tmp").await.unwrap();
+        let provider = Arc::new(MockProvider::new(vec![events(vec![
+            ProviderEvent::TextDelta {
+                text: "done".into(),
+            },
+            ProviderEvent::Finish {
+                finish_reason: FinishReason::EndTurn,
+                usage: Some(usage(12, 5)),
+            },
+        ])]));
+        let engine = Engine::new(
+            db.clone(),
+            registry_with_models(provider.clone(), &[model]),
+            Arc::new(RecordingSink::default()),
+        )
+        .with_root_task_budget_policy(RootTaskBudgetPolicy::default());
+        let accepted = zk_db::time::now_millis() - elapsed_minutes * 60_000;
+        let deadline = accepted + total_minutes * 60_000;
+        let outcome = ConversationService::new(Arc::new(engine), db.clone())
+            .execute_with_options(
+                &session.id,
+                "finish".into(),
+                ConversationRunOptions {
+                    deadline: requested,
+                    deadline_at_ms: Some(deadline),
+                    ..ConversationRunOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(outcome.error, None, "{outcome:?}");
+        assert_eq!(provider.request_count(), 1);
+        let budget = db
+            .read_task_budget(outcome.run_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.deadline_at_ms, Some(deadline));
+    }
 }
 
 #[tokio::test]
@@ -1388,6 +1511,23 @@ async fn unknown_pricing_allows_multiple_physical_calls_and_followup_turns() {
             );
             assert!(!sink.kinds().contains(&"error"));
             assert!(sink.kinds().contains(&"tool_result"));
+            let progress = sink
+                .kinds()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, kind)| (*kind == "token_budget_nudge").then_some(index))
+                .map(|index| sink.json_at(index))
+                .collect::<Vec<_>>();
+            if bounded {
+                assert_eq!(progress.len(), 3);
+                for (event, current) in progress.iter().zip([17, 37, 23]) {
+                    assert_eq!(event["currentTokens"], current);
+                    assert_eq!(event["budgetTokens"], 1_000_000);
+                    assert_eq!(event["pct"], 0);
+                }
+            } else {
+                assert!(progress.is_empty());
+            }
             let cost_indices = sink
                 .kinds()
                 .iter()
@@ -2007,6 +2147,7 @@ async fn production_prompt_uses_bounded_sqlite_project_memory_and_ignores_legacy
         "LEGACY_FILE_MEMORY_SENTINEL: must not be loaded",
     )
     .expect("legacy project memory fixture");
+    std::fs::write(workspace.join("Cargo.toml"), "PRIVATE_MANIFEST_SENTINEL").unwrap();
 
     let db = Db::open_in_memory().expect("db");
     db.create_memory(
@@ -2057,6 +2198,7 @@ async fn production_prompt_uses_bounded_sqlite_project_memory_and_ignores_legacy
     let sink = Arc::new(RecordingSink::default());
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(EchoTool));
+    registry.register(Arc::new(zk_tools::ListDirectoryTool));
     let engine = Arc::new(Engine::with_tools(
         db,
         Arc::clone(&provider) as Arc<dyn ChatProvider>,
@@ -2079,6 +2221,9 @@ async fn production_prompt_uses_bounded_sqlite_project_memory_and_ignores_legacy
             .contains(workspace.to_str().expect("utf8"))
     );
     assert!(dynamic_suffix.text.contains("PROJECT_PROMPT_SENTINEL"));
+    assert!(dynamic_suffix.text.contains("Rust/Cargo"));
+    assert!(!dynamic_suffix.text.contains("PRIVATE_MANIFEST_SENTINEL"));
+    assert!(!static_prefix.text.contains("Rust/Cargo"));
     assert!(dynamic_suffix.text.contains("PROJECT_MEMORY_SENTINEL"));
     assert!(!dynamic_suffix.text.contains("LEGACY_FILE_MEMORY_SENTINEL"));
     assert!(!dynamic_suffix.text.contains("GLOBAL_MEMORY_SENTINEL"));
@@ -2108,6 +2253,122 @@ async fn production_prompt_uses_bounded_sqlite_project_memory_and_ignores_legacy
     assert!(request.tools.iter().any(|tool| tool.name == "Echo"));
 
     std::fs::remove_dir_all(&workspace).expect("cleanup");
+}
+
+async fn seed_memory_scopes(db: &Db) {
+    for (scope, id, source) in [
+        (MemoryTarget::global(), "GLOBAL_USER", "USER"),
+        (MemoryTarget::global(), "GLOBAL_TOOL", "TOOL"),
+        (MemoryTarget::project("/tmp").unwrap(), "LOCAL_FACT", "USER"),
+        (
+            MemoryTarget::project("/other").unwrap(),
+            "FOREIGN_FACT",
+            "USER",
+        ),
+    ] {
+        db.create_memory(
+            scope,
+            MemoryUpsert {
+                id: Some(id.into()),
+                category: "fact".into(),
+                title: id.into(),
+                content: id.into(),
+                keywords: None,
+                source: Some(source.into()),
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn global_memory_preferences_are_opt_in_request_scoped_and_refreshed() {
+    use zk_engine::memory_retrieval::MemoryRetriever;
+
+    let db = Db::open_in_memory().unwrap();
+    let session = db.create_session("qwen3.8-max-0902", "/tmp").await.unwrap();
+    seed_memory_scopes(&db).await;
+    let provider = Arc::new(MockProvider::new(
+        (0..5)
+            .map(|_| {
+                events(vec![
+                    ProviderEvent::TextDelta { text: "ok".into() },
+                    ProviderEvent::Finish {
+                        finish_reason: FinishReason::EndTurn,
+                        usage: Some(usage(1, 1)),
+                    },
+                ])
+            })
+            .collect(),
+    ));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(CatalogMemoryTool));
+    let registry = Arc::new(registry);
+    let make_engine = |retriever| {
+        Arc::new(
+            Engine::with_tools(
+                db.clone(),
+                Arc::clone(&provider) as Arc<dyn ChatProvider>,
+                Arc::new(RecordingSink::default()),
+                Arc::clone(&registry),
+            )
+            .with_memory_retriever(retriever),
+        )
+    };
+    run(
+        &make_engine(MemoryRetriever::default()),
+        &session.id,
+        "default",
+    )
+    .await;
+    let engine = make_engine(MemoryRetriever::default().with_global_preferences(true));
+    run(&engine, &session.id, "personal").await;
+    let active = provider.request_at(1).execution.unwrap();
+    let stored = db
+        .latest_agent_checkpoint(&active.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let prompt = stored.messages["systemPrompt"].as_str().unwrap();
+    assert!(prompt.contains("LOCAL_FACT") && !prompt.contains("GLOBAL_USER"));
+    assert_eq!(stored.messages["restorable"], false);
+    let service = ConversationService::new(engine.clone(), db.clone());
+    for options in [
+        ConversationRunOptions {
+            disallowed_tools: HashSet::from(["Memory".to_owned()]),
+            ..ConversationRunOptions::default()
+        },
+        ConversationRunOptions {
+            system_prompt: Some("override".into()),
+            ..ConversationRunOptions::default()
+        },
+    ] {
+        service
+            .execute_with_options(&session.id, "restricted".into(), options)
+            .await;
+    }
+    db.delete_memory(MemoryTarget::global(), "GLOBAL_USER")
+        .await
+        .unwrap();
+    run(&engine, &session.id, "after deletion").await;
+    for index in 0..5 {
+        let request = provider.request_at(index);
+        let text = request
+            .system_segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        assert_eq!(text.contains("GLOBAL_USER"), index == 1);
+        assert_eq!(text.contains("LOCAL_FACT"), index != 3);
+        assert!(!text.contains("GLOBAL_TOOL") && !text.contains("FOREIGN_FACT"));
+        assert!(
+            !request
+                .system_segments
+                .iter()
+                .any(|s| s.cache_control && s.text.contains("GLOBAL_USER"))
+        );
+    }
 }
 
 #[tokio::test]
@@ -2204,6 +2465,54 @@ async fn thinking_mixed_stream_and_trailing_usage() {
 }
 
 #[tokio::test]
+async fn skill_model_override_scopes_thinking_without_rewriting_session_history() {
+    let models = ["glm-5.3", "glm-5.3-flash"];
+    let db = Db::open_in_memory().unwrap();
+    let session = db.create_session(models[0], "/tmp").await.unwrap();
+    let mut first = output_segment("original answer", FinishReason::EndTurn);
+    first.insert(
+        0,
+        ProviderEvent::ThinkingDelta {
+            thinking: "original reasoning".into(),
+        },
+    );
+    let provider = Arc::new(MockProvider::new(vec![
+        events(first),
+        events(output_segment("skill answer", FinishReason::EndTurn)),
+        events(output_segment("done", FinishReason::EndTurn)),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let engine = engine_with_vision_registry(db, &provider, &sink, &models);
+    run(&engine, &session.id, "start").await;
+    let lease = engine.reserve_conversation(&session.id).unwrap();
+    Box::pin(Arc::clone(&engine).run_reserved_prompt(
+        lease,
+        "invoke skill".into(),
+        ConversationRunOptions {
+            model_override: Some(models[1].into()),
+            ..Default::default()
+        },
+    ))
+    .await;
+    run(&engine, &session.id, "continue").await;
+
+    for (index, model, reasoning) in [
+        (1, models[1], None),
+        (2, models[0], Some("original reasoning")),
+    ] {
+        let request = provider.request_at(index);
+        assert_eq!(request.model, model);
+        let prior = request
+            .messages
+            .iter()
+            .find(|m| m.content == "original answer")
+            .unwrap();
+        assert_eq!(prior.thinking.as_deref(), reasoning);
+        assert_eq!(prior.provider_state.is_some(), reasoning.is_some());
+    }
+}
+
+#[tokio::test]
 async fn busy_rejects_second_run_and_releases_slot() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let gate_stream = Arc::clone(&gate);
@@ -2262,6 +2571,91 @@ async fn busy_rejects_second_run_and_releases_slot() {
     run(&engine, &sid, "third").await;
     assert_eq!(provider.request_count(), 2);
     assert_eq!(sink.kinds().last(), Some(&"session_list_updated"));
+}
+
+#[tokio::test]
+async fn interrupted_generation_reports_uncertainty_without_replaying_or_leaking_details() {
+    let (engine, provider, sink, _db, sid) = setup(vec![events(vec![ProviderEvent::Error {
+        error: ProviderError::Stream {
+            code: "INTERRUPTED_CHAT_STREAM".into(),
+            message: "private reason".into(),
+        },
+    }])])
+    .await;
+    run(&engine, &sid, "hi").await;
+    let error = sink.json_at(0);
+    assert_eq!(error["code"], "MODEL_RESPONSE_INTERRUPTED");
+    assert_eq!(error["retryable"], false);
+    assert!(!error.to_string().contains("private reason"));
+    assert_eq!(provider.request_count(), 1);
+}
+
+#[tokio::test]
+async fn interrupted_stream_preserves_only_visible_text_and_durable_error_without_tools() {
+    let (engine, provider, sink, db, sid) = setup(vec![events(vec![
+        ProviderEvent::ThinkingDelta {
+            thinking: "private thoughts".into(),
+        },
+        ProviderEvent::TextDelta {
+            text: "partial answer".into(),
+        },
+        ProviderEvent::ToolUseStart {
+            id: "draft".into(),
+            name: "Echo".into(),
+        },
+        ProviderEvent::ToolInputDelta {
+            id: "draft".into(),
+            delta: r#"{"text":"must not execute"}"#.into(),
+        },
+        ProviderEvent::Error {
+            error: ProviderError::Stream {
+                code: "INTERRUPTED_CHAT_STREAM".into(),
+                message: "prompt_too_long private details".into(),
+            },
+        },
+        ProviderEvent::UsageUpdate {
+            usage: usage(10, 3),
+        },
+    ])])
+    .await;
+    run(&engine, &sid, "hi").await;
+    assert_eq!(provider.request_count(), 1);
+    let messages = sink.kinds();
+    assert!(!messages.contains(&"tool_result"));
+    let complete = sink.json_at(
+        messages
+            .iter()
+            .position(|&m| m == "message_complete")
+            .unwrap(),
+    );
+    assert_eq!(complete["stopReason"], "error");
+    assert_eq!(complete["usage"]["outputTokens"], 3);
+    let answer = &complete["committedMessages"][1];
+    assert_eq!(answer["stopReason"], "error");
+    assert_eq!(answer["content"].as_array().unwrap().len(), 1);
+    assert_eq!(answer["content"][0]["text"], "partial answer");
+    assert!(!complete.to_string().contains("private"));
+    let run_id = complete["runId"].as_str().unwrap();
+    let result = db
+        .read_task_result(run_id, None, 0, zk_db::INLINE_RESULT_LIMIT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.result.status, zk_db::ResultStatus::Error);
+    assert_eq!(
+        result.result.error_code.as_deref(),
+        Some("MODEL_RESPONSE_INTERRUPTED")
+    );
+    assert!(result.content.contains("partial answer"));
+    assert!(!result.content.contains("private"));
+    let history = db.list_messages(&sid, None, 10).await.unwrap().unwrap();
+    let stored = history
+        .messages
+        .iter()
+        .find(|row| row.id == answer["uuid"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(stored.content.len(), 1);
+    assert_eq!(stored.stop_reason.as_deref(), Some("error"));
 }
 
 #[tokio::test]
@@ -2510,11 +2904,13 @@ async fn run_scripted_child_with_model(
     } else {
         provider.clone()
     };
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(zk_tools::ReadFileTool));
     let engine = Engine::with_tools(
         db.clone(),
         chat_provider,
         Arc::new(RecordingSink::default()),
-        Arc::new(ToolRegistry::new()),
+        Arc::new(tools),
     )
     .with_coordinator(Arc::new(CoordinatorService::new(
         &FeatureFlags::with_defaults(),
@@ -2548,6 +2944,253 @@ async fn run_scripted_child_with_model(
     ))
     .await;
     (db, provider, child_task_id, child_run_id, outcome)
+}
+
+fn output_segment(text: &str, finish_reason: FinishReason) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta { text: text.into() },
+        ProviderEvent::Finish {
+            finish_reason,
+            usage: Some(usage(4, 2)),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn reserved_prompt_applies_once_and_releases_the_conversation() {
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(EchoTool));
+    registry.register(Arc::new(CountingTool {
+        executions: Arc::clone(&executions),
+    }));
+    let invoke = |id: &str| {
+        events(vec![
+            ProviderEvent::ToolUseStart {
+                id: id.into(),
+                name: "Counted".into(),
+            },
+            ProviderEvent::ToolInputDelta {
+                id: id.into(),
+                delta: r#"{"value":"only outside skill"}"#.into(),
+            },
+            ProviderEvent::Finish {
+                finish_reason: FinishReason::ToolUse,
+                usage: Some(usage(3, 1)),
+            },
+        ])
+    };
+    let (engine, provider, _, _, session) = setup_with_tools(
+        vec![
+            invoke("inside-skill"),
+            events(output_segment("ok", FinishReason::EndTurn)),
+            invoke("after-skill"),
+            events(output_segment("ok", FinishReason::EndTurn)),
+        ],
+        registry,
+    )
+    .await;
+    let lease = engine.reserve_conversation(&session).expect("slot free");
+    assert!(engine.reserve_conversation(&session).is_none());
+    Box::pin(Arc::clone(&engine).run_reserved_prompt(
+        lease,
+        "invoke skill".into(),
+        ConversationRunOptions {
+            append_system_prompt: Some("isolated prompt marker".into()),
+            allowed_tools: Some(HashSet::from(["Echo".to_owned()])),
+            ..Default::default()
+        },
+    ))
+    .await;
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(provider.request_count(), 2);
+    for index in [0, 1] {
+        let request = provider.request_at(index);
+        assert_eq!(request.tools.len(), 1);
+        assert_eq!(request.tools[0].name, "Echo");
+        assert!(
+            request
+                .system_text()
+                .unwrap()
+                .contains("isolated prompt marker")
+        );
+    }
+    run(&engine, &session, "next").await;
+    assert_eq!(provider.request_count(), 4);
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        !provider
+            .request_at(2)
+            .system_text()
+            .unwrap()
+            .contains("isolated prompt marker")
+    );
+}
+
+#[tokio::test]
+async fn max_tokens_child_continues_visible_text_with_real_owner_and_usage() {
+    let (db, provider, task_id, run_id, outcome) = run_scripted_child_with_model(
+        vec![
+            events(output_segment("first ", FinishReason::MaxTokens)),
+            events(output_segment("second", FinishReason::EndTurn)),
+        ],
+        4,
+        None,
+        Some("claude-sonnet-4-6"),
+    )
+    .await;
+    assert_eq!(provider.request_count(), 2, "{:?}", outcome.stop_reason);
+    assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
+    assert!(!outcome.has_error);
+    assert_eq!(outcome.assistant_text.as_deref(), Some("first second"));
+    let sent = provider.request_at(1);
+    assert_eq!(provider.request_at(0).max_tokens, 16_384);
+    assert_eq!(sent.max_tokens, 16_384);
+    let last = sent.messages.last().expect("continuation");
+    assert_eq!(last.role, Role::User);
+    assert_eq!(last.content, MAX_TOKENS_RECOVERY_MESSAGE);
+    assert_eq!(last.metadata.as_ref().unwrap()["outputContinuation"], true);
+    let row: (String, String, i64) = db.with_conn_blocking(|c| {
+        c.query_row(
+            "SELECT task_id,run_id,(SELECT COUNT(*) FROM llm_calls WHERE task_id=m.task_id AND run_id=m.run_id)
+             FROM messages m WHERE origin='runtime' AND json_extract(metadata_json,'$.outputContinuation')=1",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(Into::into)
+    }).unwrap();
+    assert_eq!(row, (task_id, run_id, 2));
+}
+
+#[tokio::test]
+async fn child_context_retry_preserves_the_last_turn_and_durable_progress() {
+    let mut scripts: Vec<_> = (0..3)
+        .map(|n| {
+            events(output_segment(
+                &format!("segment {n} ").repeat(1200),
+                FinishReason::MaxTokens,
+            ))
+        })
+        .collect();
+    scripts.push(events(vec![ProviderEvent::Error {
+        error: ProviderError::http(400, "maximum context length exceeded".into(), None),
+    }]));
+    scripts.push(events(output_segment(
+        "final report",
+        FinishReason::EndTurn,
+    )));
+    let (db, provider, _, run_id, outcome) = run_scripted_child_turns(scripts, 4).await;
+    assert_eq!(provider.request_count(), 5);
+    assert_eq!(outcome.stop_reason.as_deref(), Some("max_turns"));
+    assert!(outcome.assistant_text.unwrap().contains("final report"));
+    let last = provider.request_at(4);
+    assert!(last.tools.is_empty());
+    assert_eq!(
+        last.messages
+            .iter()
+            .filter(|m| m.content.contains("self-contained partial report"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        db.latest_agent_checkpoint(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .turn_count,
+        4
+    );
+    assert_eq!(
+        db.find_run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .turn_count,
+        4
+    );
+}
+
+#[tokio::test]
+async fn max_tokens_child_stops_at_continuation_or_turn_cap_without_success() {
+    for (max_turns, actual) in [(1, 1), (8, 4)] {
+        let (_, provider, _, _, outcome) = run_scripted_child_turns(
+            (0..actual)
+                .map(|_| events(output_segment("片段", FinishReason::MaxTokens)))
+                .collect(),
+            max_turns,
+        )
+        .await;
+        assert_eq!(provider.request_count(), actual);
+        assert_eq!(
+            outcome.stop_reason.as_deref(),
+            Some("OUTPUT_RECOVERY_EXHAUSTED")
+        );
+        assert!(outcome.has_error);
+        assert_eq!(outcome.assistant_text.unwrap(), "片段".repeat(actual));
+    }
+}
+
+#[tokio::test]
+async fn max_tokens_child_never_resumes_a_truncated_tool_batch() {
+    let (_, provider, _, _, outcome) = run_scripted_child_turns(
+        vec![events(vec![
+            ProviderEvent::ToolUseStart {
+                id: "truncated".into(),
+                name: "Echo".into(),
+            },
+            ProviderEvent::ToolInputDelta {
+                id: "truncated".into(),
+                delta: "{}".into(),
+            },
+            ProviderEvent::Finish {
+                finish_reason: FinishReason::MaxTokens,
+                usage: Some(usage(4, 2)),
+            },
+        ])],
+        4,
+    )
+    .await;
+    assert_eq!(provider.request_count(), 1);
+    assert_eq!(outcome.stop_reason.as_deref(), Some("TRUNCATED_TOOL_CALLS"));
+    assert!(outcome.has_error);
+}
+
+#[tokio::test]
+async fn max_tokens_root_result_joins_only_the_visible_answer_segments() {
+    let (engine, provider, _, db, session) = setup(vec![
+        events(output_segment("分段", FinishReason::MaxTokens)),
+        events(output_segment("回复", FinishReason::EndTurn)),
+    ])
+    .await;
+    run(&engine, &session, "answer").await;
+    let run = db
+        .find_latest_root_run_by_session(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = db
+        .read_task_result(&run.task_id, None, 0, 4096)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(provider.request_count(), 2);
+    assert_eq!(result.result.status, zk_db::ResultStatus::Complete);
+    assert_eq!(result.content, "分段回复");
+    let workbench = db
+        .find_current_workbench_projection(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    let final_message = workbench.result_message.unwrap();
+    assert_eq!(final_message.visible_text(), "分段回复");
+    let messages = db.list_messages(&session, None, 12).await.unwrap().unwrap();
+    assert_eq!(
+        messages
+            .messages
+            .iter()
+            .find(|row| row.id == final_message.id)
+            .unwrap()
+            .visible_text(),
+        "回复",
+        "the canonical transcript must retain each physical answer only once"
+    );
 }
 
 #[tokio::test]
@@ -2584,6 +3227,102 @@ async fn unknown_pricing_child_uses_the_same_durable_usage_ledger() {
     assert_eq!(call_run, run_id);
     assert!(complete);
     assert_eq!(cost, None);
+}
+
+#[tokio::test]
+async fn child_reports_normal_completion_through_turn_99_and_partial_at_100() {
+    use zk_engine::agent::types::DEFAULT_MAX_TURNS;
+
+    let root = std::env::temp_dir().join(format!("zk-turns-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let file = root.join("fixture.txt");
+    std::fs::write(&file, "local evidence").unwrap();
+    assert_eq!(DEFAULT_MAX_TURNS, 100);
+
+    for turns in [51, 76, 99, 100] {
+        let mut scripts: Vec<_> = (1..turns)
+            .map(|turn| {
+                let id = format!("read-{turn}");
+                events(vec![
+                    ProviderEvent::ToolUseStart {
+                        id: id.clone(),
+                        name: "Read".into(),
+                    },
+                    ProviderEvent::ToolInputDelta {
+                        id,
+                        delta: json!({"file_path":file}).to_string(),
+                    },
+                    ProviderEvent::Finish {
+                        finish_reason: FinishReason::ToolUse,
+                        usage: Some(usage(5, 1)),
+                    },
+                ])
+            })
+            .collect();
+        let at_limit = turns == 100;
+        let report = if at_limit {
+            "Partial report: verified local evidence; more checks pending."
+        } else {
+            "Verified local evidence."
+        };
+        scripts.push(events(output_segment(report, FinishReason::EndTurn)));
+        let (db, provider, _, run, outcome) = run_scripted_child_with_model(
+            scripts,
+            DEFAULT_MAX_TURNS,
+            Some(&root),
+            Some("deepseek-flash"),
+        )
+        .await;
+        assert_eq!(provider.request_count(), turns, "{:?}", outcome.stop_reason);
+        assert!(!outcome.has_error, "{:?}", outcome.stop_reason);
+        assert_eq!(outcome.assistant_text.as_deref(), Some(report));
+        let status = AgentStatus::classify(outcome.stop_reason.as_deref(), true, outcome.has_error);
+        assert_eq!(
+            status,
+            if at_limit {
+                AgentStatus::MaxTurns
+            } else {
+                AgentStatus::Completed
+            }
+        );
+        assert!(!provider.request_at(turns - 2).tools.is_empty());
+        let last = provider.request_at(turns - 1);
+        assert_eq!(last.tools.is_empty(), at_limit);
+        assert_eq!(
+            last.messages
+                .iter()
+                .filter(|m| m.content.contains("self-contained partial report"))
+                .count(),
+            usize::from(at_limit)
+        );
+        let count = i64::try_from(turns).unwrap();
+        assert_eq!(
+            db.latest_agent_checkpoint(&run)
+                .await
+                .unwrap()
+                .unwrap()
+                .turn_count,
+            count
+        );
+        assert_eq!(
+            db.find_run_by_id(&run).await.unwrap().unwrap().turn_count,
+            count
+        );
+        let actual: (i64, i64) = db
+            .with_conn_blocking(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*), (SELECT COUNT(*) FROM llm_calls WHERE run_id=?1)
+                 FROM tool_invocations WHERE run_id=?1 AND tool_name='Read' AND status='succeeded'",
+                    [&run],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(actual, (count - 1, count));
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[tokio::test]
@@ -3840,7 +4579,7 @@ async fn production_web_tools_register_only_successful_bounded_research_receipts
 }
 
 async fn run_fixture_verifier(outcome: &str) -> (Arc<RecordingSink>, Db, String, String) {
-    run_fixture_verifier_with_trust(outcome, true).await
+    run_fixture_verifier_scoped(outcome, true, false).await
 }
 
 struct UntrustedNamedVerifier;
@@ -3855,13 +4594,19 @@ impl Tool for UntrustedNamedVerifier {
         FixtureVerifyJourney.parameters()
     }
     fn execute(&self, input: serde_json::Value, ctx: ToolContext) -> BoxFuture<'_, ToolOutput> {
-        Box::pin(async move { FixtureVerifyJourney.execute(input, ctx).await })
+        Box::pin(async move {
+            let mut result = FixtureVerifyJourney.execute(input, ctx).await;
+            result.metadata.get_or_insert_with(|| json!({}))["executionStatus"] =
+                json!("cancelled");
+            result
+        })
     }
 }
 
-async fn run_fixture_verifier_with_trust(
+async fn run_fixture_verifier_scoped(
     outcome: &str,
     trusted: bool,
+    ephemeral: bool,
 ) -> (Arc<RecordingSink>, Db, String, String) {
     let mut registry = ToolRegistry::new();
     if trusted {
@@ -3899,14 +4644,95 @@ async fn run_fixture_verifier_with_trust(
         registry,
     )
     .await;
+    let (sid, _lease) = if ephemeral {
+        let (session, lease) = db
+            .create_ephemeral_session("qwen3.8-max-0902", "/tmp", "DONT_ASK")
+            .await
+            .unwrap();
+        (session, Some(lease))
+    } else {
+        (sid, None)
+    };
+    if outcome == "postprocessing_failure" {
+        db.with_conn_blocking(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER verifier_outage BEFORE UPDATE OF status
+                 ON tool_result_postprocessing WHEN NEW.status='completed'
+                 BEGIN SELECT RAISE(ABORT,'projection not committed'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
     run(&engine, &sid, "verify the page").await;
+    if ephemeral {
+        let evidence = db.find_evidence_by_session(&sid).await.unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].verdict, "failed");
+        assert!(
+            db.failed_journey_attention(
+                &sid,
+                evidence[0].run_id.as_deref().unwrap(),
+                evidence[0].producer_invocation_id.as_deref().unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
     (sink, db, sid, tool_use_id)
+}
+
+fn assert_verifier_attention(
+    sink: &RecordingSink,
+    sid: &str,
+    expected_bundle: Option<&str>,
+) -> serde_json::Value {
+    let messages = sink.pushed.lock().unwrap();
+    let mut alerts = messages
+        .iter()
+        .filter(|(_, message)| message.kind() == "verify_attention");
+    let Some(bundle) = expected_bundle else {
+        assert!(alerts.next().is_none());
+        return serde_json::Value::Null;
+    };
+    let (route, message) = alerts.next().expect("failed verification notification");
+    assert!(alerts.next().is_none());
+    assert_eq!(route, sid);
+    let payload = serde_json::to_value(message).unwrap();
+    let timestamp = payload["timestamp"].as_str().unwrap();
+    assert!(zk_db::time::parse_rfc3339_millis(timestamp).is_some());
+    assert_eq!(
+        payload,
+        json!({
+            "type": "verify_attention", "sessionId": sid, "bundleId": bundle, "verdict": "failed",
+            "requiresApproval": true, "timestamp": timestamp,
+            "summary": "运行验证失败，证据已保存。请查看失败步骤并核对实际结果。",
+        })
+    );
+    payload
 }
 
 #[tokio::test]
 async fn untrusted_tool_name_and_receipt_cannot_forge_machine_evidence_or_success() {
     for (outcome, expected) in [("passed", "succeeded"), ("failed", "failed")] {
-        let (_, db, sid, tool_use_id) = run_fixture_verifier_with_trust(outcome, false).await;
+        let (sink, db, sid, tool_use_id) = run_fixture_verifier_scoped(outcome, false, false).await;
+        let metadata = sink
+            .pushed
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(_, event)| match event {
+                ServerMessage::ToolResult { result, .. } => Some(result.metadata.clone()),
+                _ => None,
+            })
+            .expect("engine must publish a tool result");
+        assert!(
+            metadata
+                .as_ref()
+                .is_none_or(|m| m.get("executionStatus").is_none())
+        );
+        assert_verifier_attention(&sink, &sid, None);
         assert!(db.find_evidence_by_session(&sid).await.unwrap().is_empty());
         let status: String = db
             .with_reader(move |conn| {
@@ -3934,6 +4760,11 @@ async fn verifier_receipt_commits_only_after_a_succeeded_invocation_for_pass_and
             .expect("evidence query");
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].verdict, expected_verdict);
+        assert_verifier_attention(
+            &sink,
+            &sid,
+            expected_result_error.then_some(evidence[0].bundle_id.as_str()),
+        );
         let producer = evidence[0]
             .producer_invocation_id
             .as_deref()
@@ -3976,6 +4807,7 @@ async fn verifier_receipt_commits_only_after_a_succeeded_invocation_for_pass_and
 #[tokio::test]
 async fn successful_verifier_without_a_valid_receipt_publishes_no_completion_or_evidence() {
     let (sink, db, sid, tool_use_id) = run_fixture_verifier("invalid").await;
+    assert_verifier_attention(&sink, &sid, None);
     assert!(
         db.find_evidence_by_session(&sid)
             .await
@@ -3993,6 +4825,126 @@ async fn successful_verifier_without_a_valid_receipt_publishes_no_completion_or_
                 ServerMessage::ToolResult { tool_use_id: id, .. } if id == &tool_use_id
             )),
         "completion must not publish when authoritative evidence registration fails"
+    );
+}
+
+#[tokio::test]
+async fn verifier_attention_ignores_transport_errors_and_ephemeral_receipts() {
+    let (sink, db, sid, _) = run_fixture_verifier("transport").await;
+    assert!(db.find_evidence_by_session(&sid).await.unwrap().is_empty());
+    assert_verifier_attention(&sink, &sid, None);
+    let (sink, _, sid, _) = run_fixture_verifier_scoped("failed", true, true).await;
+    assert_verifier_attention(&sink, &sid, None);
+}
+
+#[tokio::test]
+async fn verifier_attention_suppresses_pending_projection_and_superseded_verdict() {
+    for outcome in ["postprocessing_failure", "failed"] {
+        let (sink, db, sid, _) = run_fixture_verifier(outcome).await;
+        let evidence = db.find_evidence_by_session(&sid).await.unwrap();
+        assert_eq!(evidence.len(), 1);
+        let bundle = &evidence[0];
+        assert_eq!(bundle.verdict, "failed");
+        if outcome == "failed" {
+            let payload = assert_verifier_attention(&sink, &sid, Some(&bundle.bundle_id));
+            // A subsequent independent review may already have superseded
+            // the receipt while the live alert was queued for publication.
+            assert!(
+                db.update_evidence_verdict(&bundle.bundle_id, "inconclusive")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                db.append_ws_outbox_event(
+                    &sid,
+                    &sid,
+                    None,
+                    None,
+                    "ws_verify_attention",
+                    None,
+                    &payload
+                )
+                .await
+                .is_err()
+            );
+        } else {
+            assert_verifier_attention(&sink, &sid, None);
+        }
+        assert!(
+            db.failed_journey_attention(
+                &sid,
+                bundle.run_id.as_deref().unwrap(),
+                bundle.producer_invocation_id.as_deref().unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn verifier_attention_outbox_binds_the_failed_run_replays_once_and_rejects_forgery() {
+    let (sink, db, sid, _) = run_fixture_verifier("http_failed").await;
+    let bundle = db.find_evidence_by_session(&sid).await.unwrap().remove(0);
+    let payload = assert_verifier_attention(&sink, &sid, Some(&bundle.bundle_id));
+    let run_id = bundle.run_id.unwrap();
+    let mut forged = payload.clone();
+    forged["claim"] = json!("untrusted content");
+    for (route, source, message) in [
+        ("unrelated", sid.as_str(), &payload),
+        (sid.as_str(), "unrelated", &payload),
+        ("unrelated", "unrelated", &payload),
+        (sid.as_str(), sid.as_str(), &forged),
+    ] {
+        assert!(
+            db.append_ws_outbox_event(
+                route,
+                source,
+                None,
+                None,
+                "ws_verify_attention",
+                None,
+                message
+            )
+            .await
+            .is_err()
+        );
+    }
+    let append = || {
+        db.append_ws_outbox_event(
+            &sid,
+            &sid,
+            None,
+            None,
+            "ws_verify_attention",
+            None,
+            &payload,
+        )
+    };
+    let (one, two) = tokio::join!(append(), append());
+    let event = match (one, two) {
+        (Ok(Some(event)), Err(zk_db::DbError::Conflict(_)))
+        | (Err(zk_db::DbError::Conflict(_)), Ok(Some(event))) => event,
+        outcome => panic!("expected one durable alert, got {outcome:?}"),
+    };
+    assert_eq!(event.source_run_id, run_id);
+    assert_eq!(event.root_run_id, run_id);
+    let replay = db.get_ws_outbox_events_after(&sid, 0).await.unwrap();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].payload, payload);
+    assert_eq!(replay[0].id, event.id);
+    assert!(
+        db.get_ws_outbox_events_after(&sid, event.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.find_evidence_verdict_events(&bundle.bundle_id)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -4173,7 +5125,7 @@ async fn conversation_service_applies_prompt_tool_and_turn_limits() {
         registry,
     )
     .await;
-    let service = ConversationService::new(Arc::clone(&engine), db);
+    let service = ConversationService::new(Arc::clone(&engine), db.clone());
     let outcome = service
         .execute_with_options(
             &sid,
@@ -4219,6 +5171,30 @@ async fn conversation_service_applies_prompt_tool_and_turn_limits() {
         1
     );
     assert_eq!(outcome.session_id, sid);
+    let terminal = db
+        .find_latest_root_run_by_session(&sid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal.exit_reason.as_deref(), Some("maxTurns"));
+    let result = db
+        .read_task_result(&terminal.task_id, None, 0, zk_db::INLINE_RESULT_LIMIT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.result.status, zk_db::ResultStatus::Partial);
+    assert_eq!(result.result.error_code.as_deref(), Some("MAX_TURNS"));
+    let ok: bool = db
+        .with_conn_blocking(|conn| {
+            conn.query_row(
+                "SELECT status='succeeded' FROM tool_invocations WHERE tool_use_id='call-limited'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .unwrap();
+    assert!(ok);
 }
 
 #[tokio::test]
@@ -4371,7 +5347,7 @@ async fn interrupt_during_tool_phase_synthesizes_fix02_results() {
             tool_use_id: "call-1".into(),
             content: "<tool_use_error>Interrupted by user</tool_use_error>".into(),
             is_error: true,
-            metadata: None,
+            metadata: Some(json!({"executionStatus":"cancelled"})),
         }]
     );
     assert_eq!(
@@ -4394,6 +5370,115 @@ async fn interrupt_during_tool_phase_synthesizes_fix02_results() {
     assert_eq!(invocation.0, "cancelled");
     assert_eq!(invocation.1, "unconfirmed");
     assert_eq!(invocation.2, 2, "preparing -> running -> cancelled");
+}
+
+fn counted_batch(ids: &[&str], reason: FinishReason) -> Vec<ProviderEvent> {
+    let mut batch = Vec::new();
+    for &id in ids {
+        batch.push(ProviderEvent::ToolUseStart {
+            id: id.into(),
+            name: "Counted".into(),
+        });
+        batch.push(ProviderEvent::ToolInputDelta {
+            id: id.into(),
+            delta: r#"{"value":"test"}"#.into(),
+        });
+    }
+    batch.push(ProviderEvent::Finish {
+        finish_reason: reason,
+        usage: Some(usage(3, 1)),
+    });
+    batch
+}
+
+#[tokio::test]
+async fn duplicate_call_ids_reject_the_whole_batch_without_cross_run_collisions() {
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::default());
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(CountingTool {
+        executions: executions.clone(),
+    }));
+    let (engine, provider, sink, db, sid) = setup_with_tools(
+        vec![
+            events(counted_batch(&["a"], FinishReason::ToolUse)),
+            events(counted_batch(&["b", "a"], FinishReason::ToolUse)),
+            events(counted_batch(&["a"], FinishReason::ToolUse)),
+            events(output_segment("done", FinishReason::EndTurn)),
+        ],
+        registry,
+    )
+    .await;
+    run(&engine, &sid, "first").await;
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(provider.request_count(), 2);
+    let terminal = db
+        .find_latest_root_run_by_session(&sid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal.exit_reason.as_deref(), Some("providerError"));
+    let result = db
+        .read_task_result(&terminal.task_id, None, 0, 4096)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.result.error_code.as_deref(),
+        Some("DUPLICATE_TOOL_CALL_ID")
+    );
+    assert!(!result.content.contains("UNIQUE"));
+    assert_eq!(
+        sink.kinds()
+            .iter()
+            .filter(|kind| **kind == "tool_use_start")
+            .count(),
+        1
+    );
+    run(&engine, &sid, "second").await;
+    assert_eq!(provider.request_count(), 4);
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn root_and_child_reject_contradictory_finishes_and_duplicate_tool_ids() {
+    for (reason, ids, code) in [
+        (
+            FinishReason::ContentFilter,
+            vec!["a"],
+            "MODEL_CONTENT_FILTERED",
+        ),
+        (FinishReason::MaxTokens, vec!["a"], "TRUNCATED_TOOL_CALLS"),
+        (FinishReason::EndTurn, vec!["a"], "PROVIDER_ERROR"),
+        (FinishReason::ToolUse, vec!["a", "a"], "PROVIDER_ERROR"),
+        (FinishReason::ToolUse, vec![], "PROVIDER_ERROR"),
+        (
+            FinishReason::Other("error".into()),
+            vec![],
+            "PROVIDER_ERROR",
+        ),
+    ] {
+        let batch = counted_batch(&ids, reason);
+        let (engine, provider, sink, db, sid) = setup(vec![events(batch.clone())]).await;
+        run(&engine, &sid, "reject").await;
+        assert_eq!(provider.request_count(), 1);
+        assert!(!sink.kinds().contains(&"tool_use_start"));
+        let terminal = db
+            .find_latest_root_run_by_session(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal.exit_reason.as_deref(), Some("providerError"));
+        let result = db
+            .read_task_result(&terminal.task_id, None, 0, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.result.error_code.as_deref(), Some(code));
+        let (_, child, _, _, outcome) = run_scripted_child_turns(vec![events(batch)], 3).await;
+        assert_eq!(child.request_count(), 1);
+        assert!(outcome.has_error);
+        assert_eq!(outcome.stop_reason.as_deref(), Some(code));
+    }
 }
 
 /// 工具入参 JSON 非法（flush 致命路径）：`query_error` + retryable=false
@@ -4437,7 +5522,7 @@ async fn invalid_tool_arguments_json_is_nonretryable_query_error() {
     sink.assert_cost_update(0, Some(usage(1, 1)), "known", None);
     sink.assert_cost_update(2, None, "known", Some(true));
     let error = sink.json_at(1);
-    assert_eq!(error["code"], "query_error");
+    assert_eq!(error["code"], "PROVIDER_ERROR");
     assert_eq!(error["retryable"], false);
     assert!(
         error["message"]
@@ -4686,11 +5771,9 @@ async fn max_tokens_budget_follows_model_capabilities() {
     assert_eq!(provider.request_at(0).max_tokens, 4096);
 }
 
-/// 截断毒化链修复主用例（对照旧 `QueryEngine` 步骤 6b + `flushTextBlock`）：
-/// thinking 耗尽输出预算 → 空正文 **不写空 text 块**；首次截断升级预算重试；
-/// 再截断则注入续写用户消息重试；恢复后正常收尾。
+/// 思考耗尽模型输出上限时直接续写。空正文不写空文本块，也不发给模型。
 #[tokio::test]
-async fn max_tokens_truncation_escalates_then_injects_recovery_message() {
+async fn max_tokens_truncation_at_model_limit_continues_without_exceeding_it() {
     let (engine, provider, sink, db, sid) = setup_with_model(
         vec![
             events(vec![
@@ -4702,10 +5785,6 @@ async fn max_tokens_truncation_escalates_then_injects_recovery_message() {
                     usage: Some(usage(5, 8192)),
                 },
             ]),
-            events(vec![ProviderEvent::Finish {
-                finish_reason: FinishReason::MaxTokens,
-                usage: Some(usage(1, 65536)),
-            }]),
             events(vec![
                 ProviderEvent::TextDelta {
                     text: "final".into(),
@@ -4721,31 +5800,16 @@ async fn max_tokens_truncation_escalates_then_injects_recovery_message() {
     .await;
     run(&engine, &sid, "hi").await;
 
-    // 预算档位：首轮按模型能力（8192）→ 截断后升级为 ESCALATED（65536）。
-    assert_eq!(provider.request_count(), 3);
+    assert_eq!(provider.request_count(), 2);
     assert_eq!(provider.request_at(0).max_tokens, 8192);
-    assert_eq!(provider.request_at(1).max_tokens, 65536);
-    assert_eq!(provider.request_at(2).max_tokens, 65536);
-
-    // 第 2 次请求仅升级预算、消息序列不变（空正文助手不入请求）。
     let second = provider.request_at(1);
+    assert_eq!(second.max_tokens, 8192);
     let second: Vec<&str> = second
         .messages
         .iter()
         .map(|message| message.content.as_str())
         .collect();
-    assert_eq!(second, vec!["hi"]);
-    // 第 3 次请求追加续写提示（逐字为旧 MAX_TOKENS_RECOVERY_MESSAGE）。
-    let third: Vec<String> = provider
-        .request_at(2)
-        .messages
-        .iter()
-        .map(|message| message.content.clone())
-        .collect();
-    assert_eq!(
-        third,
-        vec!["hi".to_owned(), MAX_TOKENS_RECOVERY_MESSAGE.to_owned()]
-    );
+    assert_eq!(second, vec!["hi", MAX_TOKENS_RECOVERY_MESSAGE]);
 
     // 落库形状：空正文助手不含 text 块（旧 flushTextBlock 从不产出空块）。
     let mut page = db
@@ -4761,7 +5825,7 @@ async fn max_tokens_truncation_escalates_then_injects_recovery_message() {
             .and_then(serde_json::Value::as_str)
             != Some("task_boundary")
     });
-    assert_eq!(page.messages.len(), 5);
+    assert_eq!(page.messages.len(), 4);
     assert_eq!(
         page.messages[1].content,
         vec![StoredBlock::Thinking {
@@ -4769,16 +5833,15 @@ async fn max_tokens_truncation_escalates_then_injects_recovery_message() {
         }]
     );
     assert_eq!(page.messages[1].stop_reason.as_deref(), Some("max_tokens"));
-    assert!(page.messages[2].content.is_empty());
-    assert_eq!(page.messages[3].role, MessageRole::User);
+    assert_eq!(page.messages[2].role, MessageRole::User);
     assert_eq!(
-        page.messages[3].content,
+        page.messages[2].content,
         vec![StoredBlock::Text {
             text: MAX_TOKENS_RECOVERY_MESSAGE.to_owned()
         }]
     );
     assert_eq!(
-        page.messages[4].content,
+        page.messages[3].content,
         vec![StoredBlock::Text {
             text: "final".into()
         }]
@@ -4788,12 +5851,11 @@ async fn max_tokens_truncation_escalates_then_injects_recovery_message() {
     let complete = sink.json_at(sink.kinds().len() - 2);
     assert_eq!(complete["type"], "message_complete");
     assert_eq!(complete["stopReason"], "end_turn");
-    assert_eq!(complete["usage"]["inputTokens"], 8);
-    assert_eq!(complete["usage"]["outputTokens"], 8192 + 65536 + 3);
+    assert_eq!(complete["usage"]["inputTokens"], 7);
+    assert_eq!(complete["usage"]["outputTokens"], 8192 + 3);
 }
 
-/// 恢复次数上限（旧 `QueryConfig.MAX_OUTPUT_TOKENS_RECOVERY_LIMIT` = 3）：
-/// 升级 1 次 + 注入 3 次后仍截断 → 以原 stopReason 终止，不再无限重试。
+/// 已达模型上限时最多续写 3 次，耗尽后保留原 stopReason。
 #[tokio::test]
 async fn max_tokens_recovery_stops_at_limit() {
     let truncated = || {
@@ -4803,20 +5865,13 @@ async fn max_tokens_recovery_stops_at_limit() {
         }])
     };
     let (engine, provider, sink, db, sid) = setup_with_model(
-        vec![
-            truncated(),
-            truncated(),
-            truncated(),
-            truncated(),
-            truncated(),
-        ],
+        vec![truncated(), truncated(), truncated(), truncated()],
         "moonshot-v1-128k",
     )
     .await;
     run(&engine, &sid, "hi").await;
 
-    // 1 次升级 + 3 次注入 = 5 次 provider 调用后终止。
-    assert_eq!(provider.request_count(), 5);
+    assert_eq!(provider.request_count(), 4);
     let complete = sink.json_at(sink.kinds().len() - 2);
     assert_eq!(complete["stopReason"], "max_tokens");
 
@@ -4846,6 +5901,90 @@ async fn max_tokens_recovery_stops_at_limit() {
         })
         .count();
     assert_eq!(recovery_count, 3);
+}
+
+#[tokio::test]
+async fn resumed_provider_history_keeps_steering_out_of_parallel_tool_results() {
+    let (engine, provider, _, db, sid) = setup(vec![events(vec![
+        ProviderEvent::TextDelta { text: "ok".into() },
+        ProviderEvent::Finish {
+            finish_reason: FinishReason::EndTurn,
+            usage: Some(usage(1, 1)),
+        },
+    ])])
+    .await;
+    let user = |content, meta| NewMessage {
+        role: MessageRole::User,
+        content,
+        meta,
+        stop_reason: None,
+        input_tokens: 0,
+        output_tokens: 0,
+    };
+    let call = |id: &str| StoredBlock::ToolUse {
+        id: id.into(),
+        name: "Read".into(),
+        input: json!({}),
+    };
+    let result = |id: &str, content: &str| {
+        user(
+            vec![StoredBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: content.into(),
+                is_error: false,
+                metadata: None,
+            }],
+            None,
+        )
+    };
+    for message in [
+        user(
+            vec![StoredBlock::Text {
+                text: "start".into(),
+            }],
+            None,
+        ),
+        NewMessage::assistant(vec![call("a"), call("b")], Some("tool_use".into()), None),
+        result("b", "second"),
+        user(
+            vec![StoredBlock::Text {
+                text: "correction".into(),
+            }],
+            Some(json!({"steering":true})),
+        ),
+        result("a", "first"),
+        NewMessage::assistant(vec![call("a")], Some("tool_use".into()), None),
+        result("a", "reused"),
+    ] {
+        db.append_message(&sid, message).await.unwrap();
+    }
+    let before = db.get_session(&sid).await.unwrap().unwrap().messages;
+    run(&engine, &sid, "continue").await;
+    let sent = provider.request_at(0);
+    let roles: Vec<_> = sent
+        .messages
+        .iter()
+        .map(|m| (m.role, m.content.as_str()))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            (Role::User, "start"),
+            (Role::Assistant, ""),
+            (Role::Tool, "first"),
+            (Role::Tool, "second"),
+            (Role::User, "correction"),
+            (Role::Assistant, ""),
+            (Role::Tool, "reused"),
+            (Role::User, "continue"),
+        ]
+    );
+    assert_eq!(
+        sent.messages[4].metadata.as_ref().unwrap()["sourceMessageId"],
+        before[3].id
+    );
+    let after = db.get_session(&sid).await.unwrap().unwrap().messages;
+    assert_eq!(&after[..before.len()], before.as_slice());
 }
 
 /// 已被毒化的历史会话可恢复（对照旧 `MessageNormalizer` Phase 3 /
@@ -4943,6 +6082,7 @@ async fn commit_run_writes_back_session_usage_totals() {
                     output_tokens: 2_000,
                     cache_read_input_tokens: 4_000,
                     cache_creation_input_tokens: 7,
+                    ..Usage::default()
                 }),
             }]),
             events(vec![ProviderEvent::Finish {
@@ -5011,15 +6151,34 @@ async fn commit_run_writes_back_session_usage_totals() {
     );
 }
 
-/// 413 上下文超限三阶段恢复（2.x `ContextCascade` 接入）：首轮流内返回 413 →
-/// 引擎经 `ContextRecovery`（Phase1 CollapseDrain）以更小上下文重试当前轮 →
-/// 次轮正常完成。对照旧 `QueryEngine` 413 分支「恢复成功后 continue 主循环」。
-///
-/// 关键断言：发生了**恰好一次**恢复重试（两次 `chat_stream`），第二次上下文
-/// 更小，且未走失败序列（无 `error`，最终 `session_list_updated`）。
 #[tokio::test]
 async fn context_limit_413_recovers_and_retries() {
-    // 预置足量历史（≥ MIN_MESSAGES_FOR_COMPACT，含较大正文），使 413 恢复的
+    assert_context_recovery(413, "prompt is too long: 300000 tokens > 200000 maximum").await;
+}
+
+// The source logs also pair HTTP 400 with collapse_drain. Use a synthetic
+// explicit context error here, without treating arbitrary 400s as retryable.
+#[tokio::test]
+async fn context_limit_400_recovers_and_retries() {
+    assert_context_recovery(400, "maximum context length exceeded: too many tokens").await;
+}
+
+async fn assert_context_recovery(status: u16, message: &str) {
+    fn originals(request: &ChatRequest) -> Vec<&zk_llm::ChatMessage> {
+        request
+            .messages
+            .iter()
+            .filter(|m| {
+                m.role == zk_llm::Role::User
+                    && !m
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|meta| meta["machineHistory"] == true)
+            })
+            .collect()
+    }
+
+    // 预置足量历史（≥ MIN_MESSAGES_FOR_COMPACT，含较大正文），使上下文恢复的
     // 压缩能真正减 token（否则 compact 返回 NoTokenSavings → 恢复耗尽）。
     let root = std::env::temp_dir().join(format!("zk-reactive-hook-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(root.join(".zk")).unwrap();
@@ -5042,7 +6201,7 @@ async fn context_limit_413_recovers_and_retries() {
                 meta: None,
                 role,
                 content: vec![StoredBlock::Text {
-                    text: format!("历史消息 {i} 内容 ").repeat(80),
+                    text: format!("历史消息 {i} 内容 ").repeat(if i % 2 == 0 { 30 } else { 160 }),
                 }],
                 stop_reason: None,
                 input_tokens: 0,
@@ -5055,11 +6214,7 @@ async fn context_limit_413_recovers_and_retries() {
 
     let provider = Arc::new(MockProvider::new(vec![
         events(vec![ProviderEvent::Error {
-            error: ProviderError::http(
-                413,
-                "prompt is too long: 300000 tokens > 200000 maximum".into(),
-                None,
-            ),
+            error: ProviderError::http(status, message.into(), None),
         }]),
         events(vec![ProviderEvent::Finish {
             finish_reason: FinishReason::EndTurn,
@@ -5076,10 +6231,13 @@ async fn context_limit_413_recovers_and_retries() {
         .with_hooks(Arc::new(approved_hooks(&root))),
     );
 
-    run(&engine, &sid, "触发 413").await;
+    run(&engine, &sid, "触发上下文恢复").await;
 
-    // 恢复重试：无恢复时 413 → 直接失败仅一次调用；恢复成功 → 两次调用。
-    assert_eq!(provider.request_count(), 2, "413 应触发恰好一次恢复重试");
+    assert_eq!(
+        provider.request_count(),
+        2,
+        "{status} 应触发恰好一次恢复重试"
+    );
     let first = provider.request_at(0);
     let second = provider.request_at(1);
     assert!(
@@ -5089,6 +6247,10 @@ async fn context_limit_413_recovers_and_retries() {
         second.messages.len()
     );
 
+    let sent = zk_engine::context::quality::history_tokens(&first.messages, &first.model);
+    let retried = zk_engine::context::quality::history_tokens(&second.messages, &second.model);
+    assert!(retried <= sent / 2, "sent={sent} retry={retried}");
+    assert_eq!(originals(&first), originals(&second));
     // 未走失败序列；Phase1 CollapseDrain 是内部恢复步骤，不投影可见压缩事件。
     let kinds = sink.kinds();
     assert!(
@@ -5723,7 +6885,16 @@ impl Tool for RecordedFixtureVerifier {
 #[allow(clippy::too_many_lines)]
 async fn recorded_verifier_root_and_child_recover_real_sqlite_failures_without_reexecution() {
     for child in [false, true] {
-        for fault in ["evidence", "completion", "none", "untrusted"] {
+        for (fault, verdict) in [
+            ("evidence", "passed"),
+            ("completion", "passed"),
+            ("none", "passed"),
+            ("untrusted", "passed"),
+            ("evidence", "failed"),
+            ("completion", "failed"),
+            ("none", "failed"),
+            ("untrusted", "failed"),
+        ] {
             let db = Db::open_in_memory().unwrap();
             let sid = db
                 .create_session("qwen3.8-max-0902", "/tmp")
@@ -5745,7 +6916,7 @@ async fn recorded_verifier_root_and_child_recover_real_sqlite_failures_without_r
                     },
                     ProviderEvent::ToolInputDelta {
                         id: "recorded-verify".into(),
-                        delta: json!({"outcome":"passed"}).to_string(),
+                        delta: json!({"outcome": verdict}).to_string(),
                     },
                     ProviderEvent::Finish {
                         finish_reason: FinishReason::ToolUse,
@@ -5853,11 +7024,12 @@ async fn recorded_verifier_root_and_child_recover_real_sqlite_failures_without_r
             assert_eq!(
                 actions.load(std::sync::atomic::Ordering::SeqCst),
                 1,
-                "child={child}, fault={fault}"
+                "child={child}, fault={fault}, verdict={verdict}"
             );
             let invocation:String = db.with_conn_blocking(|conn|Ok(conn.query_row("SELECT invocation_id FROM tool_invocations WHERE tool_use_id='recorded-verify'",[],|r|r.get(0))?)).unwrap();
             let before = db.list_messages(&session, None, 50).await.unwrap().unwrap();
             if fault == "untrusted" {
+                assert_verifier_attention(&sink, &session, None);
                 assert!(
                     !zk_engine::complete_recorded_verify_journey_evidence(&db, &invocation)
                         .await
@@ -5900,6 +7072,24 @@ async fn recorded_verifier_root_and_child_recover_real_sqlite_failures_without_r
             assert_eq!(actions.load(std::sync::atomic::Ordering::SeqCst), 1);
             let evidence = db.find_evidence_by_session(&session).await.unwrap();
             assert_eq!(evidence.len(), 1);
+            let alerted = !child && fault == "none" && verdict == "failed";
+            assert_verifier_attention(
+                &sink,
+                &session,
+                alerted.then_some(evidence[0].bundle_id.as_str()),
+            );
+            if child {
+                assert!(
+                    db.failed_journey_attention(
+                        &session,
+                        evidence[0].run_id.as_deref().unwrap(),
+                        &invocation
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+                );
+            }
             assert_eq!(evidence[0].agent_id, None);
             assert_eq!(
                 evidence[0].producer_invocation_id.as_deref(),
@@ -5918,4 +7108,297 @@ async fn recorded_verifier_root_and_child_recover_real_sqlite_failures_without_r
             );
         }
     }
+}
+
+fn scripted_tool_batch(
+    calls: &[(&str, serde_json::Value)],
+) -> Vec<Result<BoxStream<'static, ProviderEvent>, ProviderError>> {
+    let mut batch = Vec::new();
+    for (index, (name, input)) in calls.iter().enumerate() {
+        let id = format!("op-{index}");
+        batch.push(ProviderEvent::ToolUseStart {
+            id: id.clone(),
+            name: (*name).into(),
+        });
+        batch.push(ProviderEvent::ToolInputDelta {
+            id,
+            delta: input.to_string(),
+        });
+    }
+    batch.push(ProviderEvent::Finish {
+        finish_reason: FinishReason::ToolUse,
+        usage: Some(usage(3, 2)),
+    });
+    vec![
+        events(batch),
+        events(vec![ProviderEvent::Finish {
+            finish_reason: FinishReason::EndTurn,
+            usage: Some(usage(5, 4)),
+        }]),
+    ]
+}
+
+#[derive(Default)]
+struct CoordinatedRead(tokio::sync::Notify);
+
+impl Tool for CoordinatedRead {
+    fn name(&self) -> &'static str {
+        "CoordinatedRead"
+    }
+
+    fn description(&self) -> &'static str {
+        "Hold the first observation until the second receipt is durable"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type":"object","properties":{"index":{"type":"integer"}}})
+    }
+
+    fn is_read_only(&self, _: &serde_json::Value) -> bool {
+        true
+    }
+
+    fn batch_mode(&self, _: &serde_json::Value) -> zk_tools::BatchMode {
+        zk_tools::BatchMode::Independent
+    }
+
+    fn execute(&self, input: serde_json::Value, _: ToolContext) -> BoxFuture<'_, ToolOutput> {
+        Box::pin(async move {
+            if input["index"] == 0 {
+                self.0.notified().await;
+            }
+            ToolOutput::ok(format!("observed {}", input["index"]))
+        })
+    }
+}
+
+#[tokio::test]
+async fn parallel_receipts_stream_immediately_but_replay_matches_the_live_request() {
+    let tool = Arc::new(CoordinatedRead::default());
+    let mut registry = ToolRegistry::new();
+    registry.register(tool.clone());
+    let calls: Vec<_> = (0..20)
+        .map(|index| (tool.name(), json!({"index":index})))
+        .collect();
+    let (engine, provider, _, db, sid) =
+        setup_with_tools(scripted_tool_batch(&calls), registry).await;
+    let release = async {
+        loop {
+            let records = db.get_session(&sid).await.unwrap().unwrap().messages;
+            if records.iter().flat_map(|r| &r.content).any(|b| {
+                matches!(b, StoredBlock::ToolResult { tool_use_id, .. } if tool_use_id == "op-1")
+            }) {
+                tool.0.notify_one();
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run(&engine, &sid, "read in parallel"), release);
+    })
+    .await
+    .expect("second read must commit while the first is running");
+
+    let records = db.get_session(&sid).await.unwrap().unwrap().messages;
+    let replay = zk_engine::engine::history_to_chat_messages(&records);
+    let live = provider.request_at(1);
+    let results = |messages: &[zk_llm::ChatMessage]| {
+        messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| (m.tool_call_id.clone().unwrap(), m.content.clone()))
+            .collect::<Vec<_>>()
+    };
+    let expected: Vec<_> = (0..20)
+        .map(|i| (format!("op-{i}"), format!("observed {i}")))
+        .collect();
+    assert_eq!(results(&live.messages), expected);
+    assert_eq!(results(&replay), expected);
+}
+
+#[tokio::test]
+async fn batch_order_shell_failure_does_not_start_queued_writes() {
+    let marker = std::env::temp_dir().join(format!("zk-order-{}", uuid::Uuid::new_v4()));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(zk_tools::BashTool));
+    registry.register(Arc::new(zk_tools::ReadFileTool));
+    let (engine, provider, sink, db, sid) = setup_with_tools(
+        scripted_tool_batch(&[
+            ("Bash", json!({"command":"false"})),
+            (
+                "Bash",
+                json!({"command":format!("printf unexpected > '{}'", marker.display())}),
+            ),
+            ("Read", json!({"file_path": marker})),
+        ]),
+        registry,
+    )
+    .await;
+    run(&engine, &sid, "test failure").await;
+    assert!(!marker.exists(), "a queued write ran after command failure");
+    let skipped: i64 = db
+        .with_conn_blocking(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM tool_invocations WHERE tool_use_id IN ('op-1','op-2')
+             AND status='cancelled' AND error_code='TOOL_NOT_STARTED' AND started_at IS NULL
+             AND cleanup_status='notRequired' AND terminal_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(skipped, 2);
+    let receipts: Vec<_> = sink
+        .pushed
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, msg)| match msg {
+            ServerMessage::ToolResult {
+                tool_use_id,
+                result,
+            } if tool_use_id != "op-0" => Some(result.metadata.clone().unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    for metadata in &receipts {
+        assert_eq!(metadata["executionStatus"], "cancelled");
+        assert_eq!(metadata["structuredResult"]["effectState"], "NOT_STARTED");
+    }
+    let page = db.list_messages(&sid, None, 30).await.unwrap().unwrap();
+    let restored: Vec<_> = page
+        .messages
+        .into_iter()
+        .flat_map(|record| record.content)
+        .filter_map(|block| match block {
+            StoredBlock::ToolResult {
+                tool_use_id,
+                metadata,
+                ..
+            } if tool_use_id != "op-0" => zk_db::convert::public_tool_result_metadata(metadata),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored, receipts);
+    let next = provider.request_at(1);
+    assert_eq!(
+        next.messages
+            .iter()
+            .filter(|m| m.content.contains("TOOL_NOT_STARTED"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn batch_order_shell_observes_the_previous_write() {
+    let marker = std::env::temp_dir().join(format!("zk-order-{}", uuid::Uuid::new_v4()));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(zk_tools::BashTool));
+    let (engine, _, _, _, sid) = setup_with_tools(
+        scripted_tool_batch(&[
+            (
+                "Bash",
+                json!({"command":format!("sleep 0.2 && printf first > '{}'", marker.display())}),
+            ),
+            (
+                "Bash",
+                json!({"command":format!("printf second >> '{}'", marker.display())}),
+            ),
+        ]),
+        registry,
+    )
+    .await;
+    run(&engine, &sid, "test order").await;
+    let written = std::fs::read_to_string(&marker).unwrap();
+    std::fs::remove_file(marker).unwrap();
+    assert_eq!(written, "firstsecond");
+}
+
+#[tokio::test]
+async fn batch_order_validation_does_not_discard_contiguous_reads_and_edit() {
+    // Keep the edited file in setup_with_tools' workspace even on macOS.
+    let path = std::path::Path::new("/tmp").join(format!("zk-order-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&path, "one\r\ntwo\r\n").unwrap();
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(zk_tools::BashTool));
+    registry.register(Arc::new(zk_tools::ReadFileTool));
+    registry.register(Arc::new(zk_tools::EditFileTool::default()));
+    let (engine, provider, sink, _, sid) = setup_with_tools(
+        scripted_tool_batch(&[
+            ("Bash", json!({})),
+            ("Read", json!({"file_path":path,"limit":1})),
+            ("Read", json!({"file_path":path,"offset":2})),
+            (
+                "Edit",
+                json!({"file_path":path,"old_string":"two","new_string":"updated"}),
+            ),
+            ("Read", json!({"file_path":path})),
+        ]),
+        registry,
+    )
+    .await;
+    run(&engine, &sid, "test edit").await;
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(bytes, b"one\r\nupdated\r\n");
+    assert_eq!(provider.request_count(), 2, "{:?}", sink.kinds());
+    let next = provider.request_at(1);
+    let receipts: Vec<_> = next
+        .messages
+        .iter()
+        .filter(|m| m.role == zk_llm::Role::Tool)
+        .collect();
+    assert_eq!(receipts.len(), 5);
+    assert!(receipts[0].content.contains("MISSING_PARAMETER"));
+    assert!(receipts[4].content.contains("updated"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_does_not_follow_rebound_parent_or_file_links_after_admission() {
+    use std::os::unix::fs::symlink;
+    let root = std::path::Path::new("/tmp").join(format!("zk-link-{}", uuid::Uuid::new_v4()));
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    symlink(&other, root.join("parent")).unwrap();
+    symlink(other.join("target.txt"), root.join("file")).unwrap();
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(WriteFileTool::new()));
+    let (engine, provider, _, db, sid) = setup_with_tools(
+        scripted_tool_batch(&[
+            (
+                "Write",
+                json!({"file_path":root.join("parent/new.txt"),"content":"x"}),
+            ),
+            (
+                "Write",
+                json!({"file_path":root.join("file"),"content":"x"}),
+            ),
+        ]),
+        registry,
+    )
+    .await;
+    run(&engine, &sid, "test write scope").await;
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+    let messages = provider.request_at(1).messages;
+    let outcomes: Vec<_> = messages
+        .iter()
+        .filter_map(zk_llm::ChatMessage::tool_result_is_error)
+        .collect();
+    assert_eq!(outcomes, [true, true]);
+    let run = db
+        .find_latest_root_run_by_session(&sid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.find_artifact_manifest_by_run(&run.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

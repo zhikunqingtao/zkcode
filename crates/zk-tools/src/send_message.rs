@@ -198,6 +198,7 @@ mod tests {
     async fn validates_context_and_routes_complete_identity() {
         let backend = std::sync::Arc::new(RecordingBackend::default());
         let tool = SendMessageTool::new(backend.clone());
+        assert_eq!(tool.batch_mode(&json!({})), crate::BatchMode::Serial);
         let output = tool
             .execute(
                 json!({"taskId": TEST_TASK_ID, "message": "continue"}),

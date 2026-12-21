@@ -71,8 +71,12 @@ use crate::api::{
         tool::toggle_tool,
         doctor::doctor,
         run::list_runs,
+        run::session_usage,
+        run::usage_summary,
+        run::admin_usage_summary,
         run::get_run,
         run::get_events,
+        file::reference_capability,
         file::pick_local_file,
         file::search_files,
         file::preview,
@@ -138,7 +142,7 @@ pub(crate) async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
 mod tests {
     use super::*;
 
-    /// 聚合文档含全部 63 条业务路径（逐路径互锁在集成测试，
+    /// 聚合文档包含业务路径（逐路径互锁在集成测试，
     /// 此处锁 paths 非空与关键八域在位）。
     #[test]
     fn api_doc_aggregates_paths() {
@@ -179,6 +183,10 @@ mod tests {
         assert!(paths.contains_key("/api/tts/synthesize"));
         assert!(paths.contains_key("/api/sessions/{id}/hooks"));
         assert!(paths.contains_key("/api/sessions/{sessionId}/history/rewind/preview"));
-        assert_eq!(paths.len(), 87);
+        assert!(paths.contains_key("/api/runs/session/{sessionId}/usage"));
+        assert!(paths.contains_key("/api/usage/summary"));
+        assert!(paths.contains_key("/api/admin/usage/summary"));
+        assert!(paths["/api/files/reference-capability"].get.is_some());
+        assert_eq!(paths.len(), 91);
     }
 }

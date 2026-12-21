@@ -8,7 +8,7 @@ test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true
 test('real backend mobile: navigation keeps each draft and the current input controls', async ({ page, request }) => {
   const ids: string[] = [];
   for (let index = 0; index < 2; index++) {
-    const response = await request.post('/api/sessions', { data: { model: 'qwen3.8-max-0902' } });
+    const response = await request.post('/api/sessions', { data: { model: 'dashscope/qwen4-max' } });
     expect(response.status()).toBe(201);
     ids.push((await response.json()).sessionId);
   }
@@ -25,6 +25,15 @@ test('real backend mobile: navigation keeps each draft and the current input con
   await input.fill('mobile draft B');
   await page.getByRole('button', { name: '打开会话列表', exact: true }).tap();
   await page.locator(`[title^="${ids[0]} ·"]`).tap();
+  await expect(input).toHaveValue('mobile draft A');
+  await page.getByRole('button', { name: '打开会话列表', exact: true }).tap();
+  await page.getByRole('button', { name: '按任务状态查找' }).tap();
+  const finder = page.getByRole('dialog', { name: '按任务状态查找' });
+  await finder.getByRole('button').filter({ hasText: ids[1].slice(0, 8) }).tap();
+  await expect(input).toHaveValue('mobile draft B');
+  await page.getByRole('button', { name: '打开会话列表', exact: true }).tap();
+  await page.getByRole('button', { name: '按任务状态查找' }).tap();
+  await finder.getByRole('button').filter({ hasText: ids[0].slice(0, 8) }).tap();
   await expect(input).toHaveValue('mobile draft A');
   await page.getByRole('button', { name: '命令', exact: true }).tap();
   await expect(input).toHaveValue('/');

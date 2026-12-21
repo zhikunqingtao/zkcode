@@ -215,3 +215,143 @@ pub(crate) async fn cancel_run(
     }))
     .into_response())
 }
+
+/// Conversation usage, including tasks spawned by the session. Read the ledger
+/// directly so even an ephemeral session never needs to load its transcript.
+#[utoipa::path(
+    get, path = "/api/runs/session/{sessionId}/usage", tag = "runs",
+    params(("sessionId" = String, Path), ("X-Session-Id" = String, Header)),
+    responses(
+        (status = 200, description = "Recorded turn and session tokens, CNY, context and streaming speed"),
+        (status = 400, description = "Missing X-Session-Id"),
+        (status = 403, description = "Session unavailable")
+    )
+)]
+pub(crate) async fn session_usage(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let asserted = require_session_header(&headers)?;
+    if asserted != session_id {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    let Some(usage) = state.db.session_usage(&session_id).await? else {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    };
+    Ok(([("cache-control", "private, no-store")], Json(usage)).into_response())
+}
+
+fn date_parameter(value: Option<&String>, fallback: i64) -> Result<i64, ApiError> {
+    use zk_db::time::{format_rfc3339_micros, parse_rfc3339_millis};
+    let Some(value) = value.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(fallback);
+    };
+    // An exact round-trip also rejects rollover dates (e.g. February 30).
+    parse_rfc3339_millis(&format!("{value}T00:00:00Z"))
+        .filter(|&ms| value.len() == 10 && &format_rfc3339_micros(ms)[..10] == value)
+        .ok_or_else(|| ApiError::validation("Expected a valid UTC date (YYYY-MM-DD)"))
+}
+
+/// Session-only attribution. No global model inventory, route, file names,
+/// prompts, or provider diagnostics are available through this endpoint.
+#[utoipa::path(
+    get, path = "/api/usage/summary", tag = "runs",
+    params(("X-Session-Id" = String, Header),
+           ("from" = Option<String>, Query, description = "Start UTC date (inclusive)"),
+           ("to" = Option<String>, Query, description = "End UTC date (inclusive)"),
+           ("groupBy" = Option<String>, Query, description = "model or agent_type")),
+    responses(
+        (status = 200, description = "Session usage grouped by model or agent type. Costs in CNY are lower bounds when unpricedRuns is positive."),
+        (status = 400, description = "Missing header, invalid date range or grouping"),
+        (status = 403, description = "Session unavailable")
+    )
+)]
+pub(crate) async fn usage_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let session = require_session_header(&headers)?;
+    if query.get("sessionId").is_some_and(|id| *id != session) {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    usage_report(&state, &query, Some(&session)).await
+}
+
+/// Deliberately separate from the session route. No session identifier, path,
+/// provider endpoint or message is returned, even with admin credentials.
+#[utoipa::path(
+    get, path = "/api/admin/usage/summary", tag = "admin",
+    params(("from" = Option<String>, Query, description = "Start UTC date (inclusive)"),
+           ("to" = Option<String>, Query, description = "End UTC date (inclusive)"),
+           ("groupBy" = Option<String>, Query, description = "model or agent_type")),
+    responses(
+        (status = 200, description = "Persistent sessions only, grouped by model or agent type"),
+        (status = 400, description = "Invalid dates, grouping or session selector"),
+        (status = 403, description = "Admin access required")
+    )
+)]
+pub(crate) async fn admin_usage_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    if !super::admin::authenticated(&state, &headers) {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    if headers.contains_key("x-session-id") || query.contains_key("sessionId") {
+        return Err(ApiError::validation(
+            "Use the session usage endpoint for a single session",
+        ));
+    }
+    usage_report(&state, &query, None).await
+}
+
+async fn usage_report(
+    state: &AppState,
+    query: &HashMap<String, String>,
+    session: Option<&str>,
+) -> Result<Response, ApiError> {
+    use zk_db::time::{format_rfc3339_micros, now_millis};
+    use zk_db::usage::GroupBy;
+
+    let to = date_parameter(query.get("to"), now_millis())?;
+    let from = date_parameter(query.get("from"), to - 29 * 86_400_000)?;
+    if from > to {
+        return Err(ApiError::validation("from must not be after to"));
+    }
+    let (key, grouping) = match query
+        .get("groupBy")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("model" | "") => ("model", GroupBy::Model),
+        Some("agent_type") => ("agent_type", GroupBy::AgentType),
+        _ => return Err(ApiError::validation("Expected model or agent_type")),
+    };
+    let from = format_rfc3339_micros(from)[..10].to_owned();
+    let to = format_rfc3339_micros(to)[..10].to_owned();
+    let groups = if let Some(id) = session {
+        let Some(rows) = state
+            .db
+            .usage_groups(id, from.clone(), to.clone(), grouping)
+            .await?
+        else {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        };
+        rows
+    } else {
+        state
+            .db
+            .admin_usage_groups(from.clone(), to.clone(), grouping)
+            .await?
+    };
+    Ok((
+        [("cache-control", "private, no-store")],
+        Json(serde_json::json!({
+            "from": from, "to": to, "groupBy": key, "currency": "CNY", "groups": groups,
+        })),
+    )
+        .into_response())
+}

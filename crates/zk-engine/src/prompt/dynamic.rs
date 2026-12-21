@@ -26,7 +26,7 @@
 //! |---|------|--------|----------|--------------|----------|
 //! | 0 | `skill_discovery` | L717-728 / L764 | `SKILL_DISCOVERY` flag 且启用 `DiscoverSkills` 工具 | `Global` | 已实现（Step 1-4） |
 //! | 1 | `session_guidance` | L177-178, L965-992 | 按启用工具集拼装（`shell` 项无条件） | `Session` | 已实现 |
-//! | 2 | `memory` | L179-180, L1102-1107 | `SQLite` 中存在当前 project scope 记录 | `Session` | 已实现（SQLite 权威 + 请求级预算） |
+//! | 2 | `memory` | L179-180, L1102-1107 | 当前项目记忆或显式启用的个人偏好 | `Session` | 已实现（SQLite 权威 + 请求级预算） |
 //! | 3 | `env_info` | L181-182 | —— | `Session` | 静态组装已承接（Step 1-1） |
 //! | 4 | `language` | L183-184, L1058-1075 | locale 非空且非 `en` | `Session` | 已实现 |
 //! | 5 | `output_style` | L185-186, L1109-1111 | 旧恒返回 `null` | `Global` | 已实现（忠实还原为恒 `None`） |
@@ -53,13 +53,8 @@
 //! - **生产工具名优先**：`session_guidance` 使用当前 V4 目录中的 `Agent`、
 //!   `Glob`、`Grep`、`Skill` 与字段 `subagentType`，不再复述旧 Java 名称；
 //!   这避免生成模型调用生产 schema 中不存在的工具或字段。
-//! - **`project_context` 数据源替换**：旧仓该段取 `ProjectContextService`（git 快
-//!   照：`projectType` / `gitRoot` / `branch` / 近期提交 / 文件树，旧
-//!   `ProjectContextService.formatProjectContext` L128-160）。Rust 侧 git 快照子系
-//!   统尚未就绪，按 leader 裁定改由 [`ProjectPromptLoader`] 的六层 `PROJECT.md`
-//!   合并文本供源；**保留旧仓 `<project_context>…</project_context>` 包裹格式**
-//!   （旧 L132/L158），仅替换内部数据来源。无 `PROJECT.md` 时返回 `None`（对齐旧
-//!   `snapshot == null` 时返回空串、被 `filter` 剔除）。
+//! - **`project_context`** 合并项目上下文与 [`ProjectPromptLoader`] 的六层
+//!   `PROJECT.md` 规则。自动摘要仅含固定工作区标记，避免外发 Git 历史和任意路径。
 //! - **`skill_discovery` 归属**：旧仓 `SKILL_DISCOVERY_GUIDANCE` 是
 //!   `getUsingToolsSection`（静态段）内的条件追加片段（旧 L764-766），非动态段列
 //!   表成员。Step 1-1 已把 `USING_TOOLS_BASE` 无条件段落地并留痕「条件追加片段本
@@ -224,19 +219,19 @@ const SESSION_ITEM_ASK: &str =
     r"如果你不理解用户为什么拒绝了一个工具调用，使用 AskUserQuestion 工具询问他们。";
 
 /// `session_guidance` 项——shell 命令（旧 L972-974，无条件）。
-const SESSION_ITEM_SHELL: &str = r"如果你需要用户自己运行一个 shell 命令（例如交互式登录如 `gcloud auth login`），建议他们在提示符中输入 `! <command>`。";
+const SESSION_ITEM_SHELL: &str = r"需要用户交互登录时，请用户在对应应用或终端完成，仅确认授权结果，不要求提供密码、验证码或令牌。";
 
 /// `session_guidance` 项——子代理价值（门控生产工具 `Agent`）。
 const SESSION_ITEM_AGENT_SUBAGENT: &str = r"当任务与代理描述匹配时，使用 Agent 和专业代理。子代理对于并行化独立查询或保护主上下文窗口免受过多结果影响很有价值，但不应过度使用。";
 
 /// `session_guidance` 项——搜索工具选型（门控生产工具 `Agent`）。
-const SESSION_ITEM_AGENT_SEARCH: &str = r"对于简单、直接的代码库搜索，直接使用 Glob 或 Grep。对于更广泛的代码库探索和深度研究，使用 Agent，并设置 subagentType=explore。";
+const SESSION_ITEM_AGENT_SEARCH: &str = r"简单搜索用当前可用的查找工具。广泛代码库探索可设置 subagentType=explore，默认隔离级别 readOnly。依赖子任务结果时用 waitMode=terminal，后台提交后须核实终态和实际产物。";
 
 /// `session_guidance` 项——技能简写（门控生产工具 `Skill`）。
 const SESSION_ITEM_SKILL_TOOL: &str = r"/<skill-name>（例如 /commit）是用户调用技能的简写。使用 Skill 执行它们。重要：只对其用户可调用技能部分中列出的技能使用 Skill。";
 
-/// `token_budget` 段正文（旧 `getTokenBudgetSection`，L1140-1144）。
-const TOKEN_BUDGET_SECTION: &str = r#"当用户指定 token 目标时（例如 "+500k"、"花费 2M tokens"、"使用 1B tokens"），你的输出 token 数将在每个回合显示。继续工作直到接近目标——规划你的工作以充分利用它。目标是硬性最低限制，不是建议。如果你提前停止，系统将自动继续你。"#;
+/// The current runtime enforces a ceiling across the entire task tree.
+const TOKEN_BUDGET_SECTION: &str = "任务的 token 预算是消耗上限，包含输入、输出和子任务消耗。优先完成目标和验证，给最终回复预留空间。达到要求后及时交付，不为用完预算而继续调用。";
 
 /// `ant_specific_guidance` 段正文（旧 L204-225 text block 运行期值）。
 const ANT_SPECIFIC_GUIDANCE: &str = r"## 内部用户指导
@@ -380,7 +375,7 @@ impl<'a> DynamicSectionContext<'a> {
 /// 旧 L989 保留（实际不可达）。
 #[must_use]
 pub fn session_guidance_section(enabled_tools: &BTreeSet<String>) -> Option<String> {
-    let mut items: Vec<&str> = Vec::new();
+    let mut items = Vec::new();
     if enabled_tools.contains("AskUserQuestion") {
         items.push(SESSION_ITEM_ASK);
     }
@@ -392,9 +387,7 @@ pub fn session_guidance_section(enabled_tools: &BTreeSet<String>) -> Option<Stri
     if enabled_tools.contains("Skill") {
         items.push(SESSION_ITEM_SKILL_TOOL);
     }
-    if items.is_empty() {
-        return None;
-    }
+    super::engineering::append(&mut items, enabled_tools);
     let body = items
         .iter()
         .map(|item| format!(" - {item}"))
@@ -533,25 +526,23 @@ pub fn memory_section(durable_memory: Option<&str>) -> Option<String> {
 /// `project_context` 段（旧 `projectContextService.formatProjectContext`，L241-243 /
 /// L128-160）。
 ///
-/// 数据源替换为 [`ProjectPromptLoader`] 的六层 `PROJECT.md` 合并文本（说明见模块
-/// 文档），保留旧仓 `<project_context>…</project_context>` 包裹格式。无加载器或无
-/// 合并内容时返回 `None`。
+/// 项目上下文不能取代项目规则。两者同时存在时各保留一次。
 #[must_use]
 pub fn project_context_section(
     durable_context: Option<&str>,
     loader: Option<&ProjectPromptLoader>,
     working_dir: &str,
 ) -> Option<String> {
-    if let Some(content) = durable_context.filter(|content| !content.trim().is_empty()) {
-        return Some(format!("<project_context>\n{content}\n</project_context>"));
-    }
-    let loader = loader?;
     let path = std::path::Path::new(working_dir);
-    let content = loader.load_merged_content(Some(path))?;
-    if content.trim().is_empty() {
-        return None;
-    }
-    Some(format!("<project_context>\n{content}\n</project_context>"))
+    let rules = loader.and_then(|loader| loader.load_merged_content(Some(path)));
+    let context = durable_context.filter(|value| !value.trim().is_empty());
+    let rules = rules.as_deref().filter(|value| !value.trim().is_empty());
+    let merged = match (context, rules) {
+        (Some(a), Some(b)) if a.trim() != b.trim() => format!("{a}\n\n{b}"),
+        (Some(value), _) | (_, Some(value)) => value.to_owned(),
+        _ => return None,
+    };
+    Some(format!("<project_context>\n{merged}\n</project_context>"))
 }
 
 // ==================== 渲染分派 ====================
@@ -613,24 +604,22 @@ mod tests {
 
     #[test]
     fn unchanged_dynamic_text_constants_match_java_runtime_char_counts() {
-        assert_eq!(TOKEN_BUDGET_SECTION.chars().count(), 136);
         assert_eq!(ANT_SPECIFIC_GUIDANCE.chars().count(), 338);
         assert_eq!(NUMERIC_LENGTH_ANCHORS.chars().count(), 119);
         assert_eq!(SKILL_DISCOVERY_GUIDANCE.chars().count(), 239);
         // 未迁移契约的 session_guidance 项仍逐字互锁。
         assert_eq!(SESSION_ITEM_ASK.chars().count(), 47);
-        assert_eq!(SESSION_ITEM_SHELL.chars().count(), 79);
+        assert!(!SESSION_ITEM_SHELL.contains("! <command>"));
         assert!(SESSION_ITEM_AGENT_SUBAGENT.contains("使用 Agent 和专业代理"));
-        assert!(SESSION_ITEM_AGENT_SEARCH.contains("Glob 或 Grep"));
+        assert!(SESSION_ITEM_AGENT_SEARCH.contains("waitMode=terminal"));
         assert!(SESSION_ITEM_AGENT_SEARCH.contains("subagentType=explore"));
         assert!(SESSION_ITEM_SKILL_TOOL.contains("使用 Skill 执行"));
     }
 
     #[test]
     fn dynamic_text_constants_carry_java_verbatim_anchors() {
-        assert!(TOKEN_BUDGET_SECTION.contains("\"+500k\""));
-        assert!(TOKEN_BUDGET_SECTION.contains("接近目标——规划你的工作"));
-        assert!(TOKEN_BUDGET_SECTION.ends_with("系统将自动继续你。"));
+        assert!(TOKEN_BUDGET_SECTION.contains("消耗上限"));
+        assert!(!TOKEN_BUDGET_SECTION.contains("自动继续"));
 
         assert!(ANT_SPECIFIC_GUIDANCE.starts_with("## 内部用户指导\n"));
         assert!(ANT_SPECIFIC_GUIDANCE.contains("报告为失败——绝不说“可能通过”"));
@@ -651,8 +640,10 @@ mod tests {
     fn session_guidance_shell_item_is_unconditional() {
         // 空工具集：仅 shell 项，恒返回 Some（旧 shell 无条件加入）。
         let section = session_guidance_section(&tools(&[])).expect("shell 项无条件");
-        assert_eq!(section.chars().count(), 91);
-        assert!(section.starts_with("# 会话特定指导\n - 如果你需要用户自己运行"));
+        assert_eq!(
+            section,
+            format!("{SESSION_GUIDANCE_HEADER}\n - {SESSION_ITEM_SHELL}")
+        );
         assert!(!section.contains("AskUserQuestion"));
         assert!(!section.contains("subagentType"));
         assert!(!section.contains("/<skill-name>"));
@@ -664,7 +655,7 @@ mod tests {
         let section = session_guidance_section(&all).expect("非空");
         // 段序：ask → shell → agent(子代理) → agent(搜索) → skill。
         let ask = section.find("AskUserQuestion 工具询问").expect("ask");
-        let shell = section.find("gcloud auth login").expect("shell");
+        let shell = section.find(SESSION_ITEM_SHELL).expect("shell");
         let sub = section.find("使用 Agent 和专业代理").expect("subagent");
         let search = section.find("subagentType=explore").expect("search");
         let skill = section.find("/<skill-name>").expect("skill");
@@ -699,6 +690,7 @@ mod tests {
         assert!(!section.contains("subagent_type"));
         assert!(!section.contains("GlobTool"));
         assert!(!section.contains("GrepTool"));
+        assert!(!section.contains("Grep"));
         assert!(!section.contains("SkillTool"));
         assert!(section.contains("/<skill-name>"));
     }
@@ -828,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn durable_project_context_precedes_file_loader() {
+    fn durable_project_context_survives_missing_file() {
         let loader = ProjectPromptLoader::new();
         let section = project_context_section(
             Some("DB-backed coordinator context"),
@@ -946,7 +938,7 @@ mod tests {
         let session = pos("# 会话特定指导");
         let lang = pos("# 语言");
         let urgent = pos("重要：你的上下文正在变大");
-        let budget = pos("当用户指定 token 目标时");
+        let budget = pos(TOKEN_BUDGET_SECTION);
         let ant = pos("## 内部用户指导");
         let numeric = pos("## 数字长度锚点");
         assert!(skill < session);

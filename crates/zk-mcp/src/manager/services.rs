@@ -12,9 +12,34 @@ use super::{ManagerError, McpClientManager};
 use crate::sse::lock;
 use crate::{McpConnectionStatus, McpServerConfig};
 
+// Service-level opt-ins from McpCapabilityRegistryService.DEFAULT_DISABLED_SERVERS.
+// Individual capability preferences stay intact. Unknown services keep their
+// configured behavior instead of falling under a broad market-* filter.
+fn enabled_by_default(name: &str) -> bool {
+    !matches!(
+        name,
+        "github"
+            | "context7"
+            | "alibaba-cloud-ops"
+            | "market-cmgjmcp00075019"
+            | "market-cmgjmcp00074976"
+            | "market-cmgjmcp00074980"
+            | "market-cmgjmcp00075121"
+            | "market-cmgjmcp00074946"
+            | "market-cmgjmcp00074975"
+            | "market-cmgjmcp00075341"
+            | "arxiv_paper"
+            | "market-cmgjmcp00075018"
+            | "market-cmgjmcp00074959"
+            | "market-cmgjmcp00075146"
+            | "market-cmgjmcp00075054"
+            | "market-cmgjmcp00075060"
+    )
+}
+
 /// Host persistence port. A failed save must leave the prior value intact.
 pub trait McpServicePreferenceStore: Send + Sync {
-    /// Load explicit preferences; absence preserves existing connection defaults.
+    /// Load explicit preferences; services without one use the host default.
     fn load(&self) -> BoxFuture<'_, Result<BTreeMap<String, bool>, String>>;
     /// Atomically replace the complete preference map.
     fn save(&self, values: BTreeMap<String, bool>) -> BoxFuture<'_, Result<(), String>>;
@@ -25,7 +50,7 @@ pub(super) struct ServiceState {
     pub store: Option<Arc<dyn McpServicePreferenceStore>>,
     pub loaded: AtomicBool,
     pub mutation: tokio::sync::Mutex<()>,
-    pub directory: Mutex<()>,
+    pub directory: Mutex<BTreeMap<String, super::PublishedDirectory>>,
     pub configs: Mutex<BTreeMap<String, McpServerConfig>>,
     pub registry_configs: Mutex<HashSet<String>>,
     pub cancellations: Mutex<BTreeMap<String, CancellationToken>>,
@@ -62,6 +87,16 @@ pub struct McpServiceView {
     pub status: String,
     /// Currently callable, policy-filtered tools.
     pub tool_count: usize,
+    tools: Vec<ServiceTool>,
+}
+
+/// Management honors the same catalog as the model, without forwarding
+/// remote descriptions, schemas, command arguments or connection settings.
+#[derive(Debug, Clone, Serialize)]
+struct ServiceTool {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
 }
 
 impl McpClientManager {
@@ -95,12 +130,15 @@ impl McpClientManager {
             && self.scope_parent.as_ref().is_none_or(|parent| {
                 parent
                     .upgrade()
-                    .is_some_and(|parent| parent.is_service_enabled(name))
+                    .is_some_and(|parent| !parent.shutdown_done.load(Ordering::Acquire)
+                        && parent.is_service_enabled(name))
             })
+            // A child can restrict its parent further. Do not apply root
+            // defaults a second time after a parent's explicit opt-in.
             && lock(&self.services.preferences)
                 .get(name)
                 .copied()
-                .unwrap_or(true)
+                .unwrap_or_else(|| self.scope_parent.is_some() || enabled_by_default(name))
     }
 
     /// A diagnostic connection obeys the same disable/cancellation gate as a
@@ -149,8 +187,15 @@ impl McpClientManager {
         let mut configs = BTreeMap::new();
         if let Some(registry) = &self.registry {
             for definition in registry.list_all() {
-                let config = self.build_resolved_config_from_registry(&definition);
-                configs.entry(config.name.clone()).or_insert(config);
+                let name = definition.extract_server_key();
+                configs.entry(name.clone()).or_insert_with(|| {
+                    if self.is_service_enabled(&name) {
+                        self.build_resolved_config_from_registry(&definition)
+                    } else {
+                        // Show inactive services without reading their provider keys.
+                        Self::build_config_from_registry_with(&definition, &|_: &str| None)
+                    }
+                });
             }
         }
         for config in self
@@ -171,6 +216,25 @@ impl McpClientManager {
         configs
     }
 
+    // Only host-discovered configuration qualifies for the same trust decision
+    // as startup. A runtime caller claiming the same scope/name is insufficient.
+    fn configured_source(&self, config: &McpServerConfig) -> Option<&'static str> {
+        if self.scope_parent.is_some() {
+            return None;
+        }
+        if let Some(resolved) = self
+            .resolver
+            .resolve_all()
+            .iter()
+            .find(|c| c.name == config.name)
+        {
+            return (resolved == config).then(|| resolved.scope.as_str());
+        }
+        self.static_configs
+            .contains(config)
+            .then_some("APPLICATION_CONFIG")
+    }
+
     /// Includes disabled services, which intentionally have no live connection.
     /// # Errors
     /// A failed preference restore is surfaced instead of showing every service as enabled.
@@ -186,6 +250,27 @@ impl McpClientManager {
                     && connection
                         .as_ref()
                         .is_some_and(|c| c.status() == McpConnectionStatus::Connected);
+                let tools: Vec<_> = connection
+                    .as_ref()
+                    .filter(|_| connected)
+                    .into_iter()
+                    .flat_map(|connection| self.published_tools(connection))
+                    .map(|tool| {
+                        let local = self.registry.as_ref().and_then(|registry| {
+                            registry.find_enabled_by_tool_name(&config.name, &tool.name)
+                        });
+                        ServiceTool {
+                            name: super::build_external_tool_name(
+                                &config.name,
+                                &tool.name,
+                                local.as_ref(),
+                            ),
+                            description: local.and_then(|definition| {
+                                definition.brief_description.or(definition.name)
+                            }),
+                        }
+                    })
+                    .collect();
                 McpServiceView {
                     name: config.name.clone(),
                     transport: config.transport.as_str().to_owned(),
@@ -199,16 +284,8 @@ impl McpClientManager {
                     } else {
                         "disabled".to_owned()
                     },
-                    tool_count: if connected {
-                        connection.map_or(0, |c| {
-                            c.tools()
-                                .iter()
-                                .filter(|tool| self.is_tool_allowed(&config.name, &tool.name))
-                                .count()
-                        })
-                    } else {
-                        0
-                    },
+                    tool_count: tools.len(),
+                    tools,
                 }
             })
             .collect())
@@ -239,7 +316,7 @@ impl McpClientManager {
                     .await
                     .map_err(|_| ManagerError::ServiceStorageUnavailable)?;
             }
-            let directory = lock(&self.services.directory);
+            let mut directory = lock(&self.services.directory);
             *lock(&self.services.preferences) = next;
             if enabled {
                 let mut tokens = lock(&self.services.cancellations);
@@ -259,9 +336,8 @@ impl McpClientManager {
                     .or_default()
                     .cancel();
                 let generation = self.next_generation(name);
-                self.clear_tool_directory_locked(&directory, name);
+                self.clear_tool_directory_locked(&mut directory, name);
                 self.cancel_reconnect_work(name);
-                lock(&self.registry_owned_servers).remove(name);
                 self.get_connection(name).map(|connection| {
                     // A concurrent enable must start a new generation instead
                     // of mistaking this pending close for a live connection.
@@ -295,24 +371,7 @@ impl McpClientManager {
             .get_connection(name)
             .is_none_or(|c| c.status() != McpConnectionStatus::Connected)
         {
-            // Registry credentials must be resolved afresh. Explicit file/runtime
-            // configuration continues to take priority over the registry.
-            let registry_definition = if lock(&self.services.registry_configs).contains(name)
-                || !lock(&self.services.configs).contains_key(name)
-            {
-                self.registry.as_ref().and_then(|r| {
-                    r.list_all()
-                        .into_iter()
-                        .find(|d| d.extract_server_key() == name)
-                })
-            } else {
-                None
-            };
-            if let Some(definition) = registry_definition {
-                self.enable_from_registry(&definition).await?;
-            } else {
-                self.add_server(config).await?;
-            }
+            self.activate_service(config).await?;
         }
         self.list_services()
             .await?
@@ -321,12 +380,123 @@ impl McpClientManager {
             .ok_or_else(|| ManagerError::ServerNotFound(name.to_owned()))
     }
 
+    async fn activate_service(
+        self: &Arc<Self>,
+        config: McpServerConfig,
+    ) -> Result<(), ManagerError> {
+        let name = config.name.as_str();
+        // Registry credentials must be resolved afresh. Explicit file/runtime
+        // configuration continues to take priority over the registry.
+        let source = self.configured_source(&config);
+        let registry_definition = if source.is_none()
+            && (lock(&self.services.registry_configs).contains(name)
+                || !lock(&self.services.configs).contains_key(name))
+        {
+            self.registry.as_ref().and_then(|r| {
+                r.list_all()
+                    .into_iter()
+                    .find(|d| d.extract_server_key() == name)
+            })
+        } else {
+            None
+        };
+        if let Some(definition) = registry_definition {
+            self.enable_from_registry(&definition).await?;
+        } else {
+            if let Some(source) = source {
+                let _directory = lock(&self.services.directory);
+                if !self.is_service_enabled(name) {
+                    return Err(ManagerError::ServiceDisabled(name.to_owned()));
+                }
+                self.check_server_namespace_locked(name)?;
+                if !self.approval.is_trusted(&config) {
+                    self.approval.record_approval(&config, source);
+                }
+            }
+            self.add_server(config).await?;
+        }
+        Ok(())
+    }
+
     /// Rebuild a live service directory after a capability preference changes.
     pub fn refresh_service_tools(self: &Arc<Self>, name: &str) {
-        let directory = lock(&self.services.directory);
-        self.clear_tool_directory_locked(&directory, name);
-        if let Some(connection) = self.get_connection(name) {
-            self.register_tools_locked(&directory, &connection);
+        let mut directory = lock(&self.services.directory);
+        if let Some(connection) = self.get_connection(name)
+            && self.is_service_enabled(name)
+        {
+            self.register_tools_locked(&mut directory, &connection);
+        } else {
+            self.clear_tool_directory_locked(&mut directory, name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ApprovalPort, McpConfigScope, McpConfigurationResolver, McpToolSink, McpTransportType,
+        ToolDefinition,
+    };
+    use serde_json::json;
+
+    struct Fixture;
+
+    impl ApprovalPort for Fixture {
+        fn is_trusted(&self, _: &McpServerConfig) -> bool {
+            true
+        }
+        fn record_approval(&self, _: &McpServerConfig, _: &str) {}
+    }
+    impl McpToolSink for Fixture {
+        fn replace_server_tools(&self, _: &str, _: Vec<Arc<dyn zk_tools::Tool>>) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn service_directory_exposes_only_callable_names_and_no_transport_or_remote_payloads() {
+        let config = McpServerConfig {
+            name: "fixture".into(),
+            transport: McpTransportType::Sdk,
+            command: None,
+            args: vec!["private-argument".into()],
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::from([("test".into(), "private-header".into())]),
+            scope: McpConfigScope::User,
+        };
+        let manager = McpClientManager::builder(Arc::new(Fixture), Arc::new(Fixture))
+            .resolver(McpConfigurationResolver::new(None))
+            .channel_permissions(BTreeMap::from([("fixture".into(), vec!["blocked".into()])]))
+            .static_configs(vec![config.clone()])
+            .build();
+        manager.running.store(true, Ordering::Release);
+        let conn = manager.add_server(config).await.unwrap();
+        conn.set_status(McpConnectionStatus::Connected);
+        conn.set_tools(
+            ["lookup", "blocked"]
+                .map(|name| ToolDefinition {
+                    name: name.into(),
+                    description: "private-description".into(),
+                    input_schema: json!({"example":"private-default"}),
+                })
+                .to_vec(),
+        );
+        manager.register_tools_from_connection(&conn);
+        let view = manager
+            .list_services()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "fixture")
+            .unwrap();
+        let output = serde_json::to_value(&view).unwrap();
+        assert_eq!(view.tool_count, 1);
+        assert_eq!(output["tools"], json!([{"name":"mcp__fixture__lookup"}]));
+        assert!(!output.to_string().contains("private-"));
+        let disabled = manager.set_service_enabled("fixture", false).await.unwrap();
+        assert!(disabled.tools.is_empty());
+        assert_eq!(disabled.tool_count, 0);
     }
 }

@@ -133,6 +133,7 @@ impl SearchBackend for SearxngSearchBackend {
                         .unwrap_or(source_host)
                         .to_owned();
                     Some(SearchResult {
+                        content: None,
                         title,
                         url,
                         snippet,
@@ -178,6 +179,7 @@ mod tests {
                 .expect("backend");
         let results = backend
             .search(SearchRequest {
+                include_content: false,
                 query: "rust security".to_owned(),
                 limit: 3,
             })

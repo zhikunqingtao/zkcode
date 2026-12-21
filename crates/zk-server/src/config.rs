@@ -9,7 +9,7 @@
 //! | `ZK_DB_PATH` | `.zk/data.db` | `SQLite` 库路径（D6，相对启动目录） |
 //! | `ZK_DEMO_CREDENTIAL_DB` | `configuration/bootstrap/demo-credentials.db` | 公开、只读的首次启动凭据种子；不是用户运行库 |
 //! | `ZK_DEV_ALLOW_DEMO_CREDENTIAL` | `0` | 是否允许导入公开 demo 凭据；仅接受 `0` / `1` |
-//! | `ZK_DEFAULT_MODEL` | `qwen3.8-max-0902` | 创建会话缺省模型 |
+//! | `ZK_DEFAULT_MODEL` | `deepseek-v4.1-flash` | 创建会话缺省模型 |
 //! | `ZK_AUTH_MODE` | `localhost` | 鉴权模式（`localhost` / `lan_token`，对齐旧 `auth.mode`；只影响 `/api/auth/*` 上报与 token 下发，准入判定恒走 `access_guard`） |
 //! | `ZK_STATIC_DIR` | 自动探测 `resources/static` | 静态资源根（`remote.html`；旧 `src/main/resources/static`） |
 //! | `ZK_CORS_ALLOWED_ORIGINS` | 空 | 追加 CORS 白名单（逗号分隔，对齐旧 `CORS_ALLOWED_ORIGINS`） |
@@ -17,7 +17,7 @@
 //! | `ZK_LLM_API_KEY` | 空 | provider 密钥（S9；未配置时 chat 请求期回 `query_error`，密钥全路径脱敏不落日志） |
 //! | `ZK_ROOT_TASK_TOKEN_BUDGET` | 留空 | 可选的根 Task token 硬上限 |
 //! | `ZK_ROOT_TASK_COST_BUDGET_USD` | 留空 | 可选的根 Task 费用硬上限（精确到 9 位小数） |
-//! | `ZK_ROOT_TASK_DEADLINE_SECONDS` | `1800` | 根 Task wall-clock 硬截止时间 |
+//! | `ZK_ROOT_TASK_DEADLINE_SECONDS` | `21600` | 根任务时限上界，普通任务默认 5400 秒 |
 //! | `ZK_LOG` / `RUST_LOG` | `info` | tracing env-filter |
 //! | `ZK_WORKSPACE_ALLOWED_ROOTS` | 空 | Projects 域 workspace 白名单根（逗号分隔绝对路径；空 = 不设限但受本地选择器守卫，2.1） |
 //! | `ZK_WORKSPACE_DEFAULT_ROOT` | 进程当前目录 | 目录浏览缺省起点（对齐旧 `app.workspace.default-root=user.dir`） |
@@ -30,9 +30,9 @@
 //! | `ZK_SCRATCHPAD_SYSTEM_ROOT` | `{workspace_default_root}/.zk/scratchpad` | 服务端自有暂存区根（对齐旧 `zhikuncode.scratchpad.system-root`，2.5） |
 //! | `ZK_AGENT_ENABLED` | `true` | 已验收的生产子 Agent 总开关 |
 //! | `ZHIKUN_COORDINATOR_MODE` | `0` | 进程级顶层 Coordinator 模式；仅接受 `0` / `1`，修改后需重启 |
-//! | `ZK_AGENT_WRITE_ENABLED` | `false` | 子 Agent 写工具安全门禁（显式开启） |
+//! | `ZK_AGENT_WRITE_ENABLED` | `true` | 允许子 Agent 使用已授权写工具，默认隔离仍为只读 |
 //! | `ZK_SHARED_WORKSPACE_ENABLED` | `false` | sharedWorkspace 独立安全门禁；还需 Agent、写工具和生产 workspace lease 同时就绪 |
-//! | `ZK_AUTO_RESUME_SAFE_TASKS` | `false` | 安全自动恢复请求开关；恢复执行入口实现前保持关闭 |
+//! | `ZK_AUTO_RESUME_SAFE_TASKS` | `false` | 首次重启时允许已完成读取或已核实全部只读子结果的父任务补全报告 |
 //! | `ZK_CRON_ENABLED` | `false` | 持久 Cron 调度与工具总开关；仅在 Agent runtime 真实装配后生效 |
 //! | `ZK_SWARM_ENABLED` | `false` | Coordinator/Swarm 验收门禁（显式开启） |
 //! | `ZK_WORKTREE_ENABLED` | `false` | Worktree 总开关；真实 Git 验收前恒保持关闭 |
@@ -144,13 +144,12 @@ pub struct Config {
     /// `ZHIKUN_COORDINATOR_MODE=0|1`，默认关闭且运行时不可改写。
     pub coordinator_mode_enabled: bool,
     /// 子代理写工具开关。生产默认开启，逐调用经过统一 Admission。
-    /// 仅已授权的 worktree/sharedWorkspace 写隔离允许 Write/Edit/Bash；readOnly 保持只读。
+    /// worktree 按权限开放写工具，sharedWorkspace 仅允许指定文件的 Edit/Write。
     pub agent_write_enabled: bool,
     /// sharedWorkspace 独立安全门禁。默认关闭；即使显式开启，也必须同时满足
     /// Agent、写工具和进程级 workspace lease 均真实装配后才可执行。
     pub shared_workspace_enabled: bool,
-    /// 安全自动恢复请求开关。当前版本没有恢复执行入口，故默认关闭且不会因
-    /// 配置为 true 就被健康接口宣称为可执行。
+    /// 只读报告的单次恢复开关。原任务和接管进程都必须显式开启。
     pub auto_resume_safe_tasks: bool,
     /// 持久 Cron 能力总开关。默认关闭；即使开启，也只有在统一 Agent
     /// `TaskRuntime` 真实装配后才注册工具并启动 scheduler。
@@ -181,6 +180,8 @@ pub struct Config {
     /// 环境变量：注册表的增删改会**落盘**，测试装配必须能把它指向 temp，否则
     /// `POST /api/mcp/capabilities` 的集成测试会写进仓库工作树。
     pub mcp_registry_path: PathBuf,
+    /// Optional, operator-selected integrations. Credentials stay out of process environment.
+    pub mcp_profiles: Vec<zk_mcp::McpServerConfig>,
     /// MCP 服务器信任表文件（旧 `~/.zhikun/mcp-trusted.json`）。
     ///
     /// `None` = 不落盘（测试装配），语义同 [`Self::access_token_path`]。
@@ -255,7 +256,7 @@ impl Config {
                     .join(zk_engine::SNAPSHOT_DIR_NAME)
                     .to_string_lossy(),
             ))),
-            default_model: env_or("ZK_DEFAULT_MODEL", "qwen3.8-max-0902"),
+            default_model: env_or("ZK_DEFAULT_MODEL", zk_llm::DEFAULT_MODEL),
             auth_mode: env_or("ZK_AUTH_MODE", AUTH_MODE_LOCALHOST),
             access_token_path: Some(crate::access_token::default_token_path()),
             static_dir: PathBuf::from(env_or("ZK_STATIC_DIR", &default_static_dir())),
@@ -273,7 +274,7 @@ impl Config {
                 cost_limit_nanos_usd: parse_optional_usd_nanos_env("ZK_ROOT_TASK_COST_BUDGET_USD")?,
                 deadline: Duration::from_secs(parse_positive_u64_env(
                     "ZK_ROOT_TASK_DEADLINE_SECONDS",
-                    zk_engine::DEFAULT_ROOT_DEADLINE.as_secs(),
+                    zk_engine::ROOT_DEADLINE_CEILING.as_secs(),
                 )?),
             },
             workspace_allowed_roots: parse_allowed_roots(
@@ -313,6 +314,12 @@ impl Config {
                 zk_mcp::capability_registry::ENV_VAR_REGISTRY_PATH,
                 zk_mcp::capability_registry::DEFAULT_REGISTRY_PATH,
             )),
+            mcp_profiles: match std::env::var_os("ZK_MCP_PROFILES_FILE") {
+                Some(path) if !path.is_empty() => {
+                    zk_mcp::profiles::load(Path::new(&path)).map_err(str::to_owned)?
+                }
+                _ => Vec::new(),
+            },
             mcp_trust_file: Some(
                 zk_core::paths::user_config_dir().join(crate::mcp::TRUST_FILE_NAME),
             ),
@@ -353,7 +360,7 @@ impl Config {
                 .join("../../configuration/bootstrap/demo-credentials.db"),
             demo_credential_allowed: false,
             snapshot_dir: None,
-            default_model: "qwen3.8-max-0902".into(),
+            default_model: zk_llm::DEFAULT_MODEL.into(),
             auth_mode: AUTH_MODE_LOCALHOST.into(),
             // 测试装配不落盘：token 只存活于进程内，绝不污染用户 `~/.zk/`。
             access_token_path: None,
@@ -394,6 +401,7 @@ impl Config {
                 .join("zkcode-test-mcp")
                 .join("mcp_capability_registry.json"),
             // 同 `access_token_path`：测试不写用户 `~/.zk/`。
+            mcp_profiles: Vec::new(),
             mcp_trust_file: None,
             // 测试装配不配置 admin 密码：`/api/admin/login` 恒 503，不依赖宿主环境。
             admin_password_hash: None,

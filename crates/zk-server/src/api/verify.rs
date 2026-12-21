@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -43,10 +43,68 @@ fn default_fail_fast() -> bool {
     true
 }
 
+// Keep the actual arguments in memory for authorization and execution.
+// Persist only the display form, including during the preparing/running states.
+fn display_input(input: &Value) -> String {
+    json!({
+        "command": input["command"].as_str().map(display_text),
+        "timeout": input["timeout"].as_u64(),
+        "description": input["description"].as_str().map(display_text),
+    })
+    .to_string()
+}
+
+pub(super) fn display_text(text: &str) -> String {
+    static ASSIGNMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:password|token|credential|secret|api[_-]?key|authorization|cookie)\b["']?\s*(?:[=:]\s*|\s+)(?:bearer\s+|basic\s+)?(?:"[^"\n]*"|'[^'\n]*'|[^\s'"]+)"#)
+            .expect("static verification argument pattern")
+    });
+    SensitiveDataFilter::filter(&ASSIGNMENT.replace_all(text, "[REDACTED]"))
+}
+
 struct AdmittedChecks {
     report: JourneyReport,
     invocation_ids: Vec<Option<String>>,
     blob_sha256: Vec<Option<String>>,
+}
+
+// A failed check is a measured outcome. A denied or unobserved check has no
+// such outcome. Never expose admission text (which may contain input or paths).
+fn admission_error(admission: &Admission) -> Option<ApiError> {
+    match admission {
+        Admission::Denied { .. } => Some(ApiError {
+            status: StatusCode::FORBIDDEN,
+            code: "VERIFY_ADMISSION_DENIED".into(),
+            message: "At least one check was denied. Inspect the Run before retrying.".into(),
+        }),
+        Admission::Failed { .. } => Some(ApiError {
+            status: StatusCode::CONFLICT,
+            code: "VERIFY_ADMISSION_UNCONFIRMED".into(),
+            message: "Check admission could not be confirmed. Inspect the Run before retrying."
+                .into(),
+        }),
+        Admission::Allow { .. } | Admission::AllowWithShellCwd { .. } => None,
+    }
+}
+
+fn observation_incomplete() -> ApiError {
+    ApiError {
+        status: StatusCode::CONFLICT,
+        code: "VERIFY_OBSERVATION_INCOMPLETE".into(),
+        message: "At least one check has no confirmed outcome. Inspect the Run before retrying."
+            .into(),
+    }
+}
+
+fn confirmed_exit_code(receipt: Option<&Value>, cleanup: ToolCleanupStatus) -> Option<i32> {
+    let receipt = receipt?;
+    if cleanup != ToolCleanupStatus::Confirmed
+        || receipt["cancelled"] != false
+        || receipt["terminationConfirmed"] != true
+    {
+        return None;
+    }
+    i32::try_from(receipt.get("exitCode")?.as_i64()?).ok()
 }
 
 /// Execute bounded engineering checks through the production Bash authorization pipeline.
@@ -70,6 +128,10 @@ pub(crate) async fn run_checks(
         .get_session(&run.session_id)
         .await?
         .ok_or_else(|| ApiError::session_not_found(&run.session_id))?;
+    state
+        .db
+        .require_conversation_session(&run.session_id)
+        .await?;
     let workspace = std::fs::canonicalize(&session.working_dir).map_err(|_| {
         ApiError::validation_with_code("WORKSPACE_UNAVAILABLE", "Workspace is unavailable")
     })?;
@@ -77,8 +139,10 @@ pub(crate) async fn run_checks(
         "checks": request.checks,
         "fail_fast": request.fail_fast,
     });
-    let parsed = parse_verify_request(&normalized, &workspace)
-        .map_err(|error| ApiError::validation_with_code(&error.code, &error.message))?;
+    let parsed = parse_verify_request(&normalized, &workspace).map_err(|error| {
+        ApiError::validation_with_code(&error.code, &display_text(&error.message))
+    })?;
+    let mut baseline = super::verify_baseline::capture(&workspace).await;
     let executed = run_admitted_checks(
         &state,
         &run.session_id,
@@ -87,12 +151,18 @@ pub(crate) async fn run_checks(
         parsed,
     )
     .await?;
+    if baseline["scope"] == "worktree"
+        && baseline != super::verify_baseline::capture(&workspace).await
+    {
+        baseline["changed"] = true.into();
+    }
     let evidence = evidence_for_report(
         &state,
         &session.session_id,
         &request.run_id,
         &workspace,
         request.claim,
+        &baseline,
         &executed,
     )
     .await?;
@@ -126,7 +196,14 @@ async fn run_admitted_checks(
                 "Verification requires the live temporary execution scope",
             ));
         }
-        None => state.tools(),
+        None => {
+            zk_engine::run_tool_scopes::RunToolScopes::restrict_fallback(
+                &state.db,
+                run_id,
+                state.tools(),
+            )
+            .await?
+        }
     };
     // The REST call is itself an explicit request to execute these checks. Use an isolated
     // authorization stack so AUTO_APPROVE cannot leak into a concurrent conversation in the
@@ -144,6 +221,7 @@ async fn run_admitted_checks(
     let mut results = Vec::with_capacity(request.plans.len());
     let mut invocation_ids = Vec::with_capacity(request.plans.len());
     let mut blob_sha256 = Vec::with_capacity(request.plans.len());
+    let mut admission_failure = None;
     let mut skip_remaining = false;
     for plan in request.plans {
         if skip_remaining {
@@ -176,18 +254,18 @@ async fn run_admitted_checks(
             "timeout": timeout_ms,
             "description": format!("{} verification", plan.kind.as_str()),
         });
-        let binding = registry
-            .resolve("Bash")
-            .ok_or_else(|| ApiError::feature_not_ready("verify", "Bash tool registration"))?;
-        let bash = binding.tool();
-        let input_json = serde_json::to_string(&input).map_err(|error| {
-            tracing::error!(%error, "failed to serialize verification invocation input");
-            ApiError::internal()
+        let binding = registry.resolve("Bash").ok_or_else(|| {
+            ApiError::validation_with_code(
+                "VERIFY_BASH_UNAVAILABLE",
+                "Bash is unavailable in this Run's tool scope",
+            )
         })?;
+        let bash = binding.tool();
+        let input_json = display_input(&input);
         let invocation_id = uuid::Uuid::new_v4().to_string();
         let mut invocation = state
             .db
-            .create_tool_invocation(&NewToolInvocation {
+            .create_engineering_invocation(&NewToolInvocation {
                 invocation_id: invocation_id.clone(),
                 task_id: task_id.to_owned(),
                 run_id: run_id.to_owned(),
@@ -219,6 +297,11 @@ async fn run_admitted_checks(
                 working_directory: request.working_dir.to_str(),
             })
             .await;
+        // Preserve failFast=false and each step's durable transition. Retain
+        // the first admission problem even when subsequent checks complete.
+        if admission_failure.is_none() {
+            admission_failure = admission_error(&admitted);
+        }
         let authorized_shell_cwd = match &admitted {
             Admission::AllowWithShellCwd {
                 authorized_shell_cwd,
@@ -247,7 +330,7 @@ async fn run_admitted_checks(
                     let result = CheckResult {
                         kind: plan.kind,
                         status: CheckStatus::Fail,
-                        command: Some(command),
+                        command: Some(display_text(&command)),
                         output:
                             "TOOL_CAPABILITY_REVOKED: Bash registration changed before execution"
                                 .to_owned(),
@@ -291,7 +374,7 @@ async fn run_admitted_checks(
                     let result = CheckResult {
                         kind: plan.kind,
                         status: CheckStatus::Fail,
-                        command: Some(command),
+                        command: Some(display_text(&command)),
                         output:
                             "TOOL_CAPABILITY_REVOKED: Bash registration changed before execution"
                                 .to_owned(),
@@ -372,7 +455,7 @@ async fn run_admitted_checks(
                     let result = CheckResult {
                         kind: plan.kind,
                         status: CheckStatus::Fail,
-                        command: Some(command),
+                        command: Some(display_text(&command)),
                         output: "TOOL_EXECUTION_INTERRUPTED".to_owned(),
                         exit_code: None,
                         duration_ms: elapsed_millis(step_started),
@@ -390,10 +473,7 @@ async fn run_admitted_checks(
                     .metadata
                     .as_ref()
                     .and_then(|meta| meta.get("structuredResult"));
-                let exit_code = structured
-                    .and_then(|value| value.get("exitCode"))
-                    .and_then(Value::as_i64)
-                    .and_then(|value| i32::try_from(value).ok());
+                let exit_code = confirmed_exit_code(structured, cleanup_status);
                 let timed_out = structured
                     .and_then(|value| value.get("timedOut"))
                     .and_then(Value::as_bool)
@@ -402,18 +482,10 @@ async fn run_admitted_checks(
                     .and_then(|value| value.get("truncated"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let observation_completed = structured
-                    .and_then(|value| value.get("exitCode"))
-                    .and_then(Value::as_i64)
-                    .is_some()
-                    && !structured
-                        .and_then(|value| value.get("cancelled"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                let safe_output = SensitiveDataFilter::filter(&output.content);
-                let output_blob = if safe_output.is_empty() {
-                    None
-                } else {
+                let observation_completed = exit_code.is_some();
+                let safe_output = display_text(&output.content);
+                // Even a silent command has an independently checkable empty blob receipt.
+                let output_blob = {
                     match super::evidence::store_blob(
                         &state.db,
                         session_id,
@@ -466,7 +538,7 @@ async fn run_admitted_checks(
                         Some(&tool_use_id),
                         &json!({
                             "name": "Bash",
-                            "ok": !output.is_error,
+                            "ok": observation_completed && !output.is_error,
                             "invocationId": invocation_id,
                             "cleanupStatus": durable_cleanup_status(cleanup_status).as_db(),
                             "source": "verify_run_checks",
@@ -477,13 +549,13 @@ async fn run_admitted_checks(
                 blob_sha256.push(output_blob);
                 CheckResult {
                     kind: plan.kind,
-                    status: if output.is_error {
+                    status: if output.is_error || !observation_completed {
                         CheckStatus::Fail
                     } else {
                         CheckStatus::Pass
                     },
-                    command: Some(command),
-                    output: output.content,
+                    command: Some(display_text(&command)),
+                    output: safe_output,
                     exit_code,
                     duration_ms: elapsed_millis(step_started),
                     timed_out,
@@ -507,8 +579,8 @@ async fn run_admitted_checks(
                 CheckResult {
                     kind: plan.kind,
                     status: CheckStatus::Fail,
-                    command: Some(command),
-                    output: format!("{code}: {message}"),
+                    command: Some(display_text(&command)),
+                    output: display_text(&format!("{code}: {message}")),
                     exit_code: None,
                     duration_ms: elapsed_millis(step_started),
                     timed_out: false,
@@ -523,7 +595,7 @@ async fn run_admitted_checks(
         results.push(result);
     }
     let report = JourneyReport {
-        working_dir: request.working_dir.to_string_lossy().into_owned(),
+        working_dir: display_text(&request.working_dir.to_string_lossy()),
         project,
         fail_fast: request.fail_fast,
         results,
@@ -546,6 +618,9 @@ async fn run_admitted_checks(
         .attributes
         .insert("checkCount".to_owned(), json!(report.results.len()));
     state.observability.record(telemetry);
+    if let Some(error) = admission_failure {
+        return Err(error);
+    }
     Ok(AdmittedChecks {
         report,
         invocation_ids,
@@ -563,10 +638,7 @@ async fn transition_invocation(
     error_code: Option<&str>,
     cleanup_status: CleanupStatus,
 ) -> Result<(), ApiError> {
-    let input_json = serde_json::to_string(input).map_err(|error| {
-        tracing::error!(%error, "failed to serialize admitted verification input");
-        ApiError::internal()
-    })?;
+    let input_json = display_input(input);
     let outcome = state
         .db
         .transition_tool_invocation_cas(
@@ -607,6 +679,7 @@ async fn evidence_for_report(
     run_id: &str,
     workspace: &std::path::Path,
     claim: Option<String>,
+    baseline: &Value,
     executed: &AdmittedChecks,
 ) -> Result<EvidenceBundleRecord, ApiError> {
     let report = &executed.report;
@@ -628,14 +701,9 @@ async fn evidence_for_report(
             continue;
         }
         if terminal_machine_verdict && producer_invocation_id.is_none() {
-            tracing::error!(
-                run_id,
-                sort_order,
-                "engineering evidence item has no succeeded invocation"
-            );
-            return Err(ApiError::internal());
+            return Err(observation_incomplete());
         }
-        let safe_output = SensitiveDataFilter::filter(&result.output);
+        let safe_output = &result.output;
         let blob_sha256 = match executed.blob_sha256.get(sort_order).cloned().flatten() {
             Some(sha256) => Some(sha256),
             None if safe_output.is_empty() => None,
@@ -652,14 +720,21 @@ async fn evidence_for_report(
         items.push(EvidenceItemRecord {
             id: uuid::Uuid::new_v4().to_string(),
             producer_invocation_id,
-            item_type: "engineering_check".into(),
+            item_type: zk_db::VerificationKind::Engineering.step().into(),
             summary: Some(format!(
                 "{}: {}",
                 result.kind.as_str(),
                 result.status.as_str()
             )),
             blob_sha256,
-            meta: Some(result.to_json()),
+            meta: Some({
+                let mut meta = result.to_json();
+                if items.is_empty() {
+                    meta["baseline"] = baseline.clone();
+                    meta["workingDirectory"] = display_text(&report.working_dir).into();
+                }
+                meta
+            }),
             sort_order: i64::try_from(sort_order).unwrap_or(i64::MAX),
         });
     }
@@ -668,25 +743,28 @@ async fn evidence_for_report(
     // inferred from caller-controlled metadata.
     let producer_invocation_id = executed.invocation_ids.iter().flatten().next().cloned();
     if terminal_machine_verdict && producer_invocation_id.is_none() {
-        tracing::error!(
-            run_id,
-            "engineering evidence bundle has no succeeded invocation"
-        );
-        return Err(ApiError::internal());
+        return Err(observation_incomplete());
     }
     let bundle = EvidenceBundleRecord {
         bundle_id: uuid::Uuid::new_v4().to_string(),
         session_id: session_id.to_owned(),
         agent_id: None,
-        kind: "engineering_verification".into(),
-        claim: Some(SensitiveDataFilter::filter(
+        kind: zk_db::VerificationKind::Engineering.kind().into(),
+        claim: Some(display_text(
             claim
                 .as_deref()
                 .unwrap_or("Engineering verification checks"),
         )),
         origin: EvidenceOrigin::Machine,
         producer_invocation_id,
-        verdict: verdict.into(),
+        verdict: if baseline["changed"] == true {
+            "stale"
+        } else if baseline["scope"] == "unavailable" && verdict == "verified" {
+            "inconclusive"
+        } else {
+            verdict
+        }
+        .into(),
         created_at: crate::iso::format_rfc3339_micros(crate::iso::now_millis()),
         run_id: Some(run_id.to_owned()),
         items,
@@ -697,4 +775,87 @@ async fn evidence_for_report(
 
 fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_receipts_cannot_be_machine_verdicts() {
+        let receipt = json!({"exitCode":7,"cancelled":false,"terminationConfirmed":true});
+        let confirmed = ToolCleanupStatus::Confirmed;
+        assert_eq!(confirmed_exit_code(Some(&receipt), confirmed), Some(7));
+        for cleanup in [
+            ToolCleanupStatus::Pending,
+            ToolCleanupStatus::Unconfirmed,
+            ToolCleanupStatus::NotRequired,
+        ] {
+            assert_eq!(confirmed_exit_code(Some(&receipt), cleanup), None);
+        }
+        for (field, value) in [
+            ("exitCode", Value::Null),
+            ("exitCode", json!(u64::MAX)),
+            ("cancelled", json!(true)),
+            ("terminationConfirmed", json!(false)),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid[field] = value;
+            assert_eq!(confirmed_exit_code(Some(&invalid), confirmed), None);
+        }
+        assert_eq!(confirmed_exit_code(None, confirmed), None);
+    }
+
+    #[test]
+    fn unavailable_admission_never_exposes_internal_details() {
+        let error = admission_error(&Admission::Failed {
+            code: "AUTHORIZATION_STORE_UNAVAILABLE".to_owned(),
+            message: "private workspace path".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "VERIFY_ADMISSION_UNCONFIRMED");
+        assert!(!error.message.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_check_cannot_publish_an_evidence_bundle() {
+        let state = AppState::for_tests();
+        let report = JourneyReport {
+            working_dir: String::new(),
+            project: ProjectKind::Unknown,
+            fail_fast: true,
+            results: vec![CheckResult {
+                kind: zk_tools::verify_journey::CheckKind::Custom,
+                status: CheckStatus::Fail,
+                command: None,
+                output: "TOOL_EXECUTION_INTERRUPTED".to_owned(),
+                exit_code: None,
+                duration_ms: 0,
+                timed_out: false,
+                truncated: false,
+                skip_reason: None,
+            }],
+            total_duration_ms: 0,
+        };
+        let interrupted = AdmittedChecks {
+            report,
+            invocation_ids: vec![None],
+            blob_sha256: vec![None],
+        };
+        let error = evidence_for_report(
+            &state,
+            "s",
+            "r",
+            std::path::Path::new("."),
+            None,
+            &Value::Null,
+            &interrupted,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "VERIFY_OBSERVATION_INCOMPLETE");
+        assert!(state.db.find_evidence_by_run("r").await.unwrap().is_empty());
+    }
 }

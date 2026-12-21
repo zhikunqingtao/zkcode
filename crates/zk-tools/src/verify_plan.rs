@@ -5,17 +5,20 @@
 //!
 //! # 有意差异
 //!
-//! - Java `ProcessBuilder` → Rust `tokio::process::Command`（异步超时）；
-//! - Java `readAllBytes` 同步排空 → Rust 异步 `output()` 自带排空；
+//! - 使用受控进程执行 argv，沿用资源登记、取消、进程组回收与有界输出。
+//! - 计划和任务 ID 只作调用方提供的核对标签。实际归属由执行器指定。
+//! - 仅执行显式 command，避免把预期结果文本解释为程序。
 //! - 命令解析器（`parseSimpleCommand`）逐字对齐：拒绝管道 `|`、重定向
 //!   `>`/`<`、分号 `;`、`&&`、`||`、`$(`、反引号。
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::input::{failure, optional_str, required_str, resolve_path};
+use crate::process::{self, ProcessOutcome};
 use crate::tool::{Tool, ToolContext, ToolOutput};
 
 /// 命令执行超时（对照旧 `COMMAND_TIMEOUT_SECONDS = 60`）。
@@ -42,9 +45,11 @@ impl Tool for VerifyPlanExecutionTool {
             "type": "object",
             "required": ["verification_type"],
             "properties": {
+                "plan_id": {"type":"string","maxLength":128,"description":"可选计划标签"},
+                "task_id": {"type":"string","maxLength":128,"description":"可选任务标签"},
                 "verification_type": {
                     "type": "string",
-                    "description": "file_exists|content_matches|test_passes|command_succeeds"
+                    "enum": ["file_exists","content_matches","test_passes","command_succeeds"]
                 },
                 "expected_outcome": {
                     "type": "string",
@@ -52,7 +57,7 @@ impl Tool for VerifyPlanExecutionTool {
                 },
                 "file_path": {
                     "type": "string",
-                    "description": "文件路径（content_matches 时使用）"
+                    "description": "工作区内的普通文件路径，供 file_exists 和 content_matches 使用"
                 },
                 "command": {
                     "type": "string",
@@ -60,7 +65,7 @@ impl Tool for VerifyPlanExecutionTool {
                 },
                 "content_pattern": {
                     "type": "string",
-                    "description": "内容匹配模式"
+                    "description": "非空文字片段，按原文匹配。省略时使用 expected_outcome"
                 }
             }
         })
@@ -77,15 +82,63 @@ async fn run(input: Value, ctx: ToolContext) -> ToolOutput {
         Err(e) => return e,
     };
 
-    match verification_type {
+    for key in ["plan_id", "task_id"] {
+        if input.get(key).is_some()
+            && optional_str(&input, key)
+                .is_none_or(|id| id.chars().count() > 128 || id.chars().any(char::is_control))
+        {
+            return failure("PLAN_LABEL_INVALID", format!("Invalid {key}"));
+        }
+    }
+    let mut output = match verification_type {
         "file_exists" => verify_file_exists(&input, &ctx).await,
         "content_matches" => verify_content_match(&input, &ctx).await,
         "test_passes" | "command_succeeds" => verify_command_execution(&input, &ctx).await,
-        other => failure(
-            "PLAN_VERIFICATION_TYPE_UNSUPPORTED",
-            format!("Unknown verification type: {other}"),
-        ),
+        other => {
+            return failure(
+                "PLAN_VERIFICATION_TYPE_UNSUPPORTED",
+                format!("Unknown verification type: {other}"),
+            );
+        }
+    };
+    let receipt = &mut output.metadata.get_or_insert_with(|| json!({}))["structuredResult"];
+    receipt["verificationType"] = json!(verification_type);
+    receipt["passed"] = json!(!output.is_error);
+    for (key, label) in [("plan_id", "计划"), ("task_id", "任务")] {
+        if let Some(id) = optional_str(&input, key) {
+            receipt["requestedLabels"][key] = json!(id);
+            let _ = write!(output.content, "\n{label}标签 {id}");
+        }
     }
+    output
+}
+
+async fn verification_path(raw: &str, ctx: &ToolContext) -> Result<std::path::PathBuf, ToolOutput> {
+    let workspace = tokio::fs::canonicalize(ctx.working_dir())
+        .await
+        .map_err(|_| failure("PLAN_WORKSPACE_MISSING", "Workspace unavailable"))?;
+    let requested = resolve_path(raw, ctx);
+    let relative = requested
+        .strip_prefix(ctx.working_dir())
+        .or_else(|_| requested.strip_prefix(&workspace))
+        .map_err(|_| failure("PLAN_FILE_MISSING", "File unavailable"))?;
+    if !crate::safe_file::searchable_relative_file(relative) {
+        return Err(failure("PLAN_FILE_PROTECTED", "Protected workspace path"));
+    }
+    let path = tokio::fs::canonicalize(requested)
+        .await
+        .map_err(|_| failure("PLAN_FILE_MISSING", "File unavailable"))?;
+    if !path.starts_with(&workspace) {
+        return Err(failure(
+            "PLAN_FILE_OUTSIDE_WORKSPACE",
+            "File must be in the workspace",
+        ));
+    }
+    let relative = path.strip_prefix(&workspace).expect("checked above");
+    if !crate::safe_file::searchable_relative_file(relative) {
+        return Err(failure("PLAN_FILE_PROTECTED", "Protected workspace path"));
+    }
+    Ok(path)
 }
 
 async fn verify_file_exists(input: &Value, ctx: &ToolContext) -> ToolOutput {
@@ -94,14 +147,17 @@ async fn verify_file_exists(input: &Value, ctx: &ToolContext) -> ToolOutput {
     else {
         return failure("PLAN_FILE_MISSING", "File path not specified");
     };
-    let path = resolve_path(file_path, ctx);
-    if tokio::fs::metadata(&path).await.is_ok() {
+    let path = match verification_path(file_path, ctx).await {
+        Ok(path) => path,
+        Err(failure) => return failure,
+    };
+    if tokio::task::spawn_blocking(move || crate::safe_file::open_bound_regular(&path).is_ok())
+        .await
+        .unwrap_or(false)
+    {
         ToolOutput::ok("验证通过: 文件存在")
     } else {
-        failure(
-            "PLAN_FILE_MISSING",
-            format!("File does not exist: {}", path.display()),
-        )
+        failure("PLAN_FILE_MISSING", "Expected a regular file")
     }
 }
 
@@ -109,15 +165,43 @@ async fn verify_content_match(input: &Value, ctx: &ToolContext) -> ToolOutput {
     let Some(file_path) = optional_str(input, "file_path") else {
         return failure("PLAN_FILE_MISSING", "File path not specified");
     };
-    let expected = optional_str(input, "expected_outcome").unwrap_or("");
-    let path = resolve_path(file_path, ctx);
-
-    let content = match tokio::fs::read_to_string(&path).await {
-        Ok(c) => c,
-        Err(e) => {
+    let field = if input.get("content_pattern").is_some() {
+        "content_pattern"
+    } else {
+        "expected_outcome"
+    };
+    let Some(expected) = optional_str(input, field) else {
+        return failure("PLAN_CONTENT_REQUIRED", "A non-empty literal is required");
+    };
+    let path = match verification_path(file_path, ctx).await {
+        Ok(path) => path,
+        Err(failure) => return failure,
+    };
+    let content = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        const LIMIT: u64 = 10 * 1024 * 1024;
+        let file = crate::safe_file::open_bound_regular(&path).map_err(|_| "File unavailable")?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Cannot read file")?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("Content check limited to 10 MiB");
+        }
+        let decoded = crate::text_encoding::decode(&bytes, None)?;
+        if decoded.fallback {
+            return Err("Cannot determine text encoding");
+        }
+        Ok(decoded.text)
+    })
+    .await;
+    let content = match content {
+        Ok(Ok(text)) => text,
+        Ok(Err(message)) => return failure("PLAN_VERIFICATION_EXECUTION_ERROR", message),
+        Err(_) => {
             return failure(
                 "PLAN_VERIFICATION_EXECUTION_ERROR",
-                format!("Cannot read file: {e}"),
+                "Content check interrupted",
             );
         }
     };
@@ -133,12 +217,9 @@ async fn verify_content_match(input: &Value, ctx: &ToolContext) -> ToolOutput {
 }
 
 async fn verify_command_execution(input: &Value, ctx: &ToolContext) -> ToolOutput {
-    let command = optional_str(input, "command")
-        .or_else(|| optional_str(input, "expected_outcome"))
-        .unwrap_or("");
-    if command.is_empty() {
+    let Some(command) = optional_str(input, "command") else {
         return failure("PLAN_VERIFICATION_FAILED", "No command specified");
-    }
+    };
 
     let Some(argv) = parse_simple_command(command) else {
         return failure(
@@ -149,51 +230,67 @@ async fn verify_command_execution(input: &Value, ctx: &ToolContext) -> ToolOutpu
         );
     };
 
-    if argv.is_empty() {
-        return failure("PLAN_VERIFICATION_COMMAND_REJECTED", "Empty command");
+    if ctx.cancel.is_cancelled() {
+        return failure("PLAN_VERIFICATION_CANCELLED", "Cancelled before execution");
     }
-
-    let result = tokio::time::timeout(COMMAND_TIMEOUT, async {
-        tokio::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(ctx.working_dir())
-            .output()
-            .await
-    })
-    .await;
-
-    match result {
-        Err(_) => failure(
-            "PLAN_VERIFICATION_TIMEOUT",
-            format!("Command timed out after {}s", COMMAND_TIMEOUT.as_secs()),
-        ),
-        Ok(Err(e)) => failure(
+    match process::run_program(
+        &argv[0],
+        &argv[1..],
+        ctx.working_dir(),
+        COMMAND_TIMEOUT,
+        ctx,
+    )
+    .await
+    {
+        Err(e) => failure(
             "PLAN_VERIFICATION_EXECUTION_ERROR",
             format!("Execution error: {e}"),
         ),
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let mut combined = format!("{stdout}{stderr}");
-            if combined.len() > MAX_OUTPUT_LENGTH {
-                combined.truncate(MAX_OUTPUT_LENGTH);
-                combined.push_str("\n... [truncated]");
-            }
-            if output.status.success() {
-                ToolOutput::ok(if combined.is_empty() {
-                    "验证通过: 命令执行成功".to_owned()
-                } else {
-                    format!("验证通过\n{combined}")
-                })
-            } else {
-                let code = output.status.code().unwrap_or(-1);
-                failure(
-                    "PLAN_VERIFICATION_FAILED",
-                    format!("Command exited with code {code}:\n{combined}"),
-                )
-            }
-        }
+        Ok(outcome) => command_result(outcome),
     }
+}
+
+fn command_result(outcome: ProcessOutcome) -> ToolOutput {
+    let mut combined = outcome.stdout;
+    if !combined.is_empty() && !outcome.stderr.is_empty() {
+        combined.push('\n');
+    }
+    combined.push_str(&outcome.stderr);
+    let (preview, clipped) = process::preview(combined, MAX_OUTPUT_LENGTH);
+    let mut output = if !outcome.termination_confirmed {
+        failure(
+            "PLAN_TERMINATION_UNCONFIRMED",
+            "Process cleanup unconfirmed",
+        )
+    } else if outcome.cancelled {
+        failure("PLAN_VERIFICATION_CANCELLED", "Verification was cancelled")
+    } else if outcome.timed_out {
+        failure(
+            "PLAN_VERIFICATION_TIMEOUT",
+            format!("Command timed out after {}s", COMMAND_TIMEOUT.as_secs()),
+        )
+    } else if outcome.exit_code != 0 {
+        failure(
+            "PLAN_VERIFICATION_FAILED",
+            format!("Command exited with code {}", outcome.exit_code),
+        )
+    } else {
+        ToolOutput::ok("验证通过: 命令执行成功")
+    };
+    if !preview.is_empty() {
+        output.content.push('\n');
+        output.content.push_str(&preview);
+    }
+    output.metadata = Some(json!({"structuredResult":{
+        "exitCode":outcome.exit_code,
+        "timedOut":outcome.timed_out,
+        "cancelled":outcome.cancelled,
+        "terminationConfirmed":outcome.termination_confirmed,
+        "truncated":clipped || outcome.truncated,
+        "retryability":"NEVER",
+        "effectState":if output.is_error {"UNKNOWN"} else {"confirmed"},
+    }}));
+    output
 }
 
 /// 将命令字符串解析为 argv 列表。
@@ -219,6 +316,7 @@ fn parse_simple_command(command: &str) -> Option<Vec<String>> {
     let mut in_single = false;
     let mut in_double = false;
     let mut chars = command.chars().peekable();
+    let mut started = false;
 
     while let Some(c) = chars.next() {
         if in_single {
@@ -246,15 +344,16 @@ fn parse_simple_command(command: &str) -> Option<Vec<String>> {
             }
         } else if c == '\'' {
             in_single = true;
+            started = true;
         } else if c == '"' {
             in_double = true;
+            started = true;
         } else if c == '\\' {
-            if let Some(next) = chars.next() {
-                current.push(next);
-            }
+            current.push(chars.next()?);
         } else if c.is_whitespace() {
-            if !current.is_empty() {
+            if started || !current.is_empty() {
                 argv.push(std::mem::take(&mut current));
+                started = false;
             }
         } else {
             current.push(c);
@@ -264,10 +363,12 @@ fn parse_simple_command(command: &str) -> Option<Vec<String>> {
     if in_single || in_double {
         return None;
     }
-    if !current.is_empty() {
+    if started || !current.is_empty() {
         argv.push(current);
     }
-    if argv.is_empty() { None } else { Some(argv) }
+    argv.first()
+        .is_some_and(|program| !program.is_empty())
+        .then_some(argv)
 }
 
 #[cfg(test)]
@@ -280,13 +381,13 @@ mod tests {
 
     fn ctx() -> ToolContext {
         let (tx, _rx) = mpsc::unbounded_channel();
-        ToolContext::new(CancellationToken::new(), tx).with_working_dir("/tmp")
+        ToolContext::new(CancellationToken::new(), tx).with_working_dir(std::env::temp_dir())
     }
 
     #[tokio::test]
     async fn file_exists_passes() {
-        let dir = std::env::temp_dir().join(format!("zk-verify-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = std::env::temp_dir().join(format!("zk-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("dir");
         let path = dir.join("exists.txt");
         std::fs::write(&path, "content").expect("write");
         let tool = VerifyPlanExecutionTool;
@@ -300,6 +401,7 @@ mod tests {
             )
             .await;
         assert!(!output.is_error);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -320,8 +422,8 @@ mod tests {
 
     #[tokio::test]
     async fn content_matches_passes() {
-        let dir = std::env::temp_dir().join(format!("zk-verify-content-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = std::env::temp_dir().join(format!("zk-verify-content-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("dir");
         let path = dir.join("match.txt");
         std::fs::write(&path, "hello world\nfoo bar\n").expect("write");
         let tool = VerifyPlanExecutionTool;
@@ -336,6 +438,120 @@ mod tests {
             )
             .await;
         assert!(!output.is_error);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn patterns_are_literal_and_cannot_pass_by_accident() {
+        let dir = std::env::temp_dir().join(format!("zk-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), "a.b 中文").unwrap();
+        for (value, passed) in [
+            (json!("中文"), true),
+            (json!("a.b"), true),
+            (json!("a.*"), false),
+            (json!("missing"), false),
+            (json!(""), false),
+            (json!(null), false),
+        ] {
+            let result = VerifyPlanExecutionTool
+                .execute(
+                    json!({"verification_type":"content_matches","plan_id":"plan-A","task_id":"t-5",
+                       "file_path":"file", "content_pattern":value,"expected_outcome":"中文"}),
+                    ctx().with_working_dir(&dir),
+                )
+                .await;
+            assert_eq!(!result.is_error, passed);
+            let receipt = &result.metadata.unwrap()["structuredResult"];
+            assert_eq!(receipt["passed"], passed);
+            assert_eq!(receipt["requestedLabels"]["task_id"], "t-5");
+        }
+        for input in [
+            json!({"verification_type":"content_matches","file_path":"file"}),
+            json!({"verification_type":"file_exists","file_path":"."}),
+            json!({"verification_type":"file_exists","file_path":"file","task_id":"bad\nlabel"}),
+            json!({"verification_type":"content_matches","file_path":"/etc/hosts","content_pattern":"localhost"}),
+        ] {
+            let result = VerifyPlanExecutionTool
+                .execute(input, ctx().with_working_dir(&dir))
+                .await;
+            assert!(result.is_error);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_receipt_keeps_unicode_tail_and_never_promotes_unknown_termination() {
+        let output = command_result(ProcessOutcome {
+            stdout: "中文".repeat(MAX_OUTPUT_LENGTH),
+            stderr: "错误详情".into(),
+            exit_code: 0,
+            cancelled: false,
+            timed_out: false,
+            termination_confirmed: false,
+            truncated: false,
+        });
+        assert!(output.is_error);
+        assert!(output.content.ends_with("错误详情"));
+        let receipt = &output.metadata.unwrap()["structuredResult"];
+        assert_eq!(receipt["truncated"], true);
+        assert_eq!(receipt["terminationConfirmed"], false);
+    }
+
+    #[tokio::test]
+    async fn expectations_are_never_executable() {
+        for kind in ["test_passes", "command_succeeds"] {
+            let result = VerifyPlanExecutionTool
+                .execute(
+                    json!({"verification_type":kind, "expected_outcome":"echo success"}),
+                    ctx(),
+                )
+                .await;
+            assert!(result.is_error && result.content.contains("No command specified"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn existence_and_content_checks_reject_protected_aliases() {
+        let dir = std::env::temp_dir().join(format!("zk-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        let protected = dir.join(".ssh").join("example");
+        std::fs::write(&protected, "example").unwrap();
+        std::os::unix::fs::symlink(&protected, dir.join("alias")).unwrap();
+        for kind in ["file_exists", "content_matches"] {
+            let result = VerifyPlanExecutionTool.execute(
+                json!({"verification_type":kind, "file_path":"alias", "content_pattern":"example"}),
+                ctx().with_working_dir(&dir),
+            ).await;
+            assert!(result.is_error && result.content.contains("PLAN_FILE_PROTECTED"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_commands_require_runtime_owner_and_honor_cancellation() {
+        let input = json!({"verification_type":"test_passes","command":"echo hello"});
+        let result = VerifyPlanExecutionTool
+            .execute(input.clone(), ctx().with_run_id("owned"))
+            .await;
+        assert!(
+            result
+                .content
+                .contains("EXECUTION_TASK_SUPERVISOR_REQUIRED")
+        );
+        let cancelled = ctx();
+        cancelled.cancel.cancel();
+        let result = VerifyPlanExecutionTool.execute(input, cancelled).await;
+        assert!(result.content.contains("PLAN_VERIFICATION_CANCELLED"));
+        let failed = VerifyPlanExecutionTool
+            .execute(
+                json!({"verification_type":"test_passes","command":"false"}),
+                ctx(),
+            )
+            .await;
+        assert!(failed.is_error);
+        assert_eq!(failed.metadata.unwrap()["structuredResult"]["exitCode"], 1);
     }
 
     #[tokio::test]
@@ -399,6 +615,11 @@ mod tests {
 
     #[test]
     fn parse_simple_command_quoted() {
+        assert_eq!(
+            parse_simple_command("printf '' ok \"\"").unwrap(),
+            ["printf", "", "ok", ""]
+        );
+        assert!(parse_simple_command("echo \\").is_none());
         assert_eq!(
             parse_simple_command(r#"echo "hello world""#),
             Some(vec!["echo".into(), "hello world".into()])

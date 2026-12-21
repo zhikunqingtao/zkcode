@@ -6,7 +6,7 @@
  * (command, args)：
  * - /review 保留首个 token 之后的原始内部格式（换行/连续空格/引号/= 号）；
  * - /Review、/REVIEW 统一发送规范名 'review'；
- * - 非 review 命令仍按旧的 split/join 逻辑；
+ * - 本地选项命令仍按旧的 split/join 逻辑；
  * - 忙碌时拦截发送；发送失败时报错且不回报“执行命令”。
  */
 import React from 'react';
@@ -264,7 +264,17 @@ describe('App handleSlashCommand — /review 参数保真', () => {
     expect(lastSendCall()).toEqual(['review', '']);
   });
 
-  it('非 review 命令仍按旧的 split/join 逻辑折叠空白', async () => {
+  it.each(['browser-snapshot', 'snapshot', 'snap'])('/%s 保留 CSS 属性值中的连续空格和引号', async name => {
+    act(() => useCommandStore.setState({ commands: [{
+      name: 'browser-snapshot', category: 'builtin', commandType: 'LOCAL',
+      description: '页面快照', aliases: ['snapshot', 'snap'],
+    }] }));
+    const selector = 'main > a[title="区间  A  到  B"] --no-screenshot';
+    await runSlashCommand(`/${name} ${selector}`);
+    expect(lastSendCall()).toEqual([name, selector]);
+  });
+
+  it('本地选项命令仍按旧的 split/join 逻辑折叠空白', async () => {
     await runSlashCommand('/diff  a   b');
     expect(lastSendCall()).toEqual(['diff', 'a b']);
   });

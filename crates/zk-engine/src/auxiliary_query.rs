@@ -350,6 +350,7 @@ mod tests {
                     output_tokens: 4,
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0,
+                    ..zk_protocol::Usage::default()
                 },
             },
         ]);

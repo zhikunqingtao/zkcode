@@ -2,7 +2,9 @@
 //!
 //! Network I/O is inverted through [`WebFetchPort`]. The production server port
 //! owns DNS pinning, redirect revalidation, response limits, and timeouts; this
-//! crate owns the stable tool schema, content-type policy, and HTML-to-text filter.
+//! crate owns the stable tool schema, content-type policy, and HTML-to-Markdown filter.
+
+mod markdown;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -116,14 +118,27 @@ impl WebFetchTool {
             Ok(request) => request,
             Err(output) => return output,
         };
+        let limit = request.max_bytes;
         match self.port.fetch(request).await {
-            Ok(response) => response_output(&response),
+            Ok(response) if response.body.len() > limit => failure(
+                "WEB_FETCH_RESPONSE_TOO_LARGE",
+                "response exceeded the requested byte limit",
+            ),
+            Ok(response) => tokio::task::spawn_blocking(move || response_output(&response))
+                .await
+                .unwrap_or_else(|_| {
+                    failure("WEB_FETCH_RENDER_FAILED", "response rendering failed")
+                }),
             Err(error) => failure(error.code, error.message),
         }
     }
 }
 
 impl Tool for WebFetchTool {
+    fn batch_mode(&self, _input: &serde_json::Value) -> crate::BatchMode {
+        crate::BatchMode::Independent
+    }
+
     fn name(&self) -> &'static str {
         "WebFetch"
     }
@@ -179,13 +194,22 @@ fn request_from_input(input: &Value) -> Result<WebFetchRequest, ToolOutput> {
             ));
         }
     };
+    if parsed.as_str().len() > MAX_RESEARCH_URL_BYTES {
+        return Err(failure(
+            "WEB_FETCH_URL_INVALID",
+            "the requested URL exceeds the durable research limit",
+        ));
+    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(failure(
             "WEB_FETCH_URL_INVALID",
             "URLs containing embedded credentials are not allowed",
         ));
     }
-    let max_bytes = optional_usize(input, "max_bytes").unwrap_or(MAX_FETCH_BYTES);
+    let max_bytes = match input.get("max_bytes") {
+        None => MAX_FETCH_BYTES,
+        Some(_) => optional_usize(input, "max_bytes").unwrap_or(0),
+    };
     if max_bytes == 0 || max_bytes > MAX_FETCH_BYTES {
         return Err(failure(
             "WEB_FETCH_LIMIT_INVALID",
@@ -226,18 +250,17 @@ fn response_output(response: &WebFetchResponse) -> ToolOutput {
     }
     let raw = String::from_utf8_lossy(&response.body);
     let is_html = matches!(media_type.as_str(), "text/html" | "application/xhtml+xml");
-    let title = is_html.then(|| html_title(&raw)).flatten();
-    let extracted = if is_html {
-        html_to_text(&raw)
+    let (title, extracted) = if is_html {
+        markdown::extract(&raw, &response.final_url)
     } else {
-        raw.into_owned()
+        (None, raw.into_owned())
     };
     let (content, render_truncated) = truncate_chars(&extracted, MAX_RENDERED_CHARS);
     if is_html
         && (content.trim().is_empty()
-            || title
-                .as_deref()
-                .is_some_and(|title| content.trim() == title.trim()))
+            || title.as_deref().is_some_and(|title| {
+                content.trim().trim_start_matches('#').trim_start() == title.trim()
+            }))
     {
         return failure(
             "WEB_FETCH_NO_READABLE_CONTENT",
@@ -340,70 +363,6 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || (segments[0] == 0x2001 && segments[1] == 0x0db8))
 }
 
-fn html_to_text(input: &str) -> String {
-    let mut cleaned = input.to_owned();
-    for tag in ["script", "style", "noscript", "template"] {
-        cleaned = remove_element(&cleaned, tag);
-    }
-    let mut text = String::with_capacity(cleaned.len());
-    let mut in_tag = false;
-    for character in cleaned.chars() {
-        match character {
-            '<' => {
-                in_tag = true;
-                text.push(' ');
-            }
-            '>' if in_tag => {
-                in_tag = false;
-                text.push(' ');
-            }
-            _ if !in_tag => text.push(character),
-            _ => {}
-        }
-    }
-    let decoded = text
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn html_title(input: &str) -> Option<String> {
-    // Titles appear in the document head. Bound the scan so a hostile page
-    // cannot make title discovery allocate another copy of a 10 MiB body.
-    let mut boundary = input.len().min(65_536);
-    while boundary > 0 && !input.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    let prefix = &input[..boundary];
-    let lower = prefix.to_ascii_lowercase();
-    let opening = lower.find("<title")?;
-    let content_start = lower[opening..].find('>')? + opening + 1;
-    let content_end = lower[content_start..].find("</title>")? + content_start;
-    let title = html_to_text(&prefix[content_start..content_end]);
-    let title = truncate_utf8_bytes(title.trim(), MAX_RESEARCH_TITLE_BYTES);
-    (!title.is_empty()).then_some(title)
-}
-
-fn remove_element(input: &str, tag: &str) -> String {
-    let mut output = input.to_owned();
-    loop {
-        let lower = output.to_ascii_lowercase();
-        let Some(start) = lower.find(&format!("<{tag}")) else {
-            return output;
-        };
-        let Some(relative_end) = lower[start..].find(&format!("</{tag}>")) else {
-            output.truncate(start);
-            return output;
-        };
-        let end = start + relative_end + tag.len() + 3;
-        output.replace_range(start..end, " ");
-    }
-}
-
 fn truncate_chars(value: &str, limit: usize) -> (String, bool) {
     if value.chars().count() <= limit {
         return (value.to_owned(), false);
@@ -473,6 +432,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_invalid_caps_before_fetch_and_oversized_bodies_before_rendering() {
+        let url = "https://example.org/";
+        let tool = WebFetchTool::new(Arc::new(FakePort(Ok(WebFetchResponse {
+            final_url: url.to_owned(),
+            status: 200,
+            content_type: "text/plain".to_owned(),
+            body: b"example".to_vec(),
+            truncated: false,
+        }))));
+        for limit in [
+            json!(-1),
+            json!(0),
+            json!("1"),
+            json!(null),
+            json!(MAX_FETCH_BYTES + 1),
+        ] {
+            let output = tool
+                .execute(json!({"url":url,"max_bytes":limit}), context())
+                .await;
+            assert!(output.content.starts_with("WEB_FETCH_LIMIT_INVALID:"));
+        }
+        let long = format!("{url}{}", "x".repeat(MAX_RESEARCH_URL_BYTES));
+        let invalid = tool.execute(json!({"url":long}), context()).await;
+        assert!(invalid.content.starts_with("WEB_FETCH_URL_INVALID:"));
+        let oversized = tool
+            .execute(json!({"url":url, "max_bytes":6}), context())
+            .await;
+        assert!(
+            oversized
+                .content
+                .starts_with("WEB_FETCH_RESPONSE_TOO_LARGE:")
+        );
+        assert!(oversized.research_receipt().is_none());
+        let exact = tool
+            .execute(json!({"url":url, "max_bytes":7}), context())
+            .await;
+        assert_eq!(exact.content, "example");
+    }
+
+    #[tokio::test]
     async fn filters_active_html_and_returns_structured_metadata() {
         let tool = WebFetchTool::new(Arc::new(FakePort(Ok(WebFetchResponse {
             final_url: "https://example.com/final".to_owned(),
@@ -485,14 +484,14 @@ mod tests {
             .execute(json!({ "url": "https://example.com" }), context())
             .await;
         assert!(!output.is_error, "{}", output.content);
-        assert_eq!(output.content, "Hello world & friends");
+        assert_eq!(output.content, "# Hello\n\nworld & friends");
         assert!(!output.content.contains("steal"));
         let receipt = output.research_receipt().expect("research receipt");
         assert_eq!(receipt.kind, ResearchReceiptKind::WebFetch);
         assert_eq!(receipt.entries[0].url, "https://example.com/final");
         assert_eq!(
             receipt.entries[0].excerpt.as_deref(),
-            Some("Hello world & friends")
+            Some("# Hello\n\nworld & friends")
         );
         let metadata = output.metadata.expect("metadata");
         assert_eq!(metadata["finalUrl"], "https://example.com/final");

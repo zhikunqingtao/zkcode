@@ -6,7 +6,7 @@ const names = { spider: '蜘蛛爬虫', galaxy: '璀璨银河' };
 const switches = { spider: '蜘蛛三维动效', galaxy: '银河三维动效' };
 
 async function createSession(request: APIRequestContext) {
-  const response = await request.post('/api/sessions', { data: { model: 'qwen3.8-max-0902', permissionMode: 'AUTO_APPROVE' } });
+  const response = await request.post('/api/sessions', { data: { model: 'dashscope/qwen4-max', permissionMode: 'AUTO_APPROVE' } });
   expect(response.status()).toBe(201);
   const { sessionId } = await response.json() as { sessionId: string };
   return sessionId;
@@ -423,6 +423,13 @@ test('themes: real Rust Read events drive the mounted Galaxy and recovery stays 
   await page.waitForTimeout(1200);
   await expect(page.locator('#galaxy-canvas')).not.toHaveAttribute('data-phase', 'complete');
   await selectTheme(page, 'galaxy', false);
+  await page.getByRole('button', { name: '查看会话详情' }).click();
+  const report = page.getByRole('dialog', { name: '会话详情' }).getByRole('region', { name: '最近一次任务' });
+  await report.getByRole('button', { name: '最近工具记录 · 共 1 条' }).click();
+  const call = report.getByRole('listitem').filter({ has: page.getByText('Read', { exact: true }) });
+  await expect(call).toContainText('已成功');
+  await expect(call).toContainText(/清理已确认|无需清理/);
+  await expect(call).toContainText('主任务');
 });
 
 test('themes: real Rust failure never plays Galaxy success', async ({ page, request }) => {

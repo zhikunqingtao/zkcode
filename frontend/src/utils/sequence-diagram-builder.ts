@@ -4,14 +4,19 @@
  * 工具函数：提取工具调用记录 → 生成 Mermaid 语法
  */
 
-import type { Message, ContentBlock } from '@/types';
+import type { Message } from '@/types';
+import { projectToolHistory } from '@/store/selectors/toolHistory';
+import { toolCancellationLabel } from './structuredToolResult';
 
 export interface ToolCallRecord {
+    id: string;
+    runId?: string;
     toolUseId: string;
     toolName: string;
     input: Record<string, unknown>;
     result?: string;
     isError?: boolean;
+    cancellation?: ReturnType<typeof toolCancellationLabel>;
     startTime?: number;
     endTime?: number;
 }
@@ -21,43 +26,15 @@ export interface ToolCallRecord {
  * 遍历 assistant 消息的 content blocks，匹配 tool_use 与 tool_result
  */
 export function extractToolCalls(messages: Message[]): ToolCallRecord[] {
-    const records = new Map<string, ToolCallRecord>();
-
-    for (const msg of messages) {
-        if (msg.type !== 'assistant' && msg.type !== 'user') continue;
-        if (!('content' in msg) || !Array.isArray(msg.content)) continue;
-
-        for (const block of msg.content as ContentBlock[]) {
-            if (block.type === 'tool_use') {
-                records.set(block.toolUseId, {
-                    toolUseId: block.toolUseId,
-                    toolName: block.toolName,
-                    input: block.input,
-                    result: block.result?.content,
-                    isError: block.result?.isError,
-                    startTime: msg.timestamp,
-                });
-            } else if (block.type === 'tool_result') {
-                const existing = records.get(block.toolUseId);
-                if (existing) {
-                    existing.result = block.content;
-                    existing.isError = block.isError;
-                    existing.endTime = msg.timestamp;
-                } else {
-                    records.set(block.toolUseId, {
-                        toolUseId: block.toolUseId,
-                        toolName: 'unknown',
-                        input: {},
-                        result: block.content,
-                        isError: block.isError,
-                        endTime: msg.timestamp,
-                    });
-                }
-            }
-        }
-    }
-
-    return Array.from(records.values());
+    return projectToolHistory(messages).calls.map(({ id, runId, block, startTime, endTime }) => ({
+        id, runId, startTime, endTime,
+        toolUseId: block.toolUseId,
+        toolName: block.toolName,
+        input: block.input,
+        result: block.result?.content,
+        isError: block.result?.isError,
+        cancellation: toolCancellationLabel(block.result?.metadata),
+    }));
 }
 
 /**
@@ -97,6 +74,7 @@ export function summarizeInput(
  */
 function summarizeResult(record: ToolCallRecord): string {
     if (record.result === undefined) return '结果待确认';
+    if (record.cancellation) return record.cancellation;
     if (record.isError) {
         const errText = record.result || 'Error';
         return `错误: ${errText.slice(0, 30)}`;
@@ -115,7 +93,7 @@ function summarizeResult(record: ToolCallRecord): string {
  * 计算耗时字符串
  */
 function formatDuration(record: ToolCallRecord): string {
-    if (!record.startTime || !record.endTime) return '';
+    if (record.startTime === undefined || record.endTime === undefined) return '';
     const ms = record.endTime - record.startTime;
     if (ms < 1000) return `${ms}ms`;
     return `${(ms / 1000).toFixed(1)}s`;
@@ -191,16 +169,12 @@ export function buildSequenceDiagram(
     }
 
     const lines: string[] = ['sequenceDiagram'];
-    lines.push('    participant U as User');
     lines.push('    participant A as Agent');
     for (const name of toolNames) {
         lines.push(`    participant ${aliasMap.get(name)} as ${escapeMermaid(name)}`);
     }
 
-    // 起始消息
-    lines.push('    U->>A: 用户请求');
-
-    // 按顺序生成调用
+    // 工具记录可跨越多轮对话，不能据此推断用户发起了几次请求或已收到回复。
     for (const tc of filtered) {
         const alias = aliasMap.get(tc.toolName)!;
         const paramSummary = summarizeInput(tc.input, maxParamLen);
@@ -209,6 +183,11 @@ export function buildSequenceDiagram(
             : escapeMermaid(tc.toolName);
 
         lines.push(`    A->>${alias}: ${callLabel}`);
+
+        if (tc.result === undefined) {
+            lines.push(`    Note over ${alias}: 结果待确认`);
+            continue;
+        }
 
         // 响应
         const duration = formatDuration(tc);
@@ -220,9 +199,6 @@ export function buildSequenceDiagram(
         const arrow = tc.isError ? `${alias}--xA` : `${alias}-->>A`;
         lines.push(`    ${arrow}: ${respLabel}`);
     }
-
-    // 结束消息
-    lines.push('    A-->>U: 回复完成');
 
     return lines.join('\n');
 }

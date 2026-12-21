@@ -654,9 +654,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kimi_pro_direct_and_subscription_inline_remote_images() {
+    async fn kimi_and_zenmux_claude_inline_remote_images() {
         let (base, paths, server) = server().await;
         for (provider, model) in [
+            ("zenmux", "anthropic/claude-fable-5.2"),
+            ("zenmux", "anthropic/claude-opus-5.5"),
+            ("zenmux", "anthropic/claude-sonnet-5.5"),
+            ("zenmux", "anthropic/claude-haiku-5.5"),
             ("moonshot", "kimi-k3.1-pro-highspeed"),
             ("kimi-code", "k3.1-pro-highspeed"),
             ("moonshot", "kimi-k3.1-pro"),
@@ -680,7 +684,7 @@ mod tests {
                 png()
             );
         }
-        assert_eq!(paths.lock().unwrap().as_slice(), ["/valid"; 4]);
+        assert_eq!(paths.lock().unwrap().as_slice(), ["/valid"; 8]);
         server.abort();
     }
 

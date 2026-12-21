@@ -1,6 +1,7 @@
 //! Model-callable Skill tool backed by the production `SkillRegistry`.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -69,30 +70,28 @@ impl SkillTool {
             fork_backend,
         }
     }
+}
 
-    fn resolve_model(&self, requested: Option<&str>) -> Result<Option<String>, ToolOutput> {
-        let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(None);
-        };
-        if requested.eq_ignore_ascii_case("inherit") {
-            return Ok(None);
-        }
-        let providers = self.providers.load();
-        let resolved = if matches!(requested, "default" | "premium") {
-            providers.default_model()
-        } else {
-            requested
-        };
-        if !providers.models().is_empty()
-            && !providers.models().iter().any(|model| model == resolved)
-        {
-            return Err(error(
-                "SKILL_MODEL_INVALID",
-                format!("skill requested unsupported model '{requested}'"),
-            ));
-        }
-        Ok(Some(resolved.to_owned()))
+pub(crate) fn resolve_model(
+    providers: &SwappableProvider,
+    requested: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if requested.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
     }
+    let providers = providers.load();
+    let resolved = if requested == "default" {
+        providers.default_model()
+    } else {
+        providers.resolve_model_alias(requested)
+    };
+    if !providers.supports_model(resolved) {
+        return Err("SKILL_MODEL_INVALID");
+    }
+    Ok(Some(resolved.to_owned()))
 }
 
 impl Tool for SkillTool {
@@ -149,7 +148,10 @@ impl Tool for SkillTool {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if arguments.chars().count() > MAX_SKILL_ARGUMENT_CHARS {
-                return error("SKILL_ARGUMENTS_TOO_LARGE", "skill arguments exceed 32KiB");
+                return error(
+                    "SKILL_ARGUMENTS_TOO_LARGE",
+                    format!("skill arguments exceed {MAX_SKILL_ARGUMENT_CHARS} characters"),
+                );
             }
             let token_budget = input
                 .get("token_budget")
@@ -202,12 +204,11 @@ impl Tool for SkillTool {
                     format!("skill references unknown tools: {}", unknown.join(", ")),
                 );
             }
-            let model = match self.resolve_model(skill.frontmatter.resolved_model()) {
+            let model = match resolve_model(&self.providers, skill.frontmatter.resolved_model()) {
                 Ok(model) => model,
-                Err(rejection) => return rejection,
+                Err(code) => return error(code, "skill requested an unsupported model"),
             };
-            let params = skill.parse_args(arguments);
-            let rendered = skill.render_template(&params);
+            let rendered = skill.render_prompt(arguments);
             let approximate_tokens = rendered.chars().count().div_ceil(4);
             if approximate_tokens > token_budget {
                 return error(
@@ -256,6 +257,7 @@ impl Tool for SkillTool {
                     subagent_type: skill.frontmatter.agent.clone(),
                     model_override: model,
                     isolation: "readOnly".to_owned(),
+                    write_paths: None,
                     wait_mode: "terminal".to_owned(),
                     parent_session_id: parent_session_id.to_owned(),
                     parent_run_id: parent_run_id.to_owned(),
@@ -265,16 +267,7 @@ impl Tool for SkillTool {
                         .then(|| skill.frontmatter.allowed_tools.iter().cloned().collect()),
                 };
                 return match backend.execute_agent(invocation, ctx.cancel.clone()).await {
-                    Ok(task) if task.status == "succeeded" => ToolOutput::ok(
-                        task.output
-                            .unwrap_or_else(|| "Forked skill completed.".to_owned()),
-                    ),
-                    Ok(task) => error(
-                        "SKILL_FORK_FAILED",
-                        task.error
-                            .or(task.reason)
-                            .unwrap_or_else(|| format!("forked skill ended with {}", task.status)),
-                    ),
+                    Ok(task) => fork_result(task, &ctx),
                     Err(failure) => error(failure.code.as_str(), failure.message),
                 };
             }
@@ -297,6 +290,50 @@ impl Tool for SkillTool {
                 })),
             }
         })
+    }
+}
+
+fn fork_result(task: zk_tools::TaskSnapshot, ctx: &ToolContext) -> ToolOutput {
+    let paged = task.next_cursor.is_some();
+    let mut reference = json!({
+        "taskId":task.task_id, "resultVersion":task.result_version,
+        "resultRef":task.result_ref, "status":task.status,
+        "partial":task.partial, "truncated":paged,
+    });
+    let is_error = task.status != "succeeded";
+    let mut content = if !is_error || paged {
+        task.output
+            .or(task.error)
+            .unwrap_or_else(|| "Forked skill completed.".into())
+    } else {
+        let detail = task
+            .error
+            .or(task.output)
+            .or(task.reason)
+            .unwrap_or_else(|| format!("forked skill ended with {}", task.status));
+        format!("SKILL_FORK_FAILED: {detail}")
+    };
+    if let Some(cursor) = task.next_cursor {
+        let available = ctx
+            .tool_catalog()
+            .is_some_and(|tools| tools.iter().any(|spec| spec.name == "TaskOutput"));
+        reference["taskOutputAvailable"] = available.into();
+        reference["nextCursor"] = cursor.into();
+        let label = if available {
+            "Continue via TaskOutput"
+        } else {
+            "TaskOutput unavailable in this run"
+        };
+        let _ = write!(
+            content,
+            "
+[{label} {reference}]"
+        );
+    }
+    ToolOutput {
+        content,
+        is_error,
+        metadata: Some(json!({"structuredResult":reference})),
     }
 }
 
@@ -369,6 +406,71 @@ mod tests {
             skills.set_enabled(name, false).await.unwrap();
             assert!(tool.execute(json!({"name":name}), context()).await.is_error);
         }
+    }
+
+    #[tokio::test]
+    async fn bundled_arguments_reach_prompt_and_structured_result_within_both_limits() {
+        let state = crate::state::AppState::for_tests();
+        let registry = state
+            .skill_catalog
+            .global_view()
+            .filter_tools(Arc::new(crate::engine_bridge::build_tool_registry(&state)));
+        let tool = registry.get("Skill").unwrap();
+        let arguments = format!(
+            "scope=one scope=two  \"a b\"\nC:\\path {{{{scope}}}} {}",
+            "原文".repeat(1050)
+        );
+        for name in [
+            "commit",
+            "pr",
+            "test",
+            "verify",
+            "debug",
+            "remember",
+            "software-architecture",
+            "prompt-engineering",
+            "csv-data-summarizer",
+            "test-driven-development",
+        ] {
+            let result = tool
+                .execute(json!({"name": name, "arguments": arguments}), context())
+                .await;
+            assert!(!result.is_error, "{name}: {}", result.content);
+            assert_eq!(
+                result.content.matches("## 本次用户补充说明").count(),
+                1,
+                "{name}"
+            );
+            assert!(result.content.ends_with(&arguments), "{name}");
+            assert_eq!(
+                result.metadata.unwrap()["structuredResult"]["renderedPrompt"],
+                result.content
+            );
+        }
+        let base_budget = state
+            .skills
+            .resolve("commit")
+            .unwrap()
+            .content
+            .chars()
+            .count()
+            .div_ceil(4);
+        let over_budget = tool
+            .execute(
+                json!({"name": "commit", "arguments": arguments, "token_budget": base_budget}),
+                context(),
+            )
+            .await;
+        assert!(
+            over_budget.is_error && over_budget.content.contains("SKILL_TOKEN_BUDGET_EXCEEDED")
+        );
+        let oversized = tool
+            .execute(
+                json!({"name": "commit", "arguments": "字".repeat(MAX_SKILL_ARGUMENT_CHARS + 1)}),
+                context(),
+            )
+            .await;
+        assert!(oversized.is_error && oversized.content.contains("SKILL_ARGUMENTS_TOO_LARGE"));
     }
 
     #[tokio::test]
@@ -450,8 +552,10 @@ mod tests {
                 result_version: Some(1),
                 partial: false,
                 result_ref: Some("result:550e8400-e29b-41d4-a716-446655440000:1".into()),
+                next_cursor: None,
                 cleanup_status: "confirmed".into(),
                 usage_summary: json!({"complete": true}),
+                workspace_changes: None,
                 wait_expired: false,
                 created_at: 0,
                 child_count: 0,
@@ -590,6 +694,12 @@ mod tests {
         let output = tool.execute(json!({"name": "forked"}), ctx).await;
         assert!(!output.is_error, "{}", output.content);
         assert_eq!(output.content, "fork result");
+        let metadata = output.metadata.unwrap();
+        let receipt = &metadata["structuredResult"];
+        assert_eq!(receipt["taskId"], "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(receipt["resultVersion"], 1);
+        assert_eq!(receipt["truncated"], false);
+        assert!(receipt.get("nextCursor").is_none());
         let seen = backend.seen.lock().expect("seen");
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].model_override.as_deref(), Some("model-a"));

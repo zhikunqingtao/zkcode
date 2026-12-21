@@ -29,7 +29,7 @@
  */
 
 import type { ContentBlock, Message } from '@/types';
-import type { Turn } from './turnProjection';
+import { CONTINUATION_OF, type Turn } from './turnProjection';
 import { prepExpandKey, sectionExpandKey, turnExpandKey, turnMessageExpandKey } from '@/store/turnViewStore';
 
 // ==================== 三层切分 ====================
@@ -116,7 +116,20 @@ export function splitTurnLayers(turn: Turn, streamingMessageId?: string | null):
     for (const message of rest) {
         if (isRenderableUserMessage(message)) steering.push(message);
         else if (isTailSystemMessage(message)) tail.push(message);
-        else body.push(message);
+        else {
+            const previous = body.at(-1);
+            if (message.type === 'assistant' && previous?.type === 'assistant'
+                && CONTINUATION_OF in message && message[CONTINUATION_OF] === previous.uuid) {
+                // Only fuse touching text blocks so Markdown can span the cutoff.
+                // Preserve all other blocks in order and keep the final segment's identity.
+                const last = previous.content.at(-1);
+                const first = message.content[0];
+                const content = last?.type === 'text' && first?.type === 'text'
+                    ? [...previous.content.slice(0, -1), { type: 'text' as const, text: last.text + first.text }, ...message.content.slice(1)]
+                    : [...previous.content, ...message.content];
+                body[body.length - 1] = { ...message, content };
+            } else body.push(message);
+        }
     }
 
     const diagnostics = new Map<string, Extract<Message, { type: 'system' }>>();

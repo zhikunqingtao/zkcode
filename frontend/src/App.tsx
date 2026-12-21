@@ -12,6 +12,7 @@ import { PROMPT_DRAFT_FALLBACK_KEY, usePromptDraftStore } from '@/store/promptDr
 import { useConfigStore } from '@/store/configStore';
 import { sendToServer, sendRunInput, sendSlashCommand } from '@/api/stompClient';
 import { SkillDetailModal } from '@/components/skills/SkillDetailModal';
+import { useCommandStore } from '@/store/commandStore';
 import { findEnabledSkill, useSkillStore } from '@/store/skillStore';
 import { useSkillSync } from '@/hooks/useSkillSync';
 import { MobileApprovalSheet } from '@/components/verify/MobileApprovalSheet';
@@ -148,6 +149,13 @@ function App() {
   }, [loadConfig]);
 
 
+  // The small local palette stays usable while the server catalog loads.
+  const catalog = useCommandStore(state => state.commands);
+  useEffect(() => {
+    const store = useCommandStore.getState();
+    if (!store.loaded) void store.loadCommands();
+  }, []);
+
   // 内置命令
   const builtinCommands: Command[] = useMemo(() => [
     { name: 'help', description: '显示帮助信息', group: 'Commands' },
@@ -165,8 +173,12 @@ function App() {
       hidden: false,
       skillId: s.id,
     }));
-    return [...builtinCommands, ...skillCommands];
-  }, [builtinCommands, skills]);
+    const prompts = catalog.filter(item => item.commandType === 'PROMPT').map(item => ({
+      name: item.name, description: item.description, aliases: item.aliases,
+      previewPrompt: true, group: 'Prompt Commands',
+    }));
+    return [...builtinCommands, ...prompts, ...skillCommands];
+  }, [builtinCommands, catalog, skills]);
 
   const addSessionError = useCallback((content: string) => {
     addMessage({
@@ -361,11 +373,15 @@ function App() {
       return false;
     }
 
-    const parts = raw.split(/\s+/);
-    // /review 保留首个 token 之后的原始内部格式（换行、连续空格、引号、= 号）。
-    const reviewMatch = /^review(?:\s+([\s\S]*))?$/i.exec(raw);
-    const commandName = reviewMatch ? 'review' : parts[0];
-    const args = reviewMatch ? (reviewMatch[1] ?? '') : parts.slice(1).join(' ');
+    // Prompt targets and CSS selectors can contain literal repeated spaces.
+    // Keep whitespace normalization for the other local option parsers.
+    const [name, ...parts] = raw.split(/\s+/);
+    const key = name.toLowerCase();
+    const local = catalog.some(item => item.name !== 'browser-snapshot'
+      && (item.name === key || item.aliases?.includes(key))
+      && (item.commandType === 'LOCAL' || item.commandType === 'LOCAL_JSX'));
+    const commandName = key === 'review' ? 'review' : name;
+    const args = local || key === 'diff' ? parts.join(' ') : raw.slice(name.length).trimStart();
     if (!sendSlashCommand(commandName, args)) {
       addSessionError('命令未发送，请检查 WebSocket 连接后重试。');
       return false;
@@ -381,7 +397,7 @@ function App() {
     } as Message);
 
     return true;
-  }, [addMessage, addSessionError, ensureSessionReady, rejectCommandWhileBusy]);
+  }, [addMessage, addSessionError, catalog, ensureSessionReady, rejectCommandWhileBusy]);
 
   // 执行技能
   const executeSkill = useCallback(async (skillId: string, userInput: string) => {
@@ -504,6 +520,7 @@ function App() {
           {/* 移动端输入区占据独立空间，桌面保留悬浮布局。 */}
           <div ref={composerRef} className="chat-composer-dock">
             <JourneyVerifyPanel />
+            <MobileApprovalSheet />
             <div className={isMobile
               ? 'chat-composer-inset prompt-input-container px-3 pt-1'
               : 'chat-composer-inset border-t border-hairline bg-app2 p-4'}>
@@ -533,9 +550,6 @@ function App() {
           onExecute={executeSkill}
         />
       )}
-
-      {/* RV-4 Mobile Approval Sheet — 验证注意通知浮层 */}
-      <MobileApprovalSheet />
 
       {/* Global Dialogs */}
       <DialogManager />

@@ -139,6 +139,11 @@ impl ApiError {
 impl From<DbError> for ApiError {
     fn from(err: DbError) -> Self {
         match err {
+            DbError::Conflict(code) if code == "EPHEMERAL_CONTENT_UNAVAILABLE" => Self {
+                status: StatusCode::GONE,
+                code,
+                message: "Temporary session content is no longer available".into(),
+            },
             DbError::Conflict(code) if code == "RUNTIME_CURSOR_EXPIRED" => Self {
                 status: StatusCode::CONFLICT,
                 code,

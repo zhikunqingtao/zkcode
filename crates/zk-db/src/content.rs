@@ -97,7 +97,7 @@ fn codec_error(error: DbError) -> rusqlite::Error {
 /// Content-free marker used only in diagnostic fields, never conversation bodies.
 pub const UNAVAILABLE_DIAGNOSTIC: &str = r#"{"$zkEphemeralUnavailable":true}"#;
 
-fn lifetime_unavailable(error: &DbError) -> bool {
+pub(crate) fn lifetime_unavailable(error: &DbError) -> bool {
     match error {
         DbError::Invalid(code) | DbError::Validation(code) => matches!(
             code.as_str(),

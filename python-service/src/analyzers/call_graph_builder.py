@@ -2,14 +2,16 @@
 调用图构建器 — F33 Change Impact Analysis
 
 遍历项目源文件，提取函数/类/模块之间的调用关系，构建 networkx 有向图。
+- Rust: tree-sitter 静态调用及 Axum 路由绑定 (confidence=medium)
 - Python: LibCST 精准解析 (confidence=high)
 - Java: tree-sitter 启发式 + Spring Boot 注解识别 (confidence=medium)
 - TypeScript: tree-sitter 启发式 (confidence=low)
 """
 
 import logging
-import signal
-from dataclasses import dataclass, field
+import os
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -24,14 +26,10 @@ SKIP_DIRS: Set[str] = {
     "egg-info", ".eggs",
 }
 
-# 测试文件 glob patterns
-TEST_PATTERNS: Set[str] = {
-    "*_test.py", "test_*.py", "*Test.java", "*Tests.java",
-    "*.spec.ts", "*.spec.tsx", "*.test.ts", "*.test.tsx",
+GRAPH_EXTENSIONS = {
+    "python": {".py"}, "java": {".java"},
+    "typescript": {".ts", ".tsx", ".js", ".jsx"}, "rust": {".rs"},
 }
-
-# 单文件解析超时 (秒)
-_PARSE_TIMEOUT = 5
 
 
 @dataclass
@@ -60,13 +58,16 @@ class CallGraphBuilder:
         skip_tests: bool = True,
     ) -> nx.DiGraph:
         """构建项目调用图"""
+        self.graph = nx.DiGraph()
+        self._nodes.clear()
+        self._pending: list[tuple[str, str]] = []
         root = Path(project_root)
         if not root.is_dir():
             logger.warning("Project root does not exist: %s", project_root)
             return self.graph
 
         if languages is None:
-            languages = ["python", "java", "typescript"]
+            languages = list(GRAPH_EXTENSIONS)
 
         if "python" in languages:
             self._build_python(root, skip_tests)
@@ -74,8 +75,28 @@ class CallGraphBuilder:
             self._build_java(root, skip_tests)
         if "typescript" in languages:
             self._build_typescript(root, skip_tests)
+        self._resolve_pending_calls()
+        if "rust" in languages:
+            from .rust_graph import build_rust_graph
+            build_rust_graph(self, root, self._iter_files(root, GRAPH_EXTENSIONS["rust"], skip_tests), skip_tests)
 
         return self.graph
+
+    def _resolve_pending_calls(self):
+        """Resolve after every file has been visited, without crossing languages."""
+        by_name = defaultdict(list)
+        for node in self._nodes.values():
+            by_name[(node.language, node.name)].append(node.id)
+        for caller, name in self._pending:
+            if caller not in self._nodes:
+                continue
+            candidates = by_name.get((self._nodes[caller].language, name), [])
+            local = f"{caller.rsplit('.', 1)[0]}.{name}"
+            if local in candidates:
+                self._add_edge(caller, local)
+            elif len(candidates) == 1:
+                self._add_edge(caller, candidates[0])
+        self._pending.clear()
 
     # ── 节点管理 ────────────────────────────────────────────
 
@@ -99,27 +120,28 @@ class CallGraphBuilder:
 
     def _iter_files(self, root: Path, extensions: Set[str], skip_tests: bool):
         """递归遍历项目文件，跳过排除目录和测试文件"""
-        for path in root.rglob("*"):
-            if path.is_symlink() or not path.is_file():
-                continue
-            if path.suffix not in extensions:
-                continue
-            # 跳过排除目录
-            if any(part in SKIP_DIRS for part in path.parts):
-                continue
-            # 跳过测试文件
-            if skip_tests and self._is_test_file(path):
-                continue
-            yield path
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = sorted(name for name in dirs
+                             if name not in SKIP_DIRS and not name.startswith(".")
+                             and not (skip_tests and name in ("tests", "__tests__")))
+            for name in sorted(files):
+                path = Path(directory, name)
+                if name.startswith(".") or path.suffix not in extensions:
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if skip_tests and self._is_test_file(path):
+                    continue
+                yield path
 
     @staticmethod
     def _is_test_file(path: Path) -> bool:
         name = path.name
-        if name.startswith("test_") or name.endswith("_test.py"):
+        if name.startswith("test_") or name.endswith(("_test.py", "_test.rs")) or name == "tests.rs":
             return True
         if name.endswith(("Test.java", "Tests.java")):
             return True
-        if name.endswith((".spec.ts", ".spec.tsx", ".test.ts", ".test.tsx")):
+        if name.endswith((".spec.ts", ".spec.tsx", ".test.ts", ".test.tsx", ".spec.js", ".spec.jsx", ".test.js", ".test.jsx")):
             return True
         return False
 
@@ -203,22 +225,7 @@ class CallGraphBuilder:
         # 添加调用边
         for caller, callee in visitor.calls:
             caller_id = f"{module_name}.{caller}" if caller else module_name
-            # 尝试匹配已知节点
-            callee_candidates = [
-                nid for nid in self._nodes if nid.endswith(f".{callee}")
-            ]
-            for target_id in callee_candidates:
-                self._add_edge(caller_id, target_id, "call")
-
-        # 添加 import 依赖边
-        for from_module, imported in visitor.imports:
-            target_candidates = [
-                nid for nid in self._nodes
-                if nid.startswith(from_module) or nid.endswith(f".{imported}")
-            ]
-            source_id = module_name
-            for target_id in target_candidates:
-                self._add_edge(source_id, target_id, "dependency")
+            self._pending.append((caller_id, callee))
 
     # ── Java (tree-sitter) ────────────────────────────────
 
@@ -238,7 +245,7 @@ class CallGraphBuilder:
         for path in self._iter_files(root, {".java"}, skip_tests):
             try:
                 code = path.read_text(encoding="utf-8", errors="replace")
-                module_name = self._module_name_from_path(path, root)
+                module_name = path.suffix[1:] + ":" + self._module_name_from_path(path, root)
                 ast_root = ts.parse(code, "java")
                 self._extract_java_nodes(ast_root, code, str(path), module_name)
             except Exception as e:
@@ -255,7 +262,7 @@ class CallGraphBuilder:
         if node.type == "class_declaration":
             name_node = node.child_by_field_name("name")
             if name_node:
-                class_name = code[name_node.start_byte:name_node.end_byte]
+                class_name = name_node.text.decode("utf-8")
                 node_type = self._detect_java_class_type(node, code)
                 node_id = f"{module_name}.{class_name}"
                 self._add_node(CallGraphNode(
@@ -272,7 +279,7 @@ class CallGraphBuilder:
         if node.type == "method_declaration":
             name_node = node.child_by_field_name("name")
             if name_node:
-                method_name = code[name_node.start_byte:name_node.end_byte]
+                method_name = name_node.text.decode("utf-8")
                 qualified = f"{parent_class}.{method_name}" if parent_class else method_name
                 node_id = f"{module_name}.{qualified}"
                 node_type = self._detect_java_method_type(node, code, parent_class)
@@ -282,6 +289,8 @@ class CallGraphBuilder:
                     line_range=(node.start_point[0] + 1, node.end_point[0] + 1),
                     language="java", confidence="medium",
                 ))
+                if node_type == "api":
+                    self.graph.nodes[node_id]["routes"] = self._spring_routes(node)
                 # 提取方法内调用
                 self._extract_java_calls(node, code, node_id, module_name)
                 return
@@ -294,7 +303,7 @@ class CallGraphBuilder:
         # 检查 modifiers 子节点中的注解
         for child in node.children:
             if child.type == "modifiers":
-                text = code[child.start_byte:child.end_byte]
+                text = child.text.decode("utf-8")
                 if "@RestController" in text or "@Controller" in text:
                     return "api"
                 if "@Service" in text:
@@ -307,15 +316,60 @@ class CallGraphBuilder:
                     return "service"
         return "class"
 
+    @staticmethod
+    def _spring_routes(method):
+        """Read literal method + class mappings. Ignore computed annotation values."""
+        verbs = {
+            "GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT",
+            "DeleteMapping": "DELETE", "PatchMapping": "PATCH", "RequestMapping": None,
+        }
+
+        def mapping(declaration):
+            modifiers = next((n for n in declaration.named_children if n.type == "modifiers"), None)
+            for annotation in modifiers.named_children if modifiers else ():
+                name = annotation.child_by_field_name("name")
+                if not name:
+                    continue
+                kind = name.text.decode("utf-8").split(".")[-1]
+                if kind not in verbs:
+                    continue
+                verb, path = verbs[kind], ""
+                args = annotation.child_by_field_name("arguments")
+                for arg in args.named_children if args else ():
+                    key = arg.child_by_field_name("key")
+                    field = key.text.decode("utf-8") if key else "value"
+                    value = arg.child_by_field_name("value") if key else arg
+                    if not value:
+                        return None, None
+                    text = value.text.decode("utf-8")
+                    if field in {"path", "value"}:
+                        if value.type != "string_literal" or "\\" in text or "${" in text:
+                            return None, None
+                        path = text[1:-1]
+                    elif field == "method":
+                        if value.type != "field_access" or not text.startswith("RequestMethod."):
+                            return None, None
+                        verb = text.removeprefix("RequestMethod.")
+                return verb, path
+            return None, ""
+
+        owner = method.parent.parent if method.parent else None
+        _, prefix = mapping(owner) if owner else (None, "")
+        verb, path = mapping(method)
+        if not verb or prefix is None or path is None:
+            return []
+        route = prefix.rstrip("/") + "/" + path.lstrip("/") if path else prefix
+        return [{"http_method": verb, "path": "/" + route.lstrip("/")}]
+
     def _detect_java_method_type(self, node, code: str,
                                  parent_class: Optional[str]) -> str:
         """检测 Java 方法是否为 API 端点或定时任务"""
         for child in node.children:
             if child.type == "modifiers":
-                text = code[child.start_byte:child.end_byte]
+                text = child.text.decode("utf-8")
                 if any(a in text for a in (
                     "@GetMapping", "@PostMapping", "@PutMapping",
-                    "@DeleteMapping", "@RequestMapping",
+                    "@DeleteMapping", "@RequestMapping", "@PatchMapping",
                 )):
                     return "api"
                 if "@Scheduled" in text:
@@ -328,13 +382,8 @@ class CallGraphBuilder:
         if node.type == "method_invocation":
             name_node = node.child_by_field_name("name")
             if name_node:
-                callee_name = code[name_node.start_byte:name_node.end_byte]
-                callee_candidates = [
-                    nid for nid in self._nodes if nid.endswith(f".{callee_name}")
-                ]
-                for target_id in callee_candidates:
-                    if target_id != caller_id:
-                        self._add_edge(caller_id, target_id, "call")
+                callee_name = name_node.text.decode("utf-8")
+                self._pending.append((caller_id, callee_name))
         for child in node.children:
             self._extract_java_calls(child, code, caller_id, module_name)
 
@@ -353,11 +402,11 @@ class CallGraphBuilder:
             logger.warning("tree-sitter not available, skipping TS analysis")
             return
 
-        for path in self._iter_files(root, {".ts", ".tsx"}, skip_tests):
+        for path in self._iter_files(root, GRAPH_EXTENSIONS["typescript"], skip_tests):
             try:
                 code = path.read_text(encoding="utf-8", errors="replace")
-                lang = "tsx" if path.suffix == ".tsx" else "typescript"
-                module_name = self._module_name_from_path(path, root)
+                lang = ts.language_for_extension(path.suffix)
+                module_name = path.suffix[1:] + ":" + self._module_name_from_path(path, root)
                 ast_root = ts.parse(code, lang)
                 self._extract_ts_nodes(ast_root, code, str(path), module_name)
             except Exception as e:
@@ -374,7 +423,7 @@ class CallGraphBuilder:
         if node.type == "class_declaration":
             name_node = node.child_by_field_name("name")
             if name_node:
-                class_name = code[name_node.start_byte:name_node.end_byte]
+                class_name = name_node.text.decode("utf-8")
                 node_id = f"{module_name}.{class_name}"
                 self._add_node(CallGraphNode(
                     id=node_id, name=class_name, type="class",
@@ -390,7 +439,7 @@ class CallGraphBuilder:
         if node.type in ("function_declaration", "method_definition", "arrow_function"):
             name_node = node.child_by_field_name("name")
             if name_node:
-                func_name = code[name_node.start_byte:name_node.end_byte]
+                func_name = name_node.text.decode("utf-8")
                 qualified = f"{parent_class}.{func_name}" if parent_class else func_name
                 node_id = f"{module_name}.{qualified}"
                 self._add_node(CallGraphNode(
@@ -409,7 +458,7 @@ class CallGraphBuilder:
                     name_n = child.child_by_field_name("name")
                     value_n = child.child_by_field_name("value")
                     if name_n and value_n and value_n.type == "arrow_function":
-                        func_name = code[name_n.start_byte:name_n.end_byte]
+                        func_name = name_n.text.decode("utf-8")
                         node_id = f"{module_name}.{func_name}"
                         self._add_node(CallGraphNode(
                             id=node_id, name=func_name, type="function",
@@ -428,15 +477,10 @@ class CallGraphBuilder:
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             if func_node:
-                callee_name = code[func_node.start_byte:func_node.end_byte]
+                callee_name = func_node.text.decode("utf-8")
                 # 取最后一个标识符 (e.g. "obj.method" → "method")
                 simple_name = callee_name.split(".")[-1]
-                callee_candidates = [
-                    nid for nid in self._nodes if nid.endswith(f".{simple_name}")
-                ]
-                for target_id in callee_candidates:
-                    if target_id != caller_id:
-                        self._add_edge(caller_id, target_id, "call")
+                self._pending.append((caller_id, simple_name))
         for child in node.children:
             self._extract_ts_calls(child, code, caller_id, module_name)
 

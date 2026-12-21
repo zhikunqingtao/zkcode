@@ -25,6 +25,7 @@ import { useNotificationStore } from '@/store/notificationStore';
 const voiceButtonMock = vi.hoisted(() => ({
     callbacks: [] as Array<(text: string) => void>,
 }));
+const nativeCapability = { ok: true, json: async () => ({ mode: 'native_path' }) };
 
 vi.mock('./VoiceInputButton', () => ({
     default: ({ onTranscript }: { onTranscript: (text: string) => void }) => {
@@ -298,7 +299,7 @@ describe('PromptInput asynchronous submit', () => {
 
     it('references a picked local path without creating an attachment', async () => {
         const localPath = '/Users/example/Documents/报告 "最终".docx';
-        const fetchMock = vi.fn().mockResolvedValue({
+        const fetchMock = vi.fn().mockResolvedValueOnce(nativeCapability).mockResolvedValue({
             ok: true,
             status: 200,
             json: async () => ({
@@ -318,6 +319,7 @@ describe('PromptInput asynchronous submit', () => {
             name: '引用本地文件路径',
         });
         expect(pickerButton).toBeEnabled();
+        expect(fetchMock).not.toHaveBeenCalled();
         fireEvent.click(pickerButton);
 
         await waitFor(() => expect(screen.getByTitle(localPath)).toBeInTheDocument());
@@ -333,6 +335,9 @@ describe('PromptInput asynchronous submit', () => {
 
         fireEvent.click(pickerButton);
         await waitFor(() => expect(screen.getByTitle(localPath)).toBeInTheDocument());
+        expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+            '/api/files/reference-capability', '/api/files/pick', '/api/files/pick',
+        ]);
         fireEvent.change(screen.getByRole('textbox', { name: '输入消息' }), {
             target: { value: '检查这个文件' },
         });
@@ -349,14 +354,16 @@ describe('PromptInput asynchronous submit', () => {
 
     it('ignores a local path picked for a previous session', async () => {
         let resolvePicker!: (response: object) => void;
-        vi.stubGlobal('fetch', vi.fn(() => new Promise(resolve => {
+        const picker = vi.fn().mockResolvedValueOnce(nativeCapability).mockImplementation(() => new Promise(resolve => {
             resolvePicker = resolve;
-        })));
+        }));
+        vi.stubGlobal('fetch', picker);
         renderInput(vi.fn().mockResolvedValue(true));
 
         fireEvent.click(screen.getByRole('button', {
             name: '引用本地文件路径',
         }));
+        await waitFor(() => expect(picker).toHaveBeenCalledTimes(2));
         act(() => useSessionStore.setState({ sessionId: 'session-b' }));
         resolvePicker({
             ok: true,
@@ -374,7 +381,7 @@ describe('PromptInput asynchronous submit', () => {
 
     it('clears a selected local path when the session changes', async () => {
         const localPath = '/Users/example/session-a.docx';
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(nativeCapability).mockResolvedValue({
             ok: true,
             status: 200,
             json: async () => ({
@@ -399,6 +406,45 @@ describe('PromptInput asynchronous submit', () => {
 
         await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
         expect((onSubmit.mock.calls[0][0] as SubmitEvent).text).toBe('session b message');
+    });
+
+    it('keeps drafts usable while probing and ignores the capability after submission', async () => {
+        let resolve!: (value: object) => void;
+        const fetchMock = vi.fn(() => new Promise(done => { resolve = done; }));
+        vi.stubGlobal('fetch', fetchMock);
+        const submit = vi.fn().mockResolvedValue(true);
+        renderInput(submit);
+        const button = screen.getByRole('button', { name: '引用本地文件路径' });
+        fireEvent.click(button);
+        fireEvent.click(button);
+        expect(button).toBeDisabled();
+        fireEvent.change(screen.getByRole('textbox', { name: '输入消息' }), { target: { value: 'draft' } });
+        fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+        await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+        await act(async () => { resolve(nativeCapability); });
+        expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it('explains unavailable paths without picking or uploading and retries on demand', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ mode: 'unavailable', error: '需要本机直连' }) })
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ mode: 'unknown' }) })
+            .mockResolvedValueOnce({ ok: false, status: 503 })
+            .mockResolvedValueOnce(nativeCapability)
+            .mockResolvedValueOnce({ status: 204 });
+        vi.stubGlobal('fetch', fetchMock);
+        renderInput(vi.fn());
+        const button = screen.getByRole('button', { name: '引用本地文件路径' });
+        for (const text of ['需要本机直连', '响应无效', 'HTTP 503']) {
+            fireEvent.click(button);
+            await waitFor(() => expect(useNotificationStore.getState().notifications.at(-1)?.message).toContain(text));
+            expect(button).toBeEnabled();
+        }
+        fireEvent.click(button);
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5));
+        expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+            ...Array(4).fill('/api/files/reference-capability'), '/api/files/pick',
+        ]);
     });
 
     it('directs dropped non-image files to the native local-path picker', () => {

@@ -1,209 +1,183 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState } from 'react';
+import { Button } from '@/components/ui/Button';
+import { Dialog } from '@/components/ui/Dialog';
 import { useMcpCapabilityStore, type McpCapabilityDefinition } from '@/store/mcpCapabilityStore';
-
-const DOMAIN_LABELS: Record<string, string> = {
-  image_processing: '图像处理',
-  web_search: '网络搜索',
-  map_navigation: '地图导航',
-  document_processing: '文档处理',
-  code_analysis: '代码分析',
-  data_analysis: '数据分析',
-  communication: '通信协作',
-  media_processing: '媒体处理',
-  knowledge_base: '知识库',
-};
+import { useMcpServiceStore, type McpService } from '@/store/mcpServiceStore';
+import { domainLabel, matchesTool, serviceKey, serviceStatusLabel, toolLabel } from '../mcp/capabilityCatalog';
 
 export function McpCapabilityPanel() {
   const {
-    capabilities, domains, activeDomain, loading,
-    total, enabledCount, testResults,
-    loadCapabilities, loadDomains, setActiveDomain,
-    toggleCapability, testCapability,
+    capabilities, domains, activeDomain, loading, changing, error, total, enabledCount,
+    loadCapabilities, setActiveDomain,
   } = useMcpCapabilityStore();
-
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const { services, fetchServices, error: serviceError, loading: readingServices } = useMcpServiceStore();
+  const [editing, setEditing] = useState<McpCapabilityDefinition | null>(null);
+  const [search, setSearch] = useState('');
+  const query = search.trim().toLowerCase();
 
   useEffect(() => {
-    loadCapabilities();
-    loadDomains();
-  }, [loadCapabilities, loadDomains]);
+    void loadCapabilities();
+    void fetchServices();
+  }, [loadCapabilities, fetchServices]);
 
-  const handleToggle = useCallback(async (id: string, currentEnabled: boolean) => {
-    await toggleCapability(id, !currentEnabled);
-  }, [toggleCapability]);
-
-  const handleTest = useCallback(async (id: string) => {
-    await testCapability(id);
-  }, [testCapability]);
+  const byName = new Map(services.map(service => [service.name, service]));
+  const visible = capabilities.filter(cap => {
+    if (activeDomain && activeDomain !== cap.domain) return false;
+    return !query || matchesTool(cap, query) || byName.get(serviceKey(cap))?.name.toLowerCase().includes(query);
+  });
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
+    <section aria-label="MCP 工具管理" className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 className=" text-base font-semibold">MCP 工具管理</h3>
-          <p className="text-sm text-t3 mt-1">共 {total} 个工具，已启用 {enabledCount} 个</p>
+          <h3 className="text-base font-semibold">MCP 工具管理</h3>
+          <p className="text-sm text-t3 mt-1">已登记 {total} 个工具，开关开启 {enabledCount} 个。实际可用范围取决于服务连接和权限。</p>
         </div>
+        <Button size="sm" className="disabled:opacity-100 disabled:text-t2 disabled:bg-sunken2"
+          disabled={loading || readingServices || changing !== null}
+          onClick={() => { void loadCapabilities(); void fetchServices(); }}>刷新</Button>
       </div>
 
+      <input type="search" value={search} onChange={event => setSearch(event.target.value)}
+        aria-label="搜索已登记工具" placeholder="搜索工具名、服务、领域或描述"
+        className="w-full rounded-xl border border-hairline bg-sunken2 px-3 py-2 text-sm text-t1 max-md:min-h-11" />
       <div className="flex flex-wrap gap-2">
-        <button
-          className={`panel-control px-3 py-1 text-[13px] rounded-full border transition-interactive duration-fast
-            focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring active:scale-[.98]
-            ${activeDomain === null
-              ? 'bg-accent2-strong text-white border-accent2-strong'
-              : 'border-hairline text-t2 hover:bg-hover2'}`}
-          onClick={() => setActiveDomain(null)}
-        >全部</button>
-        {domains.map((d) => (
-          <button key={d}
-            className={`panel-control px-3 py-1 text-[13px] rounded-full border transition-interactive duration-fast
-              focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring active:scale-[.98]
-              ${activeDomain === d
-                ? 'bg-accent2-strong text-white border-accent2-strong'
-                : 'border-hairline text-t2 hover:bg-hover2'}`}
-            onClick={() => setActiveDomain(d)}
-          >{DOMAIN_LABELS[d] ?? d}</button>
+        {[null, ...domains].map(domain => (
+          <Button size="sm" key={domain ?? ''} aria-pressed={activeDomain === domain}
+            className="rounded-full" variant={activeDomain === domain ? 'primary' : 'secondary'}
+            onClick={() => setActiveDomain(domain)}
+          >{domain ? domainLabel(domain) : '全部'}</Button>
         ))}
       </div>
 
+      {error && !editing && <p role="alert" className="text-sm text-err">{error}</p>}
+      {serviceError && <p role="status" className="text-sm text-t2">服务状态读取失败，请刷新后核对。</p>}
       {loading ? (
-        <div className="text-center text-t3 py-8">加载中...</div>
+        <div role="status" className="text-center text-t3 py-8">加载中…</div>
       ) : (
         <div className="space-y-3 max-h-[60vh] overflow-y-auto">
-          {capabilities.map((cap) => (
-            <CapabilityCard key={cap.id} capability={cap} testResult={testResults[cap.id]}
-              onToggle={handleToggle} onTest={handleTest} onEdit={() => setEditingId(cap.id)} />
+          {visible.map(cap => (
+            <CapabilityCard key={cap.id} capability={cap}
+              service={!serviceError && !readingServices ? byName.get(serviceKey(cap)) : undefined}
+              onEdit={() => setEditing(cap)} />
           ))}
-          {capabilities.length === 0 && (
-            <div className="text-center text-t3 py-8">当前分类下无工具</div>
+          {!error && !visible.length && (
+            <div className="text-center text-t3 py-8">{total ? '没有匹配的已登记工具' : '尚未登记工具'}</div>
           )}
         </div>
       )}
-
-      {editingId && <EditDialog capabilityId={editingId} onClose={() => setEditingId(null)} />}
-    </div>
+      {editing && <EditDialog capability={editing} onClose={() => setEditing(null)} />}
+    </section>
   );
 }
 
-function CapabilityCard({
-  capability: cap, testResult, onToggle, onTest, onEdit,
-}: {
+function CapabilityCard({ capability: cap, service, onEdit }: {
   capability: McpCapabilityDefinition;
-  testResult?: { status: string; error?: string };
-  onToggle: (id: string, enabled: boolean) => void;
-  onTest: (id: string) => void;
+  service?: McpService;
   onEdit: () => void;
 }) {
+  const testResult = useMcpCapabilityStore(s => s.testResults[cap.id]);
+  const changing = useMcpCapabilityStore(s => s.changing);
+  const serviceBusy = useMcpServiceStore(state => state.loading || state.changing !== null);
+  const busy = changing !== null || serviceBusy;
+  const toggle = async () => {
+    await useMcpCapabilityStore.getState().toggleCapability(cap.id, !cap.enabled);
+    await useMcpServiceStore.getState().fetchServices();
+  };
   return (
-    <div className={`p-4 rounded-2xl border transition-surface duration-fast
-      ${cap.enabled
-        ? 'border-accent2 bg-accent2-soft'
-        : 'border-hairline'}`}>
+    <article aria-label={toolLabel(cap)}
+      className={cap.enabled ? 'p-4 rounded-2xl border border-accent2 bg-accent2-soft' : 'p-4 rounded-2xl border border-hairline'}>
       <div className="flex items-start justify-between">
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="font-medium text-sm">{cap.name}</span>
-            <span className="text-[13px] px-2 py-0.5 rounded bg-surface2 text-t3">
-              {DOMAIN_LABELS[cap.domain] ?? cap.domain}
-            </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium text-sm break-all">{toolLabel(cap)}</span>
+            <span className="text-[13px] px-2 py-0.5 rounded bg-surface2 text-t3">{domainLabel(cap.domain)}</span>
           </div>
-          <p className="text-[13px] text-t3 mt-1 line-clamp-2">{cap.briefDescription}</p>
-          <div className="flex items-center gap-3 mt-2 text-[13px] text-t3">
-            <span>超时: {(cap.timeoutMs / 1000).toFixed(0)}s</span>
+          <p className="text-[13px] text-t3 mt-1 line-clamp-2">{cap.briefDescription || cap.description}</p>
+          <div className="flex flex-wrap items-center gap-3 mt-2 text-[13px] text-t3 break-all">
+            <span>{cap.timeoutMs > 0 ? '超时 ' + cap.timeoutMs / 1000 + ' 秒' : '默认超时'}</span>
             <span>{cap.transportType ?? 'SSE'}</span>
-            <span className="font-mono">{cap.toolName}</span>
+            {cap.toolName && <code>{cap.toolName}</code>}
+            <span>{service ? service.name + ' · 服务' + serviceStatusLabel(service.status) : '服务状态待核对'}</span>
           </div>
         </div>
-        <button onClick={() => onToggle(cap.id, cap.enabled)}
-          className={`panel-control relative inline-flex h-6 w-11 items-center rounded-full transition-colors ml-4 flex-shrink-0
-            focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring
-            ${cap.enabled ? 'bg-accent2-strong' : 'bg-sunken2 shadow-well'}`}>
-          <span className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-soft-sm transition-transform
-            ${cap.enabled ? 'translate-x-6' : 'translate-x-1'}`} />
-        </button>
+        <Button size="sm" role="switch" aria-label={toolLabel(cap) + ' 工具'} aria-checked={cap.enabled}
+          disabled={busy} onClick={() => void toggle()} className="shrink-0 ml-2">
+          {changing === cap.id ? '处理中…' : cap.enabled ? '已开启' : '已关闭'}
+        </Button>
       </div>
-      <div className="flex items-center gap-2 mt-3">
-        <button onClick={onEdit}
-          className="panel-control text-[13px] px-2 py-1 rounded-xl border border-hairline
-                     hover:bg-hover2 transition-interactive duration-fast
-                     focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring
-                     active:scale-[.98]">编辑</button>
-        <button onClick={() => onTest(cap.id)}
-          className="panel-control text-[13px] px-2 py-1 rounded-xl border border-hairline
-                     hover:bg-hover2 transition-interactive duration-fast
-                     focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring
-                     active:scale-[.98]">测试</button>
-        {testResult && (
-          <span className={`text-[13px] ${testResult.status === 'reachable' ? 'text-ok' : 'text-err'}`}>
-            {testResult.status === 'reachable' ? '可达' : testResult.status}
-          </span>
-        )}
+      <div className="flex flex-wrap items-center gap-2 mt-3">
+        <Button size="sm" disabled={busy} onClick={onEdit}>编辑</Button>
+        <Button size="sm" disabled={busy || service?.enabled === false}
+          onClick={() => void useMcpCapabilityStore.getState().testCapability(cap.id)}>测试连接</Button>
+        {testResult && <span role="status" className="text-[13px] text-t2">
+          {{ reachable: '服务可达', unreachable: '服务不可达', error: '未能确认服务连接，请核对服务和配置' }[testResult.status]}
+        </span>}
       </div>
-    </div>
+    </article>
   );
 }
 
-function EditDialog({ capabilityId, onClose }: { capabilityId: string; onClose: () => void }) {
-  const { capabilities, updateCapability } = useMcpCapabilityStore();
-  const cap = capabilities.find(c => c.id === capabilityId);
-  const [formData, setFormData] = useState<McpCapabilityDefinition | null>(cap ?? null);
-  if (!formData) return null;
+type EditableFields = Pick<McpCapabilityDefinition, 'name' | 'description' | 'briefDescription' | 'url' | 'apiKeyConfig'>;
 
-  const handleSave = async () => { await updateCapability(capabilityId, formData); onClose(); };
+function EditDialog({ capability, onClose }: { capability: McpCapabilityDefinition; onClose: () => void }) {
+  const { updateCapability, changing, error, capabilities, loadCapabilities, loading } = useMcpCapabilityStore();
+  const latest = capabilities.find(item => item.id === capability.id);
+  const [edits, setEdits] = useState<Partial<EditableFields>>({});
+  const formData = { ...(latest ?? capability), ...edits };
+  const [timeoutMs, setTimeoutMs] = useState<string>();
+  const [submitted, setSubmitted] = useState(false);
+  const busy = changing !== null || loading;
+  const save = async () => {
+    if (!latest || busy) return;
+    setSubmitted(true);
+    const ok = await updateCapability(capability.id, {
+      ...formData, timeoutMs: timeoutMs === undefined ? latest.timeoutMs : Number(timeoutMs),
+    });
+    void useMcpServiceStore.getState().fetchServices();
+    if (ok) onClose();
+  };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay2 backdrop-blur-[3px]" onClick={onClose}>
-      <div className="bg-surfacev2 border border-hairline rounded-panel shadow-e4 motion-safe:animate-scale-in w-full max-w-lg max-h-[80vh] overflow-y-auto p-6"
-        onClick={(e) => e.stopPropagation()}>
-        <h3 className="mb-4 text-base font-semibold">编辑 MCP 工具</h3>
-        <div className="space-y-3">
+    <Dialog open title="编辑 MCP 工具" className="max-w-lg max-h-[80vh] overflow-y-auto"
+      showClose={!busy} onClose={() => { if (!busy) onClose(); }}>
+      <form className="p-6" onSubmit={event => { event.preventDefault(); void save(); }}>
+        <fieldset disabled={busy} className="space-y-3">
           <Field label="名称" value={formData.name}
-            onChange={(v) => setFormData({ ...formData, name: v })} />
+            onChange={name => setEdits({ ...edits, name })} />
           <Field label="描述" value={formData.description} multiline
-            onChange={(v) => setFormData({ ...formData, description: v })} />
+            onChange={description => setEdits({ ...edits, description })} />
           <Field label="简要描述" value={formData.briefDescription}
-            onChange={(v) => setFormData({ ...formData, briefDescription: v })} />
-          <Field label="Server URL" value={formData.url}
-            onChange={(v) => setFormData({ ...formData, url: v })} />
-          <Field label="超时 (ms)" value={String(formData.timeoutMs)}
-            onChange={(v) => setFormData({ ...formData, timeoutMs: parseInt(v) || 30000 })} />
+            onChange={briefDescription => setEdits({ ...edits, briefDescription })} />
+          <Field label="Server URL" value={formData.url} type="url"
+            onChange={url => setEdits({ ...edits, url })} />
+          <Field label="超时（毫秒，0 使用默认值）" value={timeoutMs ?? String(formData.timeoutMs)} type="number" onChange={setTimeoutMs} />
           <Field label="API Key Config" value={formData.apiKeyConfig}
-            onChange={(v) => setFormData({ ...formData, apiKeyConfig: v })} />
-        </div>
-        <div className="flex justify-end gap-2 mt-6">
-          <button onClick={onClose}
-            className="panel-control px-4 py-2 text-sm rounded-xl border border-hairline text-t2
-                       hover:bg-hover2 transition-interactive duration-fast
-                       focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring
-                       active:scale-[.98]">取消</button>
-          <button onClick={handleSave}
-            className="panel-control px-4 py-2 text-sm rounded-xl bg-accent2-strong text-white
-                       hover:bg-accent2-hover transition-interactive duration-fast
-                       focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring
-                       active:scale-[.98]">保存</button>
-        </div>
-      </div>
-    </div>
+            onChange={apiKeyConfig => setEdits({ ...edits, apiKeyConfig })} />
+          <p className="text-[13px] text-t3">此目录仅支持 dashscope.aliyuncs.com 的 HTTPS 或 WSS 地址。密钥配置名请留空或填写 llm.providers.dashscope.api-key。自定义服务请使用 mcp.json。</p>
+          {submitted && error && <p role="alert" className="text-sm text-err">{error}</p>}
+          {!latest && !busy && <Button size="sm" onClick={() => void loadCapabilities()}>重新读取目录</Button>}
+          <div className="flex justify-end gap-2 mt-6">
+            <Button size="sm" onClick={onClose}>取消</Button>
+            <Button type="submit" variant="primary" disabled={!latest}>{busy ? '保存中…' : '保存'}</Button>
+          </div>
+        </fieldset>
+      </form>
+    </Dialog>
   );
 }
 
-function Field({ label, value, onChange, multiline }: {
-  label: string; value: string; onChange: (v: string) => void; multiline?: boolean;
+function Field({ label, value = '', onChange, multiline, type = 'text' }: {
+  label: string; value?: string; onChange: (v: string) => void; multiline?: boolean; type?: 'text' | 'url' | 'number';
 }) {
+  const className = 'block mt-1 w-full p-2 text-sm border border-hairline rounded-xl bg-sunken2 shadow-well text-t1 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring';
   return (
-    <div>
-      <label className="block text-[13px] font-medium text-t3 mb-1">{label}</label>
-      {multiline ? (
-        <textarea value={value} onChange={(e) => onChange(e.target.value)}
-          className="w-full p-2 text-sm border border-hairline rounded-xl bg-sunken2 shadow-well text-t1 h-20
-                     transition-surface duration-fast
-                     focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring" />
-      ) : (
-        <input type="text" value={value} onChange={(e) => onChange(e.target.value)}
-          className="w-full p-2 text-sm border border-hairline rounded-xl bg-sunken2 shadow-well text-t1
-                     transition-surface duration-fast
-                     focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent2-ring" />
-      )}
-    </div>
+    <label className="block text-[13px] font-medium text-t3">
+      {label}
+      {multiline
+        ? <textarea value={value} onChange={e => onChange(e.target.value)} className={className} rows={3} />
+        : <input type={type} required={type !== 'text'} value={value} onChange={e => onChange(e.target.value)}
+            {...(type === 'number' ? { min: 0, max: Number.MAX_SAFE_INTEGER, step: 1 } : {})} className={className} />}
+    </label>
   );
 }

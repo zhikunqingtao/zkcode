@@ -68,6 +68,16 @@ impl SearchBackend for McpSearchBackend {
                     "MCP server 'zhipu-websearch' is not connected",
                 ));
             }
+            if !manager
+                .published_tools(&connection)
+                .iter()
+                .any(|tool| tool.name == ZHIPU_WEB_SEARCH_TOOL)
+            {
+                return Err(SearchBackendError::new(
+                    "WEB_SEARCH_UNAVAILABLE",
+                    "MCP search tool is not published",
+                ));
+            }
             search_connected(&connection, request).await
         })
     }
@@ -77,6 +87,18 @@ async fn search_connected(
     connection: &McpServerConnection,
     request: SearchRequest,
 ) -> Result<Vec<SearchResult>, SearchBackendError> {
+    // During tools/list refresh, the previous published directory remains
+    // visible but the transport has revoked its tools until rediscovery.
+    if !connection
+        .tools()
+        .iter()
+        .any(|tool| tool.name == ZHIPU_WEB_SEARCH_TOOL)
+    {
+        return Err(SearchBackendError::new(
+            "WEB_SEARCH_UNAVAILABLE",
+            "MCP search tool is no longer advertised",
+        ));
+    }
     let limit = request.limit;
     let call = connection.call_tool(
         ZHIPU_WEB_SEARCH_TOOL,
@@ -220,6 +242,7 @@ fn map_result(row: &Value, rank: usize) -> Option<SearchResult> {
         .unwrap_or(ZHIPU_WEB_SEARCH_SERVER)
         .to_owned();
     Some(SearchResult {
+        content: None,
         title,
         url,
         snippet,
@@ -287,6 +310,7 @@ mod tests {
         let results = search_connected(
             &connection,
             SearchRequest {
+                include_content: false,
                 query: "rust security".to_owned(),
                 limit: 2,
             },
@@ -296,6 +320,20 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "Rust Security");
         assert_eq!(results[0].source, "Example");
+        // The fixture still accepts this RPC. Clearing discovery must prevent
+        // it reaching the transport even while the server is connected.
+        connection.set_tools(Vec::new());
+        let error = search_connected(
+            &connection,
+            SearchRequest {
+                include_content: false,
+                query: "rust security".into(),
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "WEB_SEARCH_UNAVAILABLE");
         connection.close().await;
     }
 
@@ -323,6 +361,7 @@ mod tests {
             let results = search_connected(
                 &connection,
                 SearchRequest {
+                    include_content: false,
                     query: "Rust programming language official website".to_owned(),
                     limit: 1,
                 },

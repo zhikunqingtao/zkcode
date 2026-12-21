@@ -2,7 +2,6 @@
 能力域注册表 + 依赖探测 — §4.14 / §2.4.3
 
 每个能力域独立可选，缺少依赖时优雅降级而非崩溃。
-P0/P1 仅启用 CODE_INTEL + FILE_PROCESSING 两个核心域。
 """
 
 import asyncio
@@ -25,7 +24,6 @@ class CapabilityDomain(Enum):
 
     已降级移除的能力域（由替代方案覆盖）:
     - SECURITY: BashTool 安全分析功能已覆盖 (~90%)
-    - CODE_QUALITY: BashTool 代码质量检查功能已覆盖 (~85%)
     - VISUALIZATION: LLM 直接生成 Mermaid/SVG 可视化内容
     - DOC_GENERATION: LLM 直接生成 Markdown/文档内容
     """
@@ -45,11 +43,19 @@ class CapabilityInfo:
     required_packages: list[str]
     min_versions: dict[str, str] = field(default_factory=dict)
     system_binaries: list[str] = field(default_factory=list)
-    smoke_test: str = ""
+    smoke_test: Optional[Callable[[], None]] = field(default=None, repr=False)
     async_smoke_test: Optional[Callable[[], Coroutine]] = field(default=None, repr=False)
     router_module: str = ""
     is_available: bool = False
     unavailable_reason: str = ""
+
+
+def _check_tree_sitter() -> None:
+    """The Python package may import even when its compiled grammar is incompatible."""
+    from services.tree_sitter_service import TreeSitterService
+    parser = TreeSitterService()
+    if not any(s.name == "probe" for s in parser.extract_symbols("fn probe() {}", "rust")):
+        raise RuntimeError("Rust grammar unavailable")
 
 
 # 能力域注册表
@@ -59,6 +65,7 @@ CAPABILITY_REGISTRY: Dict[CapabilityDomain, CapabilityInfo] = {
         name="代码智能",
         required_packages=["tree_sitter", "tree_sitter_languages", "rope", "jedi"],
         min_versions={"tree_sitter": "0.21.0", "tree_sitter_languages": "1.10.0"},
+        smoke_test=_check_tree_sitter,
         router_module="routers.code_intel",
     ),
     CapabilityDomain.GIT_ENHANCED: CapabilityInfo(
@@ -87,16 +94,17 @@ CAPABILITY_REGISTRY: Dict[CapabilityDomain, CapabilityInfo] = {
     CapabilityDomain.CODE_QUALITY: CapabilityInfo(
         domain=CapabilityDomain.CODE_QUALITY,
         name="代码质量分析",
-        required_packages=["radon", "pygount"],
+        required_packages=["radon", "pygount", "tree_sitter", "tree_sitter_languages"],
         min_versions={"radon": "6.0.1", "pygount": "1.8.0"},
+        smoke_test=_check_tree_sitter,
         router_module="routers.code_quality",
     ),
     CapabilityDomain.ANALYSIS: CapabilityInfo(
         domain=CapabilityDomain.ANALYSIS,
         name="分析服务",
-        required_packages=["httpx", "libcst", "networkx"],
+        required_packages=["httpx", "libcst", "networkx", "tree_sitter", "tree_sitter_languages"],
         min_versions={"libcst": "1.1.0", "networkx": "3.2"},
-        smoke_test="import networkx; import libcst",
+        smoke_test=_check_tree_sitter,
         router_module="routers.analysis",
     ),
     CapabilityDomain.HTTP_API: CapabilityInfo(
@@ -121,7 +129,7 @@ def check_capability(info: CapabilityInfo) -> bool:
     for pkg in info.required_packages:
         try:
             importlib.import_module(pkg)
-        except ImportError:
+        except (ImportError, OSError):
             missing.append(pkg)
     if missing:
         reasons.append(f"缺少 Python 包: {', '.join(missing)}")
@@ -141,11 +149,18 @@ def check_capability(info: CapabilityInfo) -> bool:
         if shutil.which(binary) is None:
             reasons.append(f"缺少系统二进制: {binary}")
 
+    if not reasons and info.smoke_test is not None:
+        try:
+            info.smoke_test()
+        except Exception as error:
+            reasons.append(f"tree-sitter 语法探测失败 ({type(error).__name__})")
+
     if reasons:
         info.is_available = False
         info.unavailable_reason = "; ".join(reasons)
         return False
     info.is_available = True
+    info.unavailable_reason = ""
     return True
 
 

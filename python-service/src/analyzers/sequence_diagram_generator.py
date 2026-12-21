@@ -72,6 +72,7 @@ class SequenceDiagramGenerator:
         """
         self._project_root = project_root
         self._builder = CallGraphBuilder()
+        self._skip_tests = True
         self._graph: Optional[nx.DiGraph] = None
 
     # ── 公共 API ──────────────────────────────────────────
@@ -178,7 +179,8 @@ class SequenceDiagramGenerator:
 
     def _ensure_graph(self, skip_tests: bool = True) -> None:
         """构建调用图（如果尚未构建）"""
-        if self._graph is None:
+        if self._graph is None or self._skip_tests != skip_tests:
+            self._skip_tests = skip_tests
             self._graph = self._builder.build(
                 self._project_root, skip_tests=skip_tests,
             )
@@ -213,6 +215,22 @@ class SequenceDiagramGenerator:
         if self._graph is None:
             return []
 
+        method, _, route_path = target.strip().partition(" ")
+        if not route_path.startswith("/"):
+            method, route_path = "", target
+        exact = [
+            node_id for node_id, attrs in self._graph.nodes(data=True)
+            if any(route["path"] == route_path and (not method or route["http_method"] == method.upper())
+                   for route in attrs.get("routes", []))
+        ]
+        if exact:
+            return exact
+        if "/" in target and any("routes" in attrs for _, attrs in self._graph.nodes(data=True)):
+            return []
+        target = target.replace("::", ".").removeprefix("crate.")
+        qualified = [node for node in self._graph if node == target or node.endswith("." + target)]
+        if qualified or "." in target:
+            return qualified[:3]
         target_lower = target.lower().strip("/")
         # 如果 target 是方法签名，提取方法名
         method_name = target.split(".")[-1] if "." in target else target

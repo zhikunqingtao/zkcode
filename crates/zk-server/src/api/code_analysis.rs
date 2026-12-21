@@ -500,10 +500,10 @@ pub(crate) async fn analyze_endpoints(
         languages.is_empty()
             || languages
                 .iter()
-                .any(|lang| !matches!(lang.as_str(), "python" | "java" | "typescript"))
+                .any(|lang| !matches!(lang.as_str(), "python" | "java" | "typescript" | "rust"))
     }) {
         return Err(ApiError::validation(
-            "languages must contain python, java or typescript",
+            "languages must contain python, java, typescript or rust",
         ));
     }
     let binding = bind(&state, &headers, &body.scope).await?;
@@ -669,11 +669,11 @@ pub(crate) async fn change_impact(
     }
     if !matches!(
         path.extension().and_then(|v| v.to_str()),
-        Some("py" | "java" | "ts" | "tsx" | "js" | "jsx")
+        Some("py" | "java" | "ts" | "tsx" | "js" | "jsx" | "rs")
     ) {
         return Err(ApiError::validation_with_code(
             "ANALYSIS_LANGUAGE_UNSUPPORTED",
-            "Use the configured Rust LSP for Rust semantic requests; this graph analyzer supports Python, Java and TypeScript/JavaScript",
+            "Static change impact supports Rust, Python, Java and TypeScript/JavaScript",
         ));
     }
     let upstream = with_binding(

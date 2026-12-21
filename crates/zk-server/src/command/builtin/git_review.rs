@@ -12,6 +12,18 @@ use crate::command::traits::{Command, CommandResult, CommandType};
 /// 审查提示词里差异正文的截断上限（旧 `truncate(fullDiff, 8000)`）。
 const MAX_REVIEW_DIFF_LENGTH: usize = 8_000;
 
+/// Keep both entry points grounded in the user's scope and real execution paths.
+const REVIEW_DIMENSIONS: &str = "仅在指定范围内沿实际调用链检查与改动相关的维度：\n\
+    1. 🐛 Bug 风险：空指针、资源泄漏、逻辑错误\n\
+    2. 🔒 安全漏洞：注入、越权、敏感数据暴露\n\
+    3. ⚡ 性能问题：N+1 查询、内存分配、死循环\n\
+    4. 📐 代码规范与可维护性：命名、结构、重复代码、单一职责\n\
+    5. 🧪 测试覆盖建议：缺失的边界场景、回归测试\n\
+    6. 架构边界与 API 契约：职责归属、依赖方向、调用方和实现的参数及返回约定\n\
+    7. 并发安全：共享状态、锁顺序、竞态、重复提交与取消时序\n\
+    8. 错误处理与恢复：异常传播、部分失败、回滚、重试与幂等\n\
+    对每个发现给出严重级别（高/中/低）、代码位置、触发条件、实际影响和具体修复建议。将尚无证据的风险与已核实的缺陷分开。";
+
 /// 单条 Git 命令的执行上限（旧 `process.waitFor(5, TimeUnit.SECONDS)`）。
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -49,14 +61,7 @@ impl Command for GitReviewCommand {
             let work_dir = ctx.working_dir.as_str();
 
             if !args.trim().is_empty() {
-                return CommandResult::text(format!(
-                    "请按以下用户要求进行代码审查，只审查、不修改文件。\n\
-                     以用户指定的比较对象、文件范围和排除项为准。\n\
-                     只有未指定比较对象时，才默认审查范围内的当前本地变更：已暂存、未暂存及未跟踪文件；明确排除的部分不纳入。\n\
-                     先确定范围，再通过现有工具读取必要内容，不预取排除文件的正文。\n\
-                     无法读取指定比较对象时说明原因，不自行换成其他比较对象。\n\
-                     工具失败或材料不完整时说明未覆盖部分，不能声称全部审完。\n\n本次用户要求：\n{args}"
-                ));
+                return CommandResult::text(scoped_review_prompt(args));
             }
             let diff = run_git(work_dir, &["diff"]).await;
             let staged = run_git(work_dir, &["diff", "--cached"]).await;
@@ -65,38 +70,50 @@ impl Command for GitReviewCommand {
                     "读取未暂存或已暂存差异失败，本次尚未完成审查，请检查仓库后重试。",
                 );
             };
-            let diff_chars = diff.chars().count().min(
-                MAX_REVIEW_DIFF_LENGTH - staged.chars().count().min(MAX_REVIEW_DIFF_LENGTH / 2),
-            );
-            let staged_chars = staged
-                .chars()
-                .count()
-                .min(MAX_REVIEW_DIFF_LENGTH - diff_chars);
-            let section = |label, text: &str, limit| {
-                if text.trim().is_empty() {
-                    format!("{label}差异预览：\n该部分未见差异")
-                } else {
-                    format!("{label}差异预览：\n```diff\n{}\n```", truncate(text, limit))
-                }
-            };
-            CommandResult::text(format!(
-                "请对以下代码变更进行审查，从以下维度评估:\n\
-                 以下只是已跟踪文件的未暂存/已暂存差异预览，未跟踪文件尚未核验。\n\
-                 先核对文件范围；使用 git status --short 与 git ls-files --others --exclude-standard 等现有工具检查未跟踪文件，再按必要性读取正文。不要自动上传全部未跟踪文件。\n\
-                 预览标记“已截断”时，按文件继续读取必要 diff；未暂存与已暂存版本分别判断，同一文件存在两种版本时，不把工作区文件内容当作暂存区内容。\n\
-                 只审查、不修改；范围外资料、读取失败和未完成部分必须明确说明。\n\
-                 仅在相关集合均检查后才能说“没有待审查的变更”或“全部审完”。\n\
-                 1. 🐛 Bug 风险：空指针、资源泄漏、逻辑错误\n\
-                 2. 🔒 安全漏洞：注入、越权、敏感数据暴露\n\
-                 3. ⚡ 性能问题：N+1 查询、内存分配、死循环\n\
-                 4. 📐 代码规范：命名、结构、重复代码、单一职责\n\
-                 5. 🧪 测试覆盖建议：缺失的边界场景、回归测试\n\n\
-                 对每个发现给出严重级别（高/中/低）和具体修复建议。\n\n{}\n\n{}\n",
-                section("未暂存", &diff, diff_chars),
-                section("已暂存", &staged, staged_chars)
-            ))
+            CommandResult::text(changes_review_prompt(&diff, &staged))
         })
     }
+}
+
+fn scoped_review_prompt(args: &str) -> String {
+    format!(
+        "请按以下用户要求进行代码审查，只审查、不修改文件。\n\
+         以用户指定的比较对象、文件范围和排除项为准。\n\
+         只有未指定比较对象时，才默认审查范围内的当前本地变更：已暂存、未暂存及未跟踪文件；明确排除的部分不纳入。\n\
+         先确定范围，再通过现有工具读取必要内容，不预取排除文件的正文。\n\
+         无法读取指定比较对象时说明原因，不自行换成其他比较对象。\n\
+         工具失败或材料不完整时说明未覆盖部分，不能声称全部审完。\n\
+         {REVIEW_DIMENSIONS}\n\n本次用户要求：\n{args}"
+    )
+}
+
+fn changes_review_prompt(diff: &str, staged: &str) -> String {
+    let diff_chars = diff
+        .chars()
+        .count()
+        .min(MAX_REVIEW_DIFF_LENGTH - staged.chars().count().min(MAX_REVIEW_DIFF_LENGTH / 2));
+    let staged_chars = staged
+        .chars()
+        .count()
+        .min(MAX_REVIEW_DIFF_LENGTH - diff_chars);
+    let section = |label, text: &str, limit| {
+        if text.trim().is_empty() {
+            format!("{label}差异预览：\n该部分未见差异")
+        } else {
+            format!("{label}差异预览：\n```diff\n{}\n```", truncate(text, limit))
+        }
+    };
+    format!(
+        "请对以下代码变更进行审查，从以下维度评估:\n\
+         以下只是已跟踪文件的未暂存/已暂存差异预览，未跟踪文件尚未核验。\n\
+         先核对文件范围。使用 git status --short 与 git ls-files --others --exclude-standard 等现有工具检查未跟踪文件，再按必要性读取正文。不要自动上传全部未跟踪文件。\n\
+         预览标记“已截断”时，按文件继续读取必要 diff。未暂存与已暂存版本分别判断，同一文件存在两种版本时，不把工作区文件内容当作暂存区内容。\n\
+         只审查、不修改。范围外资料、读取失败和未完成部分必须明确说明。\n\
+         仅在相关集合均检查后才能说“没有待审查的变更”或“全部审完”。\n\
+         {REVIEW_DIMENSIONS}\n\n{}\n\n{}\n",
+        section("未暂存", diff, diff_chars),
+        section("已暂存", staged, staged_chars)
+    )
 }
 
 /// Git 命令的公共守卫（旧 `GitCommandGuard.requireRepositoryRoot` + 各命令
@@ -206,6 +223,30 @@ mod tests {
     use crate::command::traits::{CommandResult, CommandType};
     use crate::command::{CommandContext, CommandRegistry};
     use crate::state::AppState;
+
+    #[test]
+    fn review_dimensions_apply_to_both_scopes_without_expanding_the_requested_scope() {
+        let request = "只审查 main...HEAD 中的 src/a  b.rs，排除 docs";
+        let scoped = super::scoped_review_prompt(request);
+        let default = super::changes_review_prompt("+workspace", "+index");
+        for prompt in [&scoped, &default] {
+            for term in [
+                "架构边界",
+                "API 契约",
+                "并发安全",
+                "错误处理与恢复",
+                "触发条件",
+            ] {
+                assert!(prompt.contains(term), "missing {term}");
+            }
+            assert!(prompt.contains("只审查、不修改"));
+        }
+        assert!(scoped.ends_with(request));
+        assert!(!scoped.contains("差异预览"));
+        assert!(default.contains("未跟踪文件尚未核验"));
+        assert!(default.contains("+workspace"));
+        assert!(default.contains("+index"));
+    }
 
     async fn run(working_dir: &str) -> CommandResult {
         let ctx = CommandContext::of("s-1", working_dir, "kimi-k3", AppState::for_tests());

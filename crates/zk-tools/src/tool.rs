@@ -315,6 +315,9 @@ pub struct FileArtifactReceipt {
     pub sealed_hash: String,
     /// Byte count of the exact content passed to the atomic writer.
     pub file_size: u64,
+    /// This write persisted its preimage for undo.
+    #[serde(default)]
+    pub history_recorded: bool,
 }
 
 impl FileArtifactReceipt {
@@ -327,6 +330,7 @@ impl FileArtifactReceipt {
         operation: &str,
         sealed_hash: Option<&str>,
         file_size: usize,
+        history_recorded: bool,
     ) -> Option<Self> {
         if !matches!(operation, "created" | "modified") {
             return None;
@@ -354,6 +358,7 @@ impl FileArtifactReceipt {
             operation: operation.to_owned(),
             sealed_hash,
             file_size,
+            history_recorded,
         })
     }
 }
@@ -408,6 +413,7 @@ pub struct ToolContext {
     working_dir: PathBuf,
     session_id: Option<String>,
     tool_use_id: Option<String>,
+    pub(crate) assistant_message_id: Option<String>,
     run_id: Option<String>,
     /// Canonical file target bound by the authorization decision for this
     /// invocation. Built-in writers compare this identity again immediately
@@ -454,6 +460,7 @@ impl ToolContext {
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             session_id: None,
             tool_use_id: None,
+            assistant_message_id: None,
             run_id: None,
             authorized_write_path: None,
             authorized_shell_cwd: None,
@@ -479,6 +486,7 @@ impl ToolContext {
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             session_id: None,
             tool_use_id: None,
+            assistant_message_id: None,
             run_id: None,
             authorized_write_path: None,
             authorized_shell_cwd: None,
@@ -502,8 +510,8 @@ impl ToolContext {
         self
     }
 
-    /// 指定工具调用 ID（快照 `message_id` 列的写入值，对照旧
-    /// `trackAppliedEdit(…, context.toolUseId(), …)`）。
+    /// The individual provider call remains the owner of its tool result.
+    /// Standalone tools without an assistant message use this ID for snapshots too.
     #[must_use]
     pub fn with_tool_use_id(mut self, tool_use_id: impl Into<String>) -> Self {
         self.tool_use_id = Some(tool_use_id.into());
@@ -526,6 +534,13 @@ impl ToolContext {
     #[must_use]
     pub fn tool_use_id(&self) -> Option<&str> {
         self.tool_use_id.as_deref()
+    }
+
+    /// A single undo checkpoint spans all writes in an assistant batch.
+    pub(crate) fn snapshot_message_id(&self) -> Option<String> {
+        self.assistant_message_id
+            .clone()
+            .or_else(|| self.tool_use_id.clone())
     }
 
     /// 指定 Run ID（持久交互的归属 Run，对照旧 `ToolUseContext.currentRunId`）。
@@ -852,6 +867,19 @@ impl ToolContext {
     }
 }
 
+/// Scheduling within one provider turn. This is independent of authorization
+/// and of the physical executor's cross-run workspace leases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchMode {
+    /// Finish before admitting the next call (default).
+    Serial,
+    /// Independent observations may overlap.
+    Independent,
+    /// Read-only agents and task queries may overlap. Task mutations are
+    /// ordered so a following query observes the change or submission.
+    Task,
+}
+
 /// 工具抽象（object-safe：注册表持有 `Arc<dyn Tool>`）。
 ///
 /// 对照旧 `Tool.java` 接口形状；`execute` 返回 [`BoxFuture`] 而非
@@ -912,6 +940,12 @@ pub trait Tool: Send + Sync {
         true
     }
 
+    /// Whether this leaf can mutate project files or launch a workspace process.
+    /// Remote effects still require normal authorization and an execution slot.
+    fn needs_workspace_write_lease(&self, input: &serde_json::Value) -> bool {
+        !self.is_read_only(input)
+    }
+
     /// Trusted local policy for exposing a runtime-discovered tool to child
     /// Agents. This is deliberately not inferred from a tool name or from
     /// untrusted remote metadata.
@@ -940,6 +974,17 @@ pub trait Tool: Send + Sync {
     ///
     /// 2.5 授权链据此判 `SAFE` 与 effects 集合。
     fn is_read_only(&self, _input: &serde_json::Value) -> bool {
+        false
+    }
+
+    /// Only native bindings declare their scheduling semantics.
+    fn batch_mode(&self, _input: &serde_json::Value) -> BatchMode {
+        BatchMode::Serial
+    }
+
+    /// Only the bound implementation can interpret its execution receipt.
+    /// A failed prerequisite can stop queued siblings, never running peers.
+    fn stops_batch(&self, _output: &ToolOutput) -> bool {
         false
     }
 

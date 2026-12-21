@@ -42,6 +42,16 @@ pub struct FileSnapshotRecord {
     pub created_at: String,
 }
 
+/// A checkpoint listing never needs the saved file body.
+pub struct FileSnapshotHeader {
+    /// Assistant turn (or explicit rewind checkpoint).
+    pub message_id: Option<String>,
+    /// Canonical path within that checkpoint.
+    pub file_path: String,
+    /// Timestamp of the first preimage.
+    pub created_at: String,
+}
+
 /// 快照行 SELECT（列清单与 [`map_snapshot_row`] 互锁）。
 const SNAPSHOT_SELECT: &str = "SELECT id, session_id, message_id, file_path, content, \
                                original_bytes, operation, created_at FROM file_snapshots";
@@ -88,6 +98,40 @@ fn map_snapshot_row(
 }
 
 impl crate::Db {
+    /// Read only the first checkpoint per turn/path, in stable capture order.
+    ///
+    /// # Errors
+    /// The session must exist and temporary sessions must still be live.
+    pub async fn file_snapshot_headers(
+        &self,
+        session: &str,
+    ) -> Result<Vec<FileSnapshotHeader>, DbError> {
+        let session = session.to_owned();
+        let memory = self.memory_content_store();
+        self.with_reader(move |conn| {
+            if crate::content::session_retention(conn, &session)?
+                == crate::content::ContentRetention::Ephemeral
+                && !memory.has_live_scope(&session)
+            {
+                return Err(DbError::Invalid("EPHEMERAL_CONTENT_EXPIRED".into()));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT message_id,file_path,min(created_at) FROM file_snapshots
+                 WHERE session_id=?1 GROUP BY message_id,file_path
+                 ORDER BY min(created_at),min(rowid)",
+            )?;
+            let rows = stmt.query_map([session], |row| {
+                Ok(FileSnapshotHeader {
+                    message_id: row.get(0)?,
+                    file_path: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
     /// 落一条写前文件快照（对齐旧 `FileSnapshotRepository.save`）。
     ///
     /// 返回新生成的主键。`created_at` 由本层取当前时刻（旧系统同样在

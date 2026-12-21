@@ -33,16 +33,24 @@ def valid():
 def fetch():
     return {"id": 1}
 `);
-// Only the disposable workspace is committed; never the user's repository.
-const execute = promisify(execFile);
-const git = (...args) => execute('git', ['-C', workspace, '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', ...args], {
-    timeout: 10_000, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
-});
-await git('init', '--quiet');
-await git('config', 'user.name', 'Analysis E2E');
-await git('config', 'user.email', 'fixture@example.invalid');
-await git('add', '--', 'api.py');
-await git('commit', '--quiet', '-m', 'feat: native analysis fixture');
+await writeFile(path.join(workspace, 'lib.rs'), `// 路由与调用图
+use axum::{routing::get, Router};
+fn router() { Router::new().route("/items", get(list_items)); }
+async fn list_items() -> usize { item_count() }
+fn item_count() -> usize { 3 }
+`);
+if (process.env.ZK_ANALYSIS_E2E_NO_GIT !== '1') {
+    // Only the disposable workspace is committed; never the user's repository.
+    const execute = promisify(execFile);
+    const git = (...args) => execute('git', ['-C', workspace, '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', ...args], {
+        timeout: 10_000, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    });
+    await git('init', '--quiet');
+    await git('config', 'user.name', 'Analysis E2E');
+    await git('config', 'user.email', 'fixture@example.invalid');
+    await git('add', '--', 'api.py');
+    await git('commit', '--quiet', '-m', 'feat: native analysis fixture');
+}
 const child = spawn(binary, [], {
     cwd: workspace,
     stdio: 'inherit',
@@ -54,13 +62,13 @@ const child = spawn(binary, [], {
         ZK_CORS_ALLOWED_ORIGINS: `http://127.0.0.1:${process.env.ZK_E2E_FRONTEND_PORT}`,
         ZK_PYTHON_ENABLED: 'true', ZK_PYTHON_UDS: path.join(fixture, 'p.sock'),
         ZK_PYTHON_SERVICE_DIR: path.join(repository, 'python-service'),
-        ZK_PYTHON_CMD: path.join(repository, 'python-service/.venv/bin/python'),
+        ZK_PYTHON_CMD: process.env.ZK_ANALYSIS_TEST_PYTHON || path.join(repository, 'python-service/.venv/bin/python'),
         ZK_STATIC_DIR: path.join(repository, 'crates/zk-server/resources/static'),
         ZK_SNAPSHOT_DIR: path.join(fixture, 'snapshots'),
         ZK_SCRATCHPAD_SYSTEM_ROOT: path.join(fixture, 'scratchpad'),
         MCP_REGISTRY_PATH: path.join(fixture, 'mcp.json'),
         ZK_LOG_FILE: path.join(fixture, 'server.jsonl'), ZK_LOG: 'warn',
-        ZK_DEFAULT_MODEL: 'qwen3.8-max-0902', ZK_LLM_API_KEY: 'unused-static-analysis-fixture',
+        ZK_DEFAULT_MODEL: 'dashscope/qwen4-max', ZK_LLM_API_KEY: 'unused-static-analysis-fixture',
         ZK_DEMO_CREDENTIAL_DB: path.join(repository, 'configuration/bootstrap/demo-credentials.db'),
         ZK_DEV_ALLOW_DEMO_CREDENTIAL: '0', ZK_LLM_BASE_URL: 'http://127.0.0.1:1/v1',
         ZK_AGENT_ENABLED: 'false', ZK_AGENT_WRITE_ENABLED: 'false',

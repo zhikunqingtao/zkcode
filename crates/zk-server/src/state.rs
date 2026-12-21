@@ -22,7 +22,6 @@ use crate::api::dialog::DialogRegistry;
 use crate::authz::AuthzStack;
 use crate::command::CommandRegistry;
 use crate::config::Config;
-use crate::cost::AtomicCostTracker;
 use crate::cron_runtime::{CronScheduler, SqliteCronService};
 use crate::mcp::{
     HubHealthObserver, HubProgressTracker, InMemoryApproval, RegistryToolSink, TrustFileApproval,
@@ -137,11 +136,6 @@ pub struct AppState {
     /// 物，装配即含全部内建命令）。WS `slash_command` 分发与后续命令目录面
     /// 共用同一实例——运行时 `register` / `unregister` 对两侧立即可见。
     pub commands: Arc<CommandRegistry>,
-    /// 会话/全局费用累加器（Batch 0 Step 0-6；旧 `CostTrackerService` 单例）。
-    ///
-    /// 引擎的 `CostTracker` 端口（[`crate::engine_bridge::wire_engine`] 注入）
-    /// 与 `/cost` 命令读**同一实例**：分叉会让命令恒读到零成本。
-    pub costs: Arc<AtomicCostTracker>,
     /// MCP 客户端管理器的惰性单例格（Batch 4B；旧 `McpClientManager`
     /// `@Component` + `SmartLifecycle` 单例）。
     ///
@@ -316,6 +310,11 @@ impl AppState {
         let registry =
             crate::api::llm_keys::build_provider_registry(&self.config, &catalog, &db_keys)
                 .map_err(|_| "cannot rebuild provider registry from stored keys".to_owned())?;
+        let aliases = crate::api::config::load_stored_user_config(self)
+            .await
+            .map_err(|_| "cannot read configured model aliases".to_owned())?
+            .model_aliases;
+        let registry = registry.with_model_aliases(&aliases);
 
         if durable_changed {
             let keys_json = serde_json::to_string(&db_keys)
@@ -562,7 +561,6 @@ impl AppState {
             run_tool_scopes,
             tool_session_state: Arc::new(ToolSessionState::new()),
             commands: Arc::new(CommandRegistry::with_builtin_commands()),
-            costs: Arc::new(AtomicCostTracker::new()),
             mcp: Arc::new(OnceLock::new()),
             repl_services,
             mcp_contexts: Arc::default(),
@@ -644,13 +642,12 @@ impl AppState {
         self.startup_epoch.load(Ordering::Acquire)
     }
 
-    /// Automatic recovery is deliberately unavailable until root continuation
-    /// and attached-child recovery can be installed as one coherent parent chain.
-    /// A child-only executor is insufficient: restart reconciliation also removes
-    /// the parent's in-process waiter, so its result could never wake the model.
+    /// Only one-shot, tool-free reports from verified read-only roots may resume.
     #[must_use]
-    pub const fn safe_recovery_executable(&self) -> bool {
-        false
+    pub fn safe_recovery_executable(&self) -> bool {
+        self.config.auto_resume_safe_tasks
+            && self.startup_epoch() > 0
+            && self.conversation().is_some()
     }
 
     /// Return the process-wide durable TaskRuntime used by every execution
@@ -674,11 +671,24 @@ impl AppState {
     /// initializing the tool registry while the composition root is building it.
     #[must_use]
     pub(crate) fn shared_workspace_executable(&self) -> bool {
-        self.config.agent_enabled
-            && self.config.agent_write_enabled
-            && self.config.shared_workspace_enabled
-            && self.agent_runtime.get().is_some()
-            && self.execution_supervisor.workspace_leases_ready()
+        self.shared_workspace_blocker().is_none()
+    }
+
+    /// First unmet deployment prerequisite, also used by session tool settings.
+    pub(crate) fn shared_workspace_blocker(&self) -> Option<&'static str> {
+        if !self.config.agent_enabled {
+            Some("ZK_AGENT_ENABLED")
+        } else if !self.config.agent_write_enabled {
+            Some("ZK_AGENT_WRITE_ENABLED")
+        } else if !self.config.shared_workspace_enabled {
+            Some("ZK_SHARED_WORKSPACE_ENABLED")
+        } else if self.agent_runtime.get().is_none() {
+            Some("AGENT_RUNTIME_UNAVAILABLE")
+        } else if !self.execution_supervisor.workspace_leases_ready() {
+            Some("WORKSPACE_LEASE_UNAVAILABLE")
+        } else {
+            None
+        }
     }
 
     /// Whether explicitly enabled teams can use the one durable Agent runtime.
@@ -788,7 +798,7 @@ impl AppState {
                     )))
                     .resolver(zk_mcp::McpConfigurationResolver::new(Some(
                         std::path::PathBuf::from(&self.config.workspace_default_root),
-                    )))
+                    )).with_host_profiles(self.config.mcp_profiles.clone()))
                     .registry(Arc::clone(&self.mcp_capabilities))
                     .credential_resolver(credential_resolver)
                     .health_observer(observer)
@@ -958,7 +968,7 @@ mod tests {
         };
         assert!(has_seed_key);
         assert_eq!(
-            state.providers.load().resolve_provider("qwen3.8-max"),
+            state.providers.load().resolve_provider("qwen4-max"),
             Some("dashscope-token-plan")
         );
     }
@@ -1193,7 +1203,7 @@ mod tests {
             state
                 .providers
                 .load()
-                .resolve_provider("qwen3.8-max")
+                .resolve_provider("qwen4-max")
                 .is_none()
         );
     }

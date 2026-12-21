@@ -977,6 +977,19 @@ impl WsHub {
         }
     }
 
+    pub(crate) fn dispatch_skill(
+        &self,
+        conn_id: &str,
+        session_id: &str,
+        prompt: String,
+        options: zk_engine::ConversationRunOptions,
+    ) {
+        let engine = Arc::clone(&self.inner.engine.read().expect("engine lock"));
+        if let Some(rejection) = engine.try_on_skill(session_id, prompt, options) {
+            self.push_direct(conn_id, rejection);
+        }
+    }
+
     // ── cleanup（旧 cleanupStaleEntries） ─────────────────────────────────
 
     /// 启动周期清理任务（main 装配时调用一次；句柄由调用方持有控制生命周期）。

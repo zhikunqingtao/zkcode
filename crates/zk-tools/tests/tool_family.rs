@@ -173,26 +173,26 @@ async fn bash_timeout_kills_and_reports_137() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `Bash` 大输出：30 000 字符预览上限 + `[Output truncated]` 尾注。
+/// `Bash` 大输出：包含截断标记与末尾诊断的 30 000 字符预览。
 #[tokio::test]
 async fn bash_truncates_large_output() {
     let root = workspace("bash-truncate");
     let output = call(
         Arc::new(BashTool),
         json!({
-            "command": "line=$(printf 'y%.0s' $(seq 1 80)); for i in $(seq 1 2000); do echo \"$line\"; done"
+            "command": "line=$(printf 'y%.0s' $(seq 1 80)); for i in $(seq 1 2000); do echo \"$line\"; done; echo FINAL"
         }),
         &root,
     )
     .await;
     assert!(!output.is_error, "content: {}", output.content);
     assert!(
-        output.content.ends_with("[Output truncated]"),
+        output.content.ends_with("FINAL\n") && output.content.contains("chars omitted"),
         "tail: {:?}",
         &output.content[output.content.len().saturating_sub(40)..]
     );
     assert!(
-        output.content.chars().count() <= 30_000 + "\n[Output truncated]".chars().count(),
+        output.content.chars().count() <= 30_000,
         "chars: {}",
         output.content.chars().count()
     );

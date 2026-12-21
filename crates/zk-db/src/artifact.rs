@@ -415,17 +415,8 @@ impl Db {
         run_id: &str,
     ) -> Result<Option<ArtifactManifestRecord>, DbError> {
         let run_id = run_id.to_owned();
-        self.with_reader(move |conn| {
-            let id = conn
-                .query_row(
-                    "SELECT manifest_id FROM artifact_manifests WHERE run_id=?1",
-                    [run_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            id.map_or(Ok(None), |id| load_manifest(conn, &id))
-        })
-        .await
+        self.with_reader(move |conn| manifest_for_run(conn, &run_id))
+            .await
     }
 
     /// Find a manifest by primary key.
@@ -916,6 +907,61 @@ pub(crate) fn invalidate_verification_in_current_write(
          DROP TABLE artifact_stale_tasks;",
     )?;
     Ok(())
+}
+
+fn manifest_for_run(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+) -> Result<Option<ArtifactManifestRecord>, DbError> {
+    let id = conn
+        .query_row(
+            "SELECT manifest_id FROM artifact_manifests WHERE run_id=?1",
+            [run_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    id.map_or(Ok(None), |id| load_manifest(conn, &id))
+}
+
+/// One last registered write per path on this exact attempt. Pre-edit
+/// snapshots alone cannot establish a write and new files have no snapshot.
+pub(crate) fn shared_workspace_changes(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    config: &str,
+) -> Result<Option<Value>, DbError> {
+    let config: Value = serde_json::from_str(config)?;
+    if config["isolation"] != "sharedWorkspace" || config["allowWriteTools"] != true {
+        return Ok(None);
+    }
+    let Some(paths) = config["writePaths"].as_array() else {
+        return Ok(None);
+    };
+    let manifest = manifest_for_run(conn, run_id)?;
+    let mut files = Vec::new();
+    if let Some(record) = &manifest {
+        for entry in &record.entries {
+            let Some(invocation_id) = &entry.producer_invocation_id else {
+                continue;
+            };
+            let Ok(path) = Path::new(&entry.canonical_path).strip_prefix(&record.workspace_root)
+            else {
+                continue;
+            };
+            if let Some(path) = path.to_str()
+                && paths.iter().any(|allowed| allowed == path)
+            {
+                files.push(serde_json::json!({
+                    "path":path, "operation":entry.operation, "artifactId":entry.artifact_id,
+                    "producerInvocationId":invocation_id
+                }));
+            }
+        }
+    }
+    Ok(Some(serde_json::json!({
+        "scope":"lastRegisteredWritePerPath", "runId":run_id,
+        "manifestId":manifest.map(|m| m.manifest_id), "files":files
+    })))
 }
 
 pub(crate) fn load_manifest(

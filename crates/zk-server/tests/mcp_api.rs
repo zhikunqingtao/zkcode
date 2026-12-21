@@ -190,7 +190,8 @@ async fn service_catalog_loads_persisted_switch_and_exposes_no_credentials() {
     assert_eq!(service["enabled"], false);
     assert_eq!(service["status"], "disabled");
     assert_eq!(service["toolCount"], 0);
-    assert_eq!(service.as_object().unwrap().len(), 6);
+    assert_eq!(service["tools"], serde_json::json!([]));
+    assert_eq!(service.as_object().unwrap().len(), 7);
     assert!(service.get("headers").is_none());
     assert!(service.get("url").is_none());
 

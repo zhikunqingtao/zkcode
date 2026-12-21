@@ -15,8 +15,22 @@
 - 多 Agent 协作：可靠的 attached 子 Agent；Team/Swarm 在统一运行时门禁通过前失败关闭
 - MCP Client/Server、Python UDS sidecar、Playwright 浏览器回放
 - 多 LLM Provider：DashScope、DeepSeek、Moonshot、Kimi Code、OpenRouter、ZenMux、Zhipu、MiniMax、Anthropic、OpenAI 等
-- 默认模型：`qwen3.8-max-0902`（普通 DashScope）；另内置百炼订阅模型 `qwen3.8-max`、`qwen3.8-flash`，以及智谱模型 `glm-5.3-flash`
+- 多供应商模式默认使用百炼订阅的 `deepseek-v4.1-flash`。只有普通 DashScope 密钥时默认使用 `dashscope/qwen4-max`。
+- Qwen 4 Max、GLM-5.4、MiniMax M4 的按量和订阅渠道分别配置。选择模型时请核对渠道和[对应的模型 ID](docs/configuration.md#模型目录与渠道)。
+- OpenAI 直连与 ZenMux 的 GPT-6.3 Astra 使用 Responses API。ZenMux 的 Claude 图文对话支持流式输出和工具调用后的签名续传。
 - GFM/工作区图片渲染，以及基于 DashScope 的语音输入和助手消息朗读
+
+## 2026 年 12 月能力同步
+
+- 模型选择器使用当前可用目录，支持模型档位和渠道切换。会话详情可查看每轮用量、缓存、速度和费用估算。参阅[模型配置](docs/configuration.md#模型目录与渠道)和[统计口径](docs/configuration.md#用量与费用)。
+- 在聊天输入框键入 `/`，选择 `/advisor`、`/symbols`、`/blame`、`/explain`、`/bug-hunter`、`/security-scan` 或 `/pr-review`。选择命令会填入草稿，补充目标后发送。分析仍经过当前会话的工具权限和预算检查。
+- [WebSearch](docs/configuration.md#websearch) 可显式选择 DeepSeek 搜索。需要在手机上使用 Mac 工作区时，参阅[个人设备访问](docs/mobile-access.md)。
+- 在会话列表里选择“按任务状态查找”，可以按标题、工作目录或要求搜索。在会话详情的“最近一次任务”核对交付文件、验证结果和遗留问题。
+- 使用 LSP 的 `changeImpact` 查看修改范围的直接调用者。在[外部 MCP 服务](docs/configuration.md#外部-mcp-服务)中按需配置 GitHub、Context7 或阿里云只读工具。
+- 在[当前会话执行设置](docs/configuration.md#会话工具范围)中限制下一轮工具。活动面板可恢复工具记录、保存审查意见并显式运行检查。参阅[执行链路复查与实测](docs/migration/2026-12-execution-review.md)。
+- [全树复查与行为验证](docs/migration/2026-12-behavior-review.md)提供来源清单、测试边界和 SWE-bench 复现方式。
+- [迁移清单与验收范围](docs/migration/2026-12-native-parity.md)列出上游版本、Rust 实现位置和保留差异。
+- [运行时迁移与本地验收](docs/migration/2026-12-runtime-completion.md)说明长任务设置、后台 Agent、协作写入、临时网站检查和中断恢复，并列出验证结果与复核命令。
 
 ## 2026 年 10 月能力同步
 
@@ -44,8 +58,6 @@
   绝对或相对路径。本地路径通过 Session 文件预览接口读取，不会直接暴露给浏览器。
 - 输入区可通过“引用本地文件路径”选择任意本机文件。选择器不上传文件内容，
   仅将规范化后的绝对路径随消息发送给模型服务商；Word、PDF 等二进制文件不会因此自动解析。
-- `qwen3.8-flash` 支持思考、图片和工具调用；内置 GLM 视觉模型已更新为
-  `glm-5.3-flash`。旧模型配置保持兼容；可用性仍取决于配置的供应商。
 - 语音输入使用 `qwen3-asr-flash`，录音最长 120 秒；助手消息完成后可使用
   `qwen3-tts-flash`、`Cherry` 音色朗读可见正文。
 - ASR/TTS 只使用普通 DashScope 密钥（设置项 `dashscope` 或
@@ -184,8 +196,8 @@ sudo 缓存、免密授权或 `SUDO_ASKPASS` 时使用。
 | 分类 | 关键变量 |
 |---|---|
 | 服务器 | `ZK_HOST`、`ZK_PORT`、`ZK_LOG` |
-| LLM Provider | `LLM_PROVIDER_{NAME}_API_KEY`（DashScope / DeepSeek / Moonshot / Zhipu / MiniMax / Anthropic / OpenAI） |
-| 默认模型 | `ZK_DEFAULT_MODEL`（默认 `qwen3.8-max-0902`） |
+| LLM Provider | `LLM_PROVIDER_{NAME}_API_KEY`，例如 `LLM_PROVIDER_MINIMAX_API_KEY` 和 `LLM_PROVIDER_MINIMAX_TOKEN_PLAN_API_KEY` |
+| 默认模型 | `ZK_DEFAULT_MODEL`（默认 `deepseek-v4.1-flash`，按已配置的渠道选择可用模型） |
 | Python 侧车 | `ZK_PYTHON_ENABLED`、`BROWSER_TYPE` |
 | 功能门控 | `ZK_AGENT_ENABLED`、`ZK_AGENT_WRITE_ENABLED`、`ZK_SHARED_WORKSPACE_ENABLED`、`ZK_AUTO_RESUME_SAFE_TASKS`、`ZK_SWARM_ENABLED` |
 | Feature Flags | `ZK_FEATURE_THINKING_MODE`、`ZK_FEATURE_COORDINATOR_MODE` 等 |
@@ -202,7 +214,8 @@ sudo 缓存、免密授权或 `SUDO_ASKPASS` 时使用。
 
 ## 预置 MCP 服务
 
-zkcode 当前预置了 17 个阿里云百炼 MCP 服务、共 83 个工具，注册表中均默认启用。
+内置目录含 17 个百炼服务、83 个工具。未设置偏好时，服务层开放高德地图、智谱搜索、QwenImage 和 WanVideo，其余 13 个可在 MCP 管理中按需开启。工具还需通过能力开关、凭据、连接和权限检查。已保存的用户选择优先。
+另有 [GitHub、Context7、阿里云运维接入](docs/configuration.md#外部-mcp-服务)，需独立配置并启用。
 没有配置百炼 API Key 时会跳过远端连接，不影响核心对话、代码编辑和本地工具使用。
 
 | MCP 服务 | 传输 | 能力 | 工具数 |

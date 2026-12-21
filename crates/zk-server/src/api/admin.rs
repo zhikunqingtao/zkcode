@@ -128,6 +128,17 @@ pub(crate) async fn login(
         .into_response()
 }
 
+/// Check the same explicit admin credentials for status and protected reports.
+pub(super) fn authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(hash) = state.config.admin_password_hash.as_deref() else {
+        return false;
+    };
+    admin_cookie_value(headers)
+        .is_some_and(|cookie| constant_time_eq(hash.as_bytes(), cookie.as_bytes()))
+        || bearer_token(headers)
+            .is_some_and(|token| constant_time_eq(hash.as_bytes(), sha256_hex(&token).as_bytes()))
+}
+
 /// `GET /api/admin/status`——登录态查询（旧 `status` L103-129）。
 ///
 /// 认证判定二选一：Cookie 值 == 配置哈希，或 `Bearer` token 的 `SHA-256` ==
@@ -142,28 +153,9 @@ pub(crate) async fn status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Json<serde_json::Value> {
-    let configured_hash = state.config.admin_password_hash.as_deref();
-    let mut authenticated = false;
-
-    if let Some(hash) = configured_hash {
-        // Cookie 校验：值直接就是哈希，定长比较。
-        if let Some(cookie) = admin_cookie_value(&headers)
-            && constant_time_eq(hash.as_bytes(), cookie.as_bytes())
-        {
-            authenticated = true;
-        }
-        // Bearer token 校验：先哈希 token 再比较（旧 L116-122）。
-        if !authenticated && let Some(token) = bearer_token(&headers) {
-            let token_hash = sha256_hex(&token);
-            if constant_time_eq(hash.as_bytes(), token_hash.as_bytes()) {
-                authenticated = true;
-            }
-        }
-    }
-
     Json(json!({
-        "authenticated": authenticated,
-        "configured": configured_hash.is_some(),
+        "authenticated": authenticated(&state, &headers),
+        "configured": state.config.admin_password_hash.is_some(),
         "timestamp": now_iso(),
     }))
 }

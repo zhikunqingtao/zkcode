@@ -97,23 +97,174 @@ impl ChatProvider for Provider {
         ))
     }
 }
+fn scripted_provider(replies: &[&str], gate: bool) -> Arc<Provider> {
+    Arc::new(Provider {
+        replies: Mutex::new(replies.iter().map(|s| (*s).into()).collect()),
+        requests: Mutex::new(Vec::new()),
+        entered: Notify::new(),
+        release: Arc::new(Notify::new()),
+        gate,
+    })
+}
 async fn setup(
     replies: &[&str],
     gate: bool,
 ) -> (Arc<Engine>, Arc<Provider>, Arc<Sink>, Db, String) {
     let db = Db::open_in_memory().unwrap();
     let session = db.create_session("qwen3.8-max-0902", "/tmp").await.unwrap();
-    let provider = Arc::new(Provider {
-        replies: Mutex::new(replies.iter().map(|s| (*s).into()).collect()),
-        requests: Mutex::new(Vec::new()),
-        entered: Notify::new(),
-        release: Arc::new(Notify::new()),
-        gate,
-    });
+    let provider = scripted_provider(replies, gate);
     let sink = Arc::new(Sink::default());
     let engine = Arc::new(Engine::new(db.clone(), provider.clone(), sink.clone()));
     (engine, provider, sink, db, session.id)
 }
+
+/// Recreate a long transcript without replaying real tools. The first call lost
+/// its receipt; the same provider ID is reused in subsequent, independent turns.
+async fn seed_long_reads(db: &Db, session: &str) {
+    use zk_db::{MessageRole, NewMessage, StoredBlock};
+    let user = |block| NewMessage {
+        role: MessageRole::User,
+        content: vec![block],
+        meta: None,
+        stop_reason: None,
+        input_tokens: 0,
+        output_tokens: 0,
+    };
+    db.append_message(
+        session,
+        user(StoredBlock::Text {
+            text: "keep TQ-8531\r\n".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    for i in 0..=105 {
+        let call = StoredBlock::ToolUse {
+            id: "read".into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path":format!("{i}.txt")}),
+        };
+        db.append_message(
+            session,
+            NewMessage::assistant(vec![call], Some("tool_use".into()), None),
+        )
+        .await
+        .unwrap();
+        if i > 0 {
+            db.append_message(
+                session,
+                user(StoredBlock::ToolResult {
+                    tool_use_id: "read".into(),
+                    content: format!("file {i} ").repeat(25),
+                    is_error: i == 105,
+                    metadata: None,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_long_session_reopens_with_original_user_and_scoped_tool_outcomes() {
+    let root = std::env::temp_dir().join(format!("zk-long-session-{}", uuid::Uuid::new_v4()));
+    let path = root.join("data.db");
+    let (session, cancelled, original) = {
+        let db = Db::open(&path).unwrap();
+        let session = db
+            .create_session("qwen3.8-max-0902", root.to_str().unwrap())
+            .await
+            .unwrap()
+            .id;
+        seed_long_reads(&db, &session).await;
+        let original = db.get_session(&session).await.unwrap().unwrap().messages;
+        let provider = scripted_provider(&["discarded response"], true);
+        let engine = Arc::new(Engine::new(
+            db.clone(),
+            provider.clone(),
+            Arc::new(Sink::default()),
+        ));
+        let job = engine.spawn_user_message(&session, "inspect".into());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.entered.notified(),
+        )
+        .await
+        .unwrap();
+        engine.interrupt(&session, "userCancelled");
+        job.await.unwrap();
+        let cancelled = db
+            .find_latest_root_run_by_session(&session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        (session, cancelled.id, original)
+    };
+    let db = Db::open(&path).unwrap();
+    let provider = scripted_provider(&["resumed"], false);
+    let engine = Arc::new(Engine::new(
+        db.clone(),
+        provider.clone(),
+        Arc::new(Sink::default()),
+    ));
+    let service = zk_engine::ConversationService::new(engine, db.clone());
+    let result = service
+        .execute_with_options(
+            &session,
+            "continue".into(),
+            zk_engine::ConversationRunOptions {
+                model_override: Some("kimi-k3".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(result.result, "resumed");
+    let stored = db.get_session(&session).await.unwrap().unwrap();
+    assert_eq!(stored.model, "qwen3.8-max-0902");
+    assert_eq!(&stored.messages[..original.len()], original.as_slice());
+    assert_eq!(
+        db.find_run_by_id(&cancelled).await.unwrap().unwrap().status,
+        "cancelled"
+    );
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.model, "kimi-k3");
+        let users: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| m.role == zk_llm::Role::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users, ["keep TQ-8531\r\n", "inspect", "continue"]);
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("discarded response"))
+        );
+        let results: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| m.role == zk_llm::Role::Tool)
+            .collect();
+        assert_eq!(results.len(), 106);
+        assert!(results[0].content.contains("outcome unknown"));
+        assert_eq!(results[0].tool_result_is_error(), Some(true));
+        assert_eq!(results[1].content, zk_engine::CLEARED_MESSAGE);
+        assert_eq!(results[1].tool_result_is_error(), Some(false));
+        assert!(results[105].content.starts_with("file 105 "));
+        assert_eq!(results[105].tool_result_is_error(), Some(true));
+    }
+    drop(service);
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn steering_is_durable_idempotent_and_applied_at_next_model_boundary() {
     let (engine, provider, sink, db, session) =
@@ -180,6 +331,95 @@ async fn steering_is_durable_idempotent_and_applied_at_next_model_boundary() {
         1
     );
 }
+
+#[tokio::test]
+async fn steering_queued_during_team_wait_is_committed_once() {
+    let (engine, provider, sink, db, session) =
+        setup(&["early answer", "final answer"], true).await;
+    db.create_team(
+        "team",
+        &session,
+        serde_json::json!({"maxWorkers":1,"taskQueueSize":1}),
+    )
+    .await
+    .unwrap();
+    let job = engine.spawn_user_message(&session, "initial request".into());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        provider.entered.notified(),
+    )
+    .await
+    .unwrap();
+    let owner = provider.requests.lock().unwrap()[0]
+        .execution
+        .clone()
+        .unwrap();
+    db.enqueue_team_work(
+        "team",
+        &session,
+        &owner.task_id,
+        &owner.run_id,
+        "dispatch",
+        vec![serde_json::json!({"prompt":"waiting for a worker"})],
+    )
+    .await
+    .unwrap();
+    provider.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        loop {
+            if db
+                .latest_agent_checkpoint(&owner.run_id)
+                .await
+                .unwrap()
+                .is_some_and(|checkpoint| checkpoint.messages["reason"] == "parentWaiting")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    engine.handle_client_message(
+        &session,
+        ClientMessage::RunInput {
+            request_id: "queued".into(),
+            text: "Use the new requirement".into(),
+            meta: None,
+        },
+    );
+    sink.wait_for("run_input_queued", 1).await;
+    db.stop_team("team", false).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(6), job)
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]
+            .messages
+            .iter()
+            .filter(|message| message.content == "Use the new requirement")
+            .count(),
+        1
+    );
+    let events = sink.events.lock().unwrap();
+    let messages = events
+        .iter()
+        .find_map(|event| match event {
+            ServerMessage::MessageComplete {
+                committed_messages, ..
+            } => committed_messages.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    let queued = messages.iter().filter(|message| {
+        matches!(message, zk_protocol::Message::User { uuid, .. } if uuid == "steering:queued")
+    });
+    assert_eq!(queued.count(), 1);
+}
+
 #[tokio::test]
 async fn empty_final_answer_gets_one_durable_recovery_then_fails() {
     let (engine, provider, _, db, session) = setup(&["", "[collapsed]"], false).await;

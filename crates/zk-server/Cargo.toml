@@ -60,6 +60,7 @@ arc-swap = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
+httpdate = "1"
 bytes = { workspace = true }
 reqwest = { workspace = true }
 # 2.6 `WebBrowser` 截图落盘：Python 侧回传 base64 PNG，需解码后原子写文件

@@ -766,6 +766,9 @@ impl OperationAnalyzerRegistry {
             "isBackground".into(),
             input_bool(input, "is_background", false).into(),
         );
+        if input_bool(input, "temporary_service", false) {
+            authorization_input.insert("temporaryService".into(), true.into());
+        }
         if let Some(declarations) = input.get("declared_outputs") {
             authorization_input.insert("declaredOutputs".into(), declarations.clone());
         }

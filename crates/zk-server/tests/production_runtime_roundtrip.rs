@@ -85,6 +85,7 @@ impl ChatProvider for ScriptedProvider {
 
 #[derive(Default)]
 struct AttachedAgentProvider {
+    edit_file: bool,
     calls: AtomicUsize,
     requests: Mutex<Vec<ChatRequest>>,
 }
@@ -105,45 +106,73 @@ impl ChatProvider for AttachedAgentProvider {
         request: ChatRequest,
         _cancel: CancellationToken,
     ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.edit_file && call == 4 {
+            let receipt = request
+                .messages
+                .iter()
+                .find(|message| message.role == Role::Tool)
+                .map(|message| serde_json::from_str::<serde_json::Value>(&message.content).unwrap())
+                .unwrap();
+            let edits = &receipt["workspaceChanges"]["files"];
+            assert_eq!(edits.as_array().unwrap().len(), 1);
+            assert_eq!(edits[0]["path"], "child.txt");
+            assert_eq!(edits[0]["operation"], "modified");
+        }
         self.requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(request);
-        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let tool = |id: &str, name: &str, input: serde_json::Value| {
+            vec![
+                ProviderEvent::ToolUseStart {
+                    id: id.into(),
+                    name: name.into(),
+                },
+                ProviderEvent::ToolInputDelta {
+                    id: id.into(),
+                    delta: input.to_string(),
+                },
+                ProviderEvent::Finish {
+                    finish_reason: FinishReason::ToolUse,
+                    usage: None,
+                },
+                ProviderEvent::UsageUpdate {
+                    usage: Usage {
+                        input_tokens: 10,
+                        output_tokens: 2,
+                        ..Usage::default()
+                    },
+                },
+            ]
+        };
         let events = match call {
             0 => {
-                let input = serde_json::json!({
+                let mut input = serde_json::json!({
                     "prompt": "produce the deterministic child result",
                     "description": "attached production fixture",
                     "waitMode": "terminal",
-                    "isolation": "readOnly"
-                })
-                .to_string();
-                vec![
-                    ProviderEvent::ToolUseStart {
-                        id: "agent-call-1".to_owned(),
-                        name: "Agent".to_owned(),
-                    },
-                    ProviderEvent::ToolInputDelta {
-                        id: "agent-call-1".to_owned(),
-                        delta: input,
-                    },
-                    ProviderEvent::Finish {
-                        finish_reason: FinishReason::ToolUse,
-                        usage: None,
-                    },
-                    ProviderEvent::UsageUpdate {
-                        usage: Usage {
-                            input_tokens: 10,
-                            output_tokens: 2,
-                            cache_read_input_tokens: 0,
-                            cache_creation_input_tokens: 0,
-                        },
-                    },
-                ]
+                    "isolation": if self.edit_file { "sharedWorkspace" } else { "readOnly" }
+                });
+                if self.edit_file {
+                    input["writePaths"] = serde_json::json!(["child.txt"]);
+                }
+                tool("agent-call-1", "Agent", input)
             }
-            1 => text_completion(CHILD_ANSWER, 8, 3),
-            2 => text_completion(PARENT_ANSWER, 14, 4),
+            1 if self.edit_file => tool(
+                "child-read",
+                "Read",
+                serde_json::json!({"file_path":"child.txt"}),
+            ),
+            2 if self.edit_file => tool(
+                "child-edit",
+                "Edit",
+                serde_json::json!({
+                    "file_path":"child.txt","old_string":"before","new_string":"after"
+                }),
+            ),
+            1 | 3 => text_completion(CHILD_ANSWER, 8, 3),
+            2 | 4 => text_completion(PARENT_ANSWER, 14, 4),
             other => panic!("unexpected scripted provider call {other}"),
         };
         Ok(Box::pin(futures::stream::iter(events)))
@@ -285,6 +314,7 @@ impl ChatProvider for ParallelAttachedAgentProvider {
                 output_tokens: 8,
                 cache_read_input_tokens: 0,
                 cache_creation_input_tokens: 0,
+                ..Usage::default()
             },
         });
         Ok(Box::pin(futures::stream::iter(events)))
@@ -331,13 +361,13 @@ impl ChatProvider for MissingUsageAgentProvider {
     }
 }
 
-#[derive(Default)]
-struct ChildBudgetFailureProvider {
+struct ChildFailureProvider {
+    failure: &'static str,
     calls: AtomicUsize,
 }
 
 /// Produces complete, authoritative usage that is slightly above the child's
-/// 20% cost allocation. Unlike [`ChildBudgetFailureProvider`], this exercises
+/// 20% cost allocation. Unlike [`ChildFailureProvider`], this exercises
 /// the post-response settlement path rather than a synthetic provider error.
 #[derive(Default)]
 struct AuthoritativeChildCostOverrunProvider {
@@ -415,15 +445,16 @@ impl ChatProvider for AuthoritativeChildCostOverrunProvider {
                     output_tokens: 2,
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0,
+                    ..Usage::default()
                 },
             },
         ])))
     }
 }
 
-impl ChatProvider for ChildBudgetFailureProvider {
+impl ChatProvider for ChildFailureProvider {
     fn provider_name(&self) -> &'static str {
-        "scripted-child-budget-failure"
+        "scripted-child-failure"
     }
 
     fn chat_stream(
@@ -435,19 +466,19 @@ impl ChatProvider for ChildBudgetFailureProvider {
         let events = match call {
             0 => {
                 let input = serde_json::json!({
-                    "prompt": "fail with the scripted child budget code",
-                    "description": "child budget terminal consistency fixture",
+                    "prompt": "fail with the scripted child error",
+                    "description": "child terminal consistency fixture",
                     "waitMode": "terminal",
                     "isolation": "readOnly"
                 })
                 .to_string();
                 vec![
                     ProviderEvent::ToolUseStart {
-                        id: "budget-agent-call".to_owned(),
+                        id: "failing-agent".to_owned(),
                         name: "Agent".to_owned(),
                     },
                     ProviderEvent::ToolInputDelta {
-                        id: "budget-agent-call".to_owned(),
+                        id: "failing-agent".to_owned(),
                         delta: input,
                     },
                     ProviderEvent::Finish {
@@ -460,6 +491,7 @@ impl ChatProvider for ChildBudgetFailureProvider {
                             output_tokens: 2,
                             cache_read_input_tokens: 0,
                             cache_creation_input_tokens: 0,
+                            ..Usage::default()
                         },
                     },
                 ]
@@ -467,7 +499,7 @@ impl ChatProvider for ChildBudgetFailureProvider {
             1 => vec![
                 ProviderEvent::Error {
                     error: ProviderError::Config {
-                        message: "COST_BUDGET_EXHAUSTED".to_owned(),
+                        message: self.failure.to_owned(),
                     },
                 },
                 // The registry treats a non-parse error as fatal. Keeping a
@@ -480,11 +512,12 @@ impl ChatProvider for ChildBudgetFailureProvider {
                         output_tokens: 1,
                         cache_read_input_tokens: 0,
                         cache_creation_input_tokens: 0,
+                        ..Usage::default()
                     }),
                 },
             ],
             2 => text_completion("parent observed child failure", 8, 2),
-            other => panic!("unexpected child budget provider call {other}"),
+            other => panic!("unexpected child failure provider call {other}"),
         };
         Ok(Box::pin(futures::stream::iter(events)))
     }
@@ -498,6 +531,7 @@ struct IncidentProvider {
     released: Arc<AtomicBool>,
     child_started: [Notify; 8],
     child_release: [Arc<Notify>; 8],
+    independent_read: Notify,
     root_calls: AtomicUsize,
     child_calls: AtomicUsize,
     resumed_calls: AtomicUsize,
@@ -511,11 +545,58 @@ impl IncidentProvider {
             released: Arc::new(AtomicBool::new(false)),
             child_started: std::array::from_fn(|_| Notify::new()),
             child_release: std::array::from_fn(|_| Arc::new(Notify::new())),
+            independent_read: Notify::new(),
             root_calls: AtomicUsize::new(0),
             child_calls: AtomicUsize::new(0),
             resumed_calls: AtomicUsize::new(0),
             follow_up_calls: AtomicUsize::new(0),
         }
+    }
+
+    // One held child leaves provider capacity for the parent to read a file.
+    fn independent_step(
+        &self,
+        request: &ChatRequest,
+        latest_user: &str,
+    ) -> Option<Vec<ProviderEvent>> {
+        if latest_user != format!("{INCIDENT_ROOT_PREFIX}background:7") {
+            return None;
+        }
+        let id = "independent-7";
+        if let Some(read) = request
+            .messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(id))
+        {
+            assert!(
+                read.content.contains("independent proof"),
+                "{:?}",
+                read.content
+            );
+            self.independent_read.notify_one();
+            return None;
+        }
+        Some(vec![
+            ProviderEvent::ToolUseStart {
+                id: id.into(),
+                name: "Read".into(),
+            },
+            ProviderEvent::ToolInputDelta {
+                id: id.into(),
+                delta: r#"{"file_path":"parent.txt"}"#.into(),
+            },
+            ProviderEvent::Finish {
+                finish_reason: FinishReason::ToolUse,
+                usage: None,
+            },
+            ProviderEvent::UsageUpdate {
+                usage: Usage {
+                    input_tokens: 8,
+                    output_tokens: 2,
+                    ..Usage::default()
+                },
+            },
+        ])
     }
 
     fn follow_up_completion(
@@ -627,6 +708,9 @@ impl ChatProvider for IncidentProvider {
             .iter()
             .any(|message| message.role == Role::Tool)
         {
+            if let Some(events) = self.independent_step(&request, &latest_user) {
+                return Ok(Box::pin(futures::stream::iter(events)));
+            }
             self.resumed_calls.fetch_add(1, Ordering::SeqCst);
             return Ok(Box::pin(futures::stream::iter(text_completion(
                 "parent consumed durable child result",
@@ -683,6 +767,7 @@ impl ChatProvider for IncidentProvider {
                     output_tokens: 2,
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0,
+                    ..Usage::default()
                 },
             },
         ])))
@@ -704,18 +789,19 @@ fn text_completion(text: &str, input_tokens: i64, output_tokens: i64) -> Vec<Pro
                 output_tokens,
                 cache_read_input_tokens: 0,
                 cache_creation_input_tokens: 0,
+                ..Usage::default()
             },
         },
     ]
 }
 
 #[derive(Default)]
-struct TimeoutPartialProvider {
+struct InterruptedChildProvider {
     root_calls: AtomicUsize,
-    started: Notify,
+    started: Arc<Notify>,
 }
 
-impl ChatProvider for TimeoutPartialProvider {
+impl ChatProvider for InterruptedChildProvider {
     fn provider_name(&self) -> &'static str {
         "timeout-partial"
     }
@@ -731,13 +817,17 @@ impl ChatProvider for TimeoutPartialProvider {
             .find(|message| message.role == Role::User)
             .map(|message| message.content.as_str())
             .unwrap_or_default();
-        if prompt == "timeout-child" {
-            self.started.notify_one();
+        if prompt == "interrupted-child" {
+            let started = Arc::clone(&self.started);
             return Ok(Box::pin(
-                futures::stream::iter(vec![ProviderEvent::TextDelta {
+                futures::stream::iter([ProviderEvent::TextDelta {
                     text: "recoverable timed-out finding".to_owned(),
                 }])
-                .chain(futures::stream::pending()),
+                .chain(futures::stream::once(async move {
+                    // Wait until the consumer has read the partial answer.
+                    started.notify_one();
+                    std::future::pending().await
+                })),
             ));
         }
         if prompt == "successful-child" {
@@ -749,7 +839,7 @@ impl ChatProvider for TimeoutPartialProvider {
         }
         if self.root_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             let mut events = Vec::new();
-            for prompt in ["timeout-child", "successful-child"] {
+            for prompt in ["interrupted-child", "successful-child"] {
                 events.push(ProviderEvent::ToolUseStart {
                     id: prompt.to_owned(),
                     name: "Agent".to_owned(),
@@ -765,23 +855,29 @@ impl ChatProvider for TimeoutPartialProvider {
                     output_tokens: 3,
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0,
+                    ..Usage::default()
                 }),
             });
             return Ok(Box::pin(futures::stream::iter(events)));
         }
-        let receipts = request
-            .messages
-            .iter()
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            receipts.contains("recoverable timed-out finding"),
-            "{receipts}"
-        );
-        assert!(receipts.contains("successful finding"));
+        for (id, is_error, finding) in [
+            ("interrupted-child", true, "recoverable timed-out finding"),
+            ("successful-child", false, "successful finding"),
+        ] {
+            let receipt = request
+                .messages
+                .iter()
+                .find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some(id))
+                .expect("parent received child receipt");
+            assert!(receipt.content.contains(finding), "{id}");
+            assert_eq!(
+                receipt.metadata.as_ref().unwrap()["toolResultIsError"],
+                is_error,
+                "{id}"
+            );
+        }
         Ok(Box::pin(futures::stream::iter(text_completion(
-            "combined partial and successful findings",
+            "parent handled both child outcomes",
             20,
             5,
         ))))
@@ -789,17 +885,26 @@ impl ChatProvider for TimeoutPartialProvider {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn production_timeout_preserves_partial_and_parent_finishes() {
+    check_interrupted_child(zk_db::run::EXIT_TIMEOUT, TaskStatus::Partial).await;
+}
+
+#[tokio::test]
+async fn child_cancellation_preserves_completed_sibling_and_usage_gate() {
+    check_interrupted_child(zk_db::run::EXIT_USER_CANCELLED, TaskStatus::Cancelled).await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn check_interrupted_child(cause: &str, expected: TaskStatus) {
     let isolated = IsolatedDir::create();
     let workspace = isolated.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let db = Db::open(isolated.path().join("timeout.sqlite3")).unwrap();
-    let provider = Arc::new(TimeoutPartialProvider::default());
+    let provider = Arc::new(InterruptedChildProvider::default());
     let mut providers = ProviderRegistry::new();
     providers.register("scripted", provider.clone(), vec![MODEL.to_owned()]);
     let mut config = Config::test_config();
-    config.default_model = MODEL.to_owned();
+    MODEL.clone_into(&mut config.default_model);
     config.db_path = isolated.path().join("timeout.sqlite3");
     config.workspace_default_root = workspace.to_string_lossy().into_owned();
     config.snapshot_dir = Some(isolated.path().join("snapshots"));
@@ -839,63 +944,71 @@ async fn production_timeout_preserves_partial_and_parent_finishes() {
     tokio::time::timeout(Duration::from_secs(10), provider.started.notified())
         .await
         .unwrap();
-    // Exercise the same durable timeout cause used by TaskRuntime's deadline,
-    // without waiting thirty real minutes. Timer ownership has separate tests.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let tasks = db.find_task_tree_owned(&session.id).await.unwrap();
+    // Commit the healthy sibling before the interruption can invalidate root usage.
+    let tasks = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let tasks = db.find_task_tree_owned(&session.id).await.unwrap();
+            if tasks
+                .iter()
+                .any(|t| t.description == "successful-child" && t.status == TaskStatus::Succeeded)
+            {
+                break tasks;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("healthy Agent settled");
     let child = tasks
         .iter()
-        .find(|t| t.description == "timeout-child")
+        .find(|t| t.description == "interrupted-child")
         .unwrap();
     let root = tasks.iter().find(|t| t.parent_task_id.is_none()).unwrap();
     state
         .task_runtime()
         .cancel_run_with_cause(
             child.current_run_id.as_ref().unwrap(),
-            "timeout",
-            "test deadline",
+            cause,
+            "stop blocked child",
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(45), async {
-        loop {
-            let task = db.find_runtime_task_by_id(&root.id).await.unwrap().unwrap();
-            if task.status.is_terminal() || task.status == TaskStatus::NeedsAttention {
-                assert_eq!(
-                    task.status,
-                    TaskStatus::Succeeded,
-                    "{task:?}; child={:?}; diagnostic={:?}",
-                    db.find_runtime_task_by_id(&child.id).await.unwrap(),
-                    db.find_task_diagnostic(&child.id).await.unwrap()
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("parent completes after timeout cleanup");
+    let frames = tokio::time::timeout(Duration::from_secs(15), read_until_complete(&mut ws))
+        .await
+        .expect("parent settled after interruption");
+    let settled = wait_for_terminal_task(&db, &root.id).await;
     let result = db
         .read_task_result(&child.id, None, 0, 65536)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.result.status, ResultStatus::Partial);
-    assert_eq!(
-        result.result.error_code.as_deref(),
-        Some("SUBAGENT_DEADLINE_EXCEEDED")
-    );
-    assert!(result.content.contains("recoverable timed-out finding"));
-    let final_result = db
-        .read_task_result(&root.id, None, 0, 65536)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        final_result.content,
-        "combined partial and successful findings"
-    );
-    assert_eq!(provider.root_calls.load(Ordering::SeqCst), 2);
+    if expected == TaskStatus::Partial {
+        assert_eq!(result.result.status, ResultStatus::Partial);
+        assert_eq!(
+            result.result.error_code.as_deref(),
+            Some("SUBAGENT_DEADLINE_EXCEEDED")
+        );
+        assert!(result.content.contains("recoverable timed-out finding"));
+        assert_eq!(settled.status, TaskStatus::Succeeded);
+        let final_result = db
+            .read_task_result(&root.id, None, 0, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_result.content, "parent handled both child outcomes");
+        assert_eq!(provider.root_calls.load(Ordering::SeqCst), 2);
+    } else {
+        // Only a cleaned-up timeout qualifies for the unbounded-budget exception.
+        assert_eq!(result.result.status, ResultStatus::Cancelled);
+        assert!(!result.content.contains("recoverable timed-out finding"));
+        assert_eq!(settled.status, TaskStatus::Failed);
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["code"] == "BUDGET_USAGE_INCOMPLETE")
+        );
+        assert_eq!(provider.root_calls.load(Ordering::SeqCst), 1);
+    }
     let root_id = root.id.clone();
     let counts = db.with_reader(move |conn| {
         let started = conn.query_row("SELECT COUNT(*) FROM llm_calls c JOIN tasks t ON t.id=c.task_id WHERE t.root_task_id=?1 AND c.status='started'", [&root_id], |r| r.get::<_, i64>(0))?;
@@ -905,6 +1018,15 @@ async fn production_timeout_preserves_partial_and_parent_finishes() {
         Ok((started, receipts, active, unknown))
     }).await.unwrap();
     assert_eq!(counts, (0, (2, 2), 0, 1));
+    assert_agent_receipt(&db, root, &frames, "interrupted-child", expected).await;
+    assert_agent_receipt(
+        &db,
+        root,
+        &frames,
+        "successful-child",
+        TaskStatus::Succeeded,
+    )
+    .await;
     drop(ws);
     graceful_shutdown_production_server(server, &state, &db).await;
 }
@@ -1053,10 +1175,17 @@ async fn run_prompt_to_completion(mut ws: WsStream, prompt: String) -> Vec<serde
         }),
     )
     .await;
+    let frames = read_until_complete(&mut ws).await;
+    for frame in &frames {
+        assert_ne!(frame["type"], "error", "unexpected engine error: {frame}");
+    }
+    frames
+}
+
+async fn read_until_complete(ws: &mut WsStream) -> Vec<serde_json::Value> {
     let mut frames = Vec::new();
     loop {
-        let frame = next_json(&mut ws).await;
-        assert_ne!(frame["type"], "error", "unexpected engine error: {frame}");
+        let frame = next_json(ws).await;
         let complete = frame["type"] == "message_complete";
         frames.push(frame);
         if complete {
@@ -1216,31 +1345,51 @@ async fn production_wiring_persists_root_completion_before_ws_publication() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // One ordered parent/child/receipt production proof.
 async fn production_wiring_executes_one_attached_agent_through_task_runtime() {
+    check_attached_agent(false).await;
+}
+
+#[tokio::test]
+async fn child_edit_snapshot_belongs_to_the_child_assistant_after_reopen() {
+    check_attached_agent(true).await;
+}
+
+#[allow(clippy::too_many_lines)] // One ordered parent/child/receipt production proof.
+async fn check_attached_agent(edit_file: bool) {
     let isolated = IsolatedDir::create();
     let workspace = isolated.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("create isolated workspace");
+    // Match production workspace registration across the macOS /var alias.
+    let workspace = workspace.canonicalize().unwrap();
     let db =
         Db::open(isolated.path().join("attached.sqlite3")).expect("file SQLite boots final schema");
 
-    let provider = Arc::new(AttachedAgentProvider::default());
+    let file = workspace.join("child.txt");
+    if edit_file {
+        std::fs::write(&file, b"before\r\n").unwrap();
+    }
+    let provider = Arc::new(AttachedAgentProvider {
+        edit_file,
+        ..AttachedAgentProvider::default()
+    });
     let mut providers = ProviderRegistry::new();
     providers.register("scripted", provider.clone(), vec![MODEL.to_owned()]);
 
     let mut config = Config::test_config();
-    config.default_model = MODEL.to_owned();
+    MODEL.clone_into(&mut config.default_model);
     config.db_path = isolated.path().join("attached.sqlite3");
     config.workspace_default_root = workspace.to_string_lossy().into_owned();
     config.snapshot_dir = Some(isolated.path().join("snapshots"));
     config.scratchpad_system_root = isolated.path().join("scratchpad");
     config.mcp_registry_path = isolated.path().join("mcp-capabilities.json");
     config.agent_enabled = true;
+    config.agent_write_enabled = edit_file;
+    config.shared_workspace_enabled = edit_file;
 
     let state = AppState::new_with_ws(db.clone(), config, WsConfig::fast_for_tests())
         .with_providers(providers.with_default_model(MODEL));
     install_runtime_startup_epoch(&state, &db).await;
-    let _engine = wire_engine(&state);
+    let engine = wire_engine(&state);
     let router = build_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1334,6 +1483,7 @@ async fn production_wiring_executes_one_attached_agent_through_task_runtime() {
         .expect("child result exists");
     assert_eq!(child_result.result.status, ResultStatus::Complete);
     assert_eq!(child_result.content, CHILD_ANSWER);
+    assert_eq!(child_result.workspace_changes.is_some(), edit_file);
     let root_result = db
         .read_task_result(&root_task.id, None, 0, 65_536)
         .await
@@ -1372,7 +1522,8 @@ async fn production_wiring_executes_one_attached_agent_through_task_runtime() {
             .map_err(Into::into)
         })
         .expect("read persisted parent/child LLM usage");
-    assert_eq!(persisted_usage, (3, 3));
+    let expected_calls = if edit_file { 5 } else { 3 };
+    assert_eq!(persisted_usage, (expected_calls, expected_calls));
 
     let diagnostic = db
         .find_task_diagnostic(&root_task.id)
@@ -1393,10 +1544,47 @@ async fn production_wiring_executes_one_attached_agent_through_task_runtime() {
         runs[1].session_id, session.id,
         "child transcript is internal"
     );
-    assert_eq!(provider.call_count(), 3);
+    assert_eq!(
+        i64::try_from(provider.call_count()).unwrap(),
+        expected_calls
+    );
+    if edit_file {
+        assert_eq!(std::fs::read(&file).unwrap(), b"after\r\n");
+        assert!(state.file_history.undo_last(&session.id).await.is_none());
+    }
 
     drop(ws);
     graceful_shutdown_production_server(server, &state, &db).await;
+    if edit_file {
+        drop((engine, state, db));
+        let db = Db::open(isolated.path().join("attached.sqlite3")).unwrap();
+        let child = &runs[1].session_id;
+        assert!(
+            db.list_file_snapshots(&session.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let rows = db.list_file_snapshots(child).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let id = rows[0].message_id.as_deref().unwrap();
+        let owner = db.get_message_by_id(id).await.unwrap().unwrap();
+        assert_eq!(owner.role, MessageRole::Assistant);
+        assert_eq!(&owner.session_id, child);
+        assert!(owner.content.iter().any(|block| matches!(block,
+            StoredBlock::ToolUse { id, name, .. } if id == "child-edit" && name == "Edit"
+        )));
+        let history = zk_engine::FileHistoryService::new(db);
+        let files = std::slice::from_ref(&rows[0].file_path);
+        let preview = history.preview_rewind(child, id, files).await.unwrap();
+        assert!(
+            history
+                .confirm_rewind(child, &preview.preview_token)
+                .await
+                .success
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"before\r\n");
+    }
 }
 
 /// A single assistant turn may emit several Agent calls. Creating the first
@@ -1911,22 +2099,119 @@ async fn missing_usage_fails_before_agent_tool_side_effects() {
     graceful_shutdown_production_server(server, &state, &db).await;
 }
 
+// The parent invocation and restored tool message must agree on the child
+// outcome, even when the parent can recover and finish its own work.
+async fn assert_agent_receipt(
+    db: &Db,
+    parent: &zk_db::RuntimeTaskRecord,
+    frames: &[serde_json::Value],
+    id: &'static str,
+    status: TaskStatus,
+) {
+    let is_failure = status != TaskStatus::Succeeded;
+    let receipt = frames
+        .iter()
+        .find(|frame| frame["type"] == "tool_result" && frame["toolUseId"] == id)
+        .expect("parent Agent result");
+    assert_eq!(receipt["result"]["isError"], is_failure);
+    assert_eq!(
+        receipt["result"]["metadata"]["structuredResult"]["status"],
+        status.as_db()
+    );
+    let run_id = parent.current_run_id.clone().unwrap();
+    let (invocation, code): (String, Option<String>) = db
+        .with_reader(move |conn| {
+            conn.query_row(
+                "SELECT status,error_code FROM tool_invocations
+             WHERE run_id=?1 AND tool_name='Agent' AND tool_use_id=?2",
+                [run_id.as_str(), id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    assert_eq!(invocation, if is_failure { "failed" } else { "succeeded" });
+    assert_eq!(code.as_deref(), is_failure.then_some("TOOL_RETURNED_ERROR"));
+    let child_run = receipt["result"]["metadata"]["structuredResult"]["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let events = db
+        .with_reader(move |conn| {
+            let mut query = conn.prepare(
+                "SELECT event_type FROM run_event_log WHERE run_id=?1 AND event_type IN
+             ('task_result_available','ws_agent_completed','ws_agent_failed') ORDER BY seq",
+            )?;
+            Ok(query
+                .query_map([child_run], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .unwrap();
+    let terminal = if is_failure {
+        "ws_agent_failed"
+    } else {
+        "ws_agent_completed"
+    };
+    assert_eq!(events, ["task_result_available", terminal], "{id}");
+    let transcript = db
+        .list_messages(&parent.session_id, None, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    let (error, metadata) = transcript
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|block| match block {
+            StoredBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                metadata,
+                ..
+            } if tool_use_id == id => {
+                Some((*is_error, metadata.as_ref().expect("child task metadata")))
+            }
+            _ => None,
+        })
+        .expect("stored parent Agent result");
+    assert_eq!(error, is_failure, "{id}");
+    assert_eq!(metadata["structuredResult"]["status"], status.as_db());
+}
+
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn child_budget_failure_emits_agent_failed_and_persists_partial_budget_terminal() {
+    check_child_failure("COST_BUDGET_EXHAUSTED", TaskStatus::Partial).await;
+}
+
+#[tokio::test]
+async fn child_provider_failure_marks_parent_agent_receipt_as_error() {
+    check_child_failure(
+        "invalid scripted child provider configuration",
+        TaskStatus::Failed,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn check_child_failure(failure: &'static str, expected: TaskStatus) {
     let isolated = IsolatedDir::create();
     let workspace = isolated.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("create isolated workspace");
-    let db = Db::open(isolated.path().join("child-budget.sqlite3"))
+    let db = Db::open(isolated.path().join("child-failure.sqlite3"))
         .expect("file SQLite boots final schema");
 
-    let provider = Arc::new(ChildBudgetFailureProvider::default());
+    let provider = Arc::new(ChildFailureProvider {
+        failure,
+        calls: AtomicUsize::new(0),
+    });
     let mut providers = ProviderRegistry::new();
     providers.register("scripted", provider.clone(), vec![MODEL.to_owned()]);
 
     let mut config = Config::test_config();
-    config.default_model = MODEL.to_owned();
-    config.db_path = isolated.path().join("child-budget.sqlite3");
+    MODEL.clone_into(&mut config.default_model);
+    config.db_path = isolated.path().join("child-failure.sqlite3");
     config.workspace_default_root = workspace.to_string_lossy().into_owned();
     config.snapshot_dir = Some(isolated.path().join("snapshots"));
     config.scratchpad_system_root = isolated.path().join("scratchpad");
@@ -1960,7 +2245,7 @@ async fn child_budget_failure_emits_agent_failed_and_persists_partial_budget_ter
         serde_json::json!({
             "type": "bind_session",
             "sessionId": session.id,
-            "bindRequestId": "child-budget-bind",
+            "bindRequestId": "child-failure-bind",
             "bindingEpoch": 1,
             "protocolVersion": 4
         }),
@@ -1969,24 +2254,16 @@ async fn child_budget_failure_emits_agent_failed_and_persists_partial_budget_ter
     assert_eq!(next_json(&mut ws).await["type"], "session_restored");
     send_json(
         &mut ws,
-        serde_json::json!({
-            "type": "user_message",
-            "text": "delegate the child budget failure fixture",
-            "attachments": [],
-            "references": []
-        }),
+        serde_json::json!({"type":"user_message","text":"delegate failing child"}),
     )
     .await;
-
-    let mut frames = Vec::new();
-    loop {
-        let frame = next_json(&mut ws).await;
-        let complete = frame["type"] == "message_complete";
-        frames.push(frame);
-        if complete {
-            break;
-        }
-    }
+    let frames = read_until_complete(&mut ws).await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["code"] == "BUDGET_USAGE_INCOMPLETE")
+    );
+    drop(ws);
 
     let tasks = db
         .find_task_tree_owned(&session.id)
@@ -2005,8 +2282,8 @@ async fn child_budget_failure_emits_agent_failed_and_persists_partial_budget_ter
     let failed = frames
         .iter()
         .find(|frame| frame["type"] == "agent_failed" && frame["agentId"] == child_task.id.as_str())
-        .expect("budget rejection publishes AgentFailed");
-    assert_eq!(failed["error"], "COST_BUDGET_EXHAUSTED");
+        .expect("child failure publishes AgentFailed");
+    assert_agent_receipt(&db, root_task, &frames, "failing-agent", expected).await;
     let terminal_cost = frames
         .iter()
         .rev()
@@ -2021,12 +2298,18 @@ async fn child_budget_failure_emits_agent_failed_and_persists_partial_budget_ter
         "the same child must never publish AgentCompleted"
     );
 
-    assert_eq!(child_task.status, TaskStatus::Partial);
+    assert_eq!(child_task.status, expected);
     let child_result = db
         .read_task_result(&child_task.id, None, 0, 65_536)
         .await
         .expect("read child TaskResult")
         .expect("child owns immutable TaskResult");
+    if expected == TaskStatus::Failed {
+        assert_eq!(child_result.result.status, ResultStatus::Error);
+        graceful_shutdown_production_server(server, &state, &db).await;
+        return;
+    }
+    assert_eq!(failed["error"], "COST_BUDGET_EXHAUSTED");
     assert_eq!(child_result.result.status, ResultStatus::Partial);
     assert_eq!(
         child_result.result.error_code.as_deref(),
@@ -2057,7 +2340,6 @@ async fn child_budget_failure_emits_agent_failed_and_persists_partial_budget_ter
         "the synthetic provider error has no authoritative usage to settle"
     );
 
-    drop(ws);
     graceful_shutdown_production_server(server, &state, &db).await;
 }
 
@@ -2151,6 +2433,14 @@ async fn authoritative_child_cost_overrun_remains_complete_usage_and_parent_resu
     assert!(root_task.usage_complete);
     assert_eq!(child_task.status, TaskStatus::Partial);
     assert!(child_task.usage_complete);
+    assert_agent_receipt(
+        &db,
+        root_task,
+        &frames,
+        "authoritative-overrun-agent",
+        TaskStatus::Partial,
+    )
+    .await;
 
     let root_run_id = root_task.current_run_id.as_deref().expect("root Run id");
     let child_run_id = child_task.current_run_id.as_deref().expect("child Run id");
@@ -2294,6 +2584,7 @@ async fn production_incident_four_terminal_and_four_background_agents_are_durabl
     let isolated = IsolatedDir::create();
     let workspace = isolated.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("create isolated workspace");
+    std::fs::write(workspace.join("parent.txt"), "independent proof").unwrap();
     let db =
         Db::open(isolated.path().join("incident.sqlite3")).expect("file SQLite boots final schema");
 
@@ -2408,7 +2699,14 @@ async fn production_incident_four_terminal_and_four_background_agents_are_durabl
             .iter()
             .find(|task| task.parent_task_id.as_deref() == Some(root.id.as_str()))
             .expect("durable attached child Task");
-        assert_eq!(root.status, TaskStatus::WaitingDependencies);
+        assert_eq!(
+            root.status,
+            if mode == "terminal" {
+                TaskStatus::WaitingDependencies
+            } else {
+                TaskStatus::Running
+            }
+        );
         assert_eq!(child.status, TaskStatus::Running);
         let child_from_get = runtime
             .get_owned(session_id, &child.id)
@@ -2464,7 +2762,10 @@ async fn production_incident_four_terminal_and_four_background_agents_are_durabl
             );
         }
 
-        provider.release_child(ordinal);
+        // Keep one background child pending without monopolising the four provider slots.
+        if ordinal != 7 {
+            provider.release_child(ordinal);
+        }
         identities.push(IncidentTaskIdentity {
             session_id: session_id.clone(),
             mode,
@@ -2476,6 +2777,13 @@ async fn production_incident_four_terminal_and_four_background_agents_are_durabl
         });
     }
 
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.independent_read.notified(),
+    )
+    .await
+    .expect("parent reads the workspace before this child finishes");
+    provider.release_child(7);
     identities.sort_by_key(|identity| identity.ordinal);
     let mut all_frames = Vec::with_capacity(CHILDREN);
     for client in clients {
@@ -2597,7 +2905,9 @@ async fn production_incident_four_terminal_and_four_background_agents_are_durabl
     assert_eq!(visible_sessions.sessions.len(), CHILDREN);
     assert_eq!(provider.root_calls.load(Ordering::SeqCst), CHILDREN);
     assert_eq!(provider.child_calls.load(Ordering::SeqCst), CHILDREN);
-    assert_eq!(provider.resumed_calls.load(Ordering::SeqCst), CHILDREN);
+    // A parent may see a completed result immediately or make one provisional turn.
+    let resumed = provider.resumed_calls.load(Ordering::SeqCst);
+    assert!((CHILDREN + 1..=CHILDREN + 4).contains(&resumed));
     assert_eq!(provider.follow_up_calls.load(Ordering::SeqCst), 4);
     for identity in identities
         .iter()
@@ -2639,7 +2949,8 @@ async fn production_incident_four_terminal_and_four_background_agents_are_durabl
             .map_err(Into::into)
         })
         .expect("read incident LLM usage rows");
-    let expected_calls = i64::try_from(CHILDREN * 3 + 4).expect("fixture count fits i64");
+    let expected_calls =
+        i64::try_from(CHILDREN * 2 + resumed + 4 + 1).expect("fixture count fits i64");
     assert_eq!(usage_rows, (expected_calls, expected_calls));
 
     graceful_shutdown_production_server(server, &state, &db).await;
@@ -2744,7 +3055,7 @@ async fn production_task_stop_and_parent_cancel_cascade_settle_without_late_wake
             .find(|task| task.parent_task_id.as_deref() == Some(root.id.as_str()))
             .expect("child Task")
             .clone();
-        assert_eq!(root.status, TaskStatus::WaitingDependencies);
+        assert_eq!(root.status, TaskStatus::Running);
         assert_eq!(child.status, TaskStatus::Running);
         task_pairs.push((root, child));
     }

@@ -152,6 +152,9 @@ impl Tool for OwnedBrowserTool {
     fn child_access(&self) -> zk_tools::ChildToolAccess {
         self.source.child_access()
     }
+    fn needs_workspace_write_lease(&self, input: &Value) -> bool {
+        self.source.needs_workspace_write_lease(input)
+    }
     fn produces_machine_evidence(&self) -> bool {
         true
     }

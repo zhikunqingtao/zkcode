@@ -62,6 +62,7 @@ pub(crate) mod system;
 pub(crate) mod task_diagnostic;
 pub(crate) mod tool;
 pub(crate) mod verify;
+mod verify_baseline;
 pub(crate) mod workbench;
 // ── Batch 2 端点域（Step 2-4~2-7）──
 pub(crate) mod activity;

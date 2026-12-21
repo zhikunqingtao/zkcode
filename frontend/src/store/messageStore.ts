@@ -8,8 +8,12 @@ import { create } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
 import { subscribeWithSelector } from 'zustand/middleware';
 import type { Message, ToolResult, ToolCallState, Usage, TokenWarningPayload } from '@/types';
+import { UNRESOLVED_TOOL } from '@/types';
 import { streamingStore, flushStreamingBuffer } from '@/hooks/useStreamingText';
 import { generateUUID } from '@/utils/uuid';
+import { belongsToRun, projectToolHistory } from './selectors/toolHistory';
+
+export { belongsToRun } from './selectors/toolHistory';
 
 export interface TokenBudgetState {
     pct: number;
@@ -61,73 +65,13 @@ export function runStream(state: Pick<MessageStoreState, 'streamingPartitions'>,
     return state.streamingPartitions.get(`sourceRun:${runId}`) ?? state.streamingPartitions.get(`run:${runId}`);
 }
 
-export function belongsToRun(partition: string | undefined, runId: string): boolean {
-    return partition === `sourceRun:${runId}` || partition === `run:${runId}`;
-}
-
 function toolCallKey(partitionKey: string, toolUseId: string): string {
     return partitionKey === ROOT_RUNTIME_PARTITION
         ? toolUseId : `${partitionKey}\u0000${toolUseId}`;
 }
 
 function isTerminalToolCall(status: ToolCallState['status']): boolean {
-    return status === 'completed' || status === 'error';
-}
-
-/**
- * Child results are durable user-role messages because they must enter the
- * parent's model transcript.  Their tagged payload is runtime input, not a
- * human chat bubble; the task tree renders the same result explicitly.
- */
-function isInternalTaskResultMessage(message: Message): boolean {
-    if (message.type !== 'user' || message.content.length !== 1) return false;
-    const [block] = message.content;
-    if (block.type !== 'text') return false;
-    const text = block.text.trim();
-    return text.startsWith('<task-result ') && text.endsWith('</task-result>');
-}
-
-/**
- * 将持久化的 user/tool_result 投影回对应 tool_use，并从用户可见历史中
- * 移除已被消费的内部 block。这个投影保留同一 user message 中真正的文本/图片。
- */
-function attachCompletedToolResults(messages: Message[]): Message[] {
-    const visibleMessages = messages.filter(message => !isInternalTaskResultMessage(message));
-    const results = new Map<string, ToolResult>();
-    for (const message of visibleMessages) {
-        if (message.type !== 'user') continue;
-        for (const block of message.content) {
-            if (block.type !== 'tool_result') continue;
-            results.set(block.toolUseId, {
-                content: block.content,
-                isError: block.isError,
-                metadata: block.metadata,
-            });
-        }
-    }
-    if (results.size === 0) return visibleMessages;
-    const projected: Message[] = [];
-    for (const message of visibleMessages) {
-        if (message.type === 'user') {
-            const content = message.content.filter(block => block.type !== 'tool_result');
-            if (content.length > 0) projected.push({ ...message, content });
-            continue;
-        }
-        if (message.type !== 'assistant') {
-            projected.push(message);
-            continue;
-        }
-        let changed = false;
-        const content = message.content.map(block => {
-            if (block.type !== 'tool_use') return block;
-            const result = results.get(block.toolUseId);
-            if (!result) return block;
-            changed = true;
-            return { ...block, result };
-        });
-        projected.push(changed ? { ...message, content } : message);
-    }
-    return projected;
+    return status === 'completed' || status === 'error' || status === 'interrupted';
 }
 
 export interface MessageStoreState {
@@ -136,6 +80,7 @@ export interface MessageStoreState {
     steeringMessageIds: Record<string, string[]>;
     markSteeringMessage: (sessionId: string, uuid: string) => void;
     failAllRunningToolCalls: (errorMessage: string, partitionKey?: string) => void;
+    interruptRunningToolCalls: (partitionKey: string, pendingApprovals: ReadonlySet<string>) => void;
     streamingMessageId: string | null;
     streamingContent: string;
     thinkingContent: string;
@@ -157,7 +102,7 @@ export interface MessageStoreState {
     updateToolCallProgress: (toolUseId: string, progress: string, partitionKey?: string) => void;
     completeToolCall: (toolUseId: string, result: ToolResult, partitionKey?: string) => void;
     replaceActiveToolCalls: (calls: RecoveredToolCall[]) => void;
-    restoreSessionSnapshot: (messages: Message[], calls: RecoveredToolCall[]) => void;
+    restoreSessionSnapshot: (messages: Message[], calls: RecoveredToolCall[], activeRunId?: string | null) => void;
     reconcileCommittedRun: (replaceAfterMessageId: string | null, messages: Message[]) => boolean;
     finalizeAssistantSegment: (messageOrPartition?: Extract<Message, {type:'assistant'}> | string, partitionKey?: string, conversation?: boolean) => void;
     finalizeStream: (
@@ -188,6 +133,32 @@ export const useMessageStore = create<MessageStoreState>()(
                 for (const message of d.messages) {
                     if (message.type !== 'assistant' || (d.messagePartitionKeys.get(message.uuid) ?? ROOT_RUNTIME_PARTITION) !== partitionKey) continue;
                     for (const block of message.content) if (block.type === 'tool_use' && block.toolUseId === call.toolUseId && !block.result) block.result = call.result;
+                }
+            }
+        }),
+        interruptRunningToolCalls: (partitionKey, pendingApprovals) => set(d => {
+            // The model transport ended without an execution receipt. Keep
+            // approvals actionable and never manufacture a tool_result.
+            for (const call of d.activeToolCalls.values()) {
+                if ((call.runtimePartitionKey ?? ROOT_RUNTIME_PARTITION) !== partitionKey
+                    || isTerminalToolCall(call.status) || call.result) continue;
+                if (call.status === 'permission_needed' || (call.toolUseId && pendingApprovals.has(call.toolUseId))) {
+                    call.status = 'permission_needed';
+                } else {
+                    call.status = 'interrupted';
+                }
+            }
+            // finalizeStream releases the conversation's partition so sealed
+            // messages remain visible. Preserve exact ownership for late results.
+            for (const message of d.messages) {
+                if (message.type !== 'assistant'
+                    || (d.messagePartitionKeys.get(message.uuid) ?? ROOT_RUNTIME_PARTITION) !== partitionKey) continue;
+                for (const block of message.content) {
+                    if (block.type !== 'tool_use' || block.result || block[UNRESOLVED_TOOL]) continue;
+                    const call = d.activeToolCalls.get(toolCallKey(partitionKey, block.toolUseId));
+                    if (call?.status === 'interrupted' || call?.status === 'permission_needed') {
+                        block[UNRESOLVED_TOOL] = { partitionKey, status: call.status };
+                    }
                 }
             }
         }),
@@ -337,7 +308,7 @@ export const useMessageStore = create<MessageStoreState>()(
             const existing = d.activeToolCalls.get(key);
             // Tool invocation terminal state is immutable in SQLite; mirror that
             // invariant in the live projection when duplicate/late frames arrive.
-            if (existing && isTerminalToolCall(existing.status)) return;
+            if (existing?.status === 'completed' || existing?.status === 'error') return;
             const tc = existing ?? {
                 toolUseId: id,
                 runtimePartitionKey: partitionKey,
@@ -349,8 +320,19 @@ export const useMessageStore = create<MessageStoreState>()(
             tc.status = result.isError ? 'error' : 'completed';
             tc.result = result;
             for (const message of d.messages) {
-                if (message.type !== 'assistant' || (d.messagePartitionKeys.get(message.uuid) ?? ROOT_RUNTIME_PARTITION) !== partitionKey) continue;
-                for (const block of message.content) if (block.type === 'tool_use' && block.toolUseId === id && !block.result) block.result = result;
+                if (message.type !== 'assistant') continue;
+                for (const block of message.content) {
+                    if (block.type !== 'tool_use' || block.toolUseId !== id || block.result) continue;
+                    const owner = block[UNRESOLVED_TOOL]?.partitionKey
+                        ?? d.messagePartitionKeys.get(message.uuid) ?? ROOT_RUNTIME_PARTITION;
+                    if (owner !== partitionKey) continue;
+                    if (!existing && block[UNRESOLVED_TOOL]) {
+                        tc.toolName = block.toolName;
+                        tc.input = block.input;
+                    }
+                    delete block[UNRESOLVED_TOOL];
+                    block.result = result;
+                }
             }
             tc.duration = Date.now() - tc.startTime;
             d.activeToolCalls.set(key, tc);
@@ -369,23 +351,23 @@ export const useMessageStore = create<MessageStoreState>()(
                 });
             });
         }),
-        restoreSessionSnapshot: (messages, calls) => {
+        restoreSessionSnapshot: (messages, calls, activeRunId) => {
             flushStreamingBuffer();
             streamingStore.clear();
-            const projectedMessages = attachCompletedToolResults(messages);
-            const pendingOwners = new Map<string, string>();
-            for (const message of projectedMessages) {
-                if (message.type !== 'assistant') continue;
-                for (const block of message.content) {
-                    if (block.type === 'tool_use' && !block.result) pendingOwners.set(block.toolUseId, message.uuid);
-                }
-            }
+            const activePartition = calls[0]?.runtimePartitionKey ?? (activeRunId ? `sourceRun:${activeRunId}` : undefined);
+            const { projected, pending, runId } = projectToolHistory(messages, activePartition);
             set(d => {
-                d.messages = projectedMessages;
+                d.messages = projected;
                 d.streamingPartitions.clear();
                 projectConversationStream(d, ROOT_RUNTIME_PARTITION);
                 d.messagePartitionKeys.clear();
                 d.activeToolCalls.clear();
+                // An assistant segment is durable before invocation registration.
+                // Bind its pending blocks now, so a post-snapshot start reuses it.
+                if (activePartition && runId && belongsToRun(activePartition, runId)) {
+                    for (const owner of pending.values()) d.messagePartitionKeys.set(owner.uuid, activePartition);
+                    projectConversationStream(d, activePartition);
+                }
                 const recoveredSegments = new Map<string, Extract<Message, { type: 'assistant' }>>();
                 calls.forEach(call => {
                     const partitionKey = call.runtimePartitionKey ?? ROOT_RUNTIME_PARTITION;
@@ -393,9 +375,9 @@ export const useMessageStore = create<MessageStoreState>()(
                     if (d.activeToolCalls.has(key)) return;
                     // The durable assistant segment may already contain the pending
                     // tool. Preserve its identity instead of adding a second empty reply.
-                    const owner = pendingOwners.get(call.toolUseId);
-                    if (owner) {
-                        d.messagePartitionKeys.set(owner, partitionKey);
+                    const owner = pending.get(call.toolUseId);
+                    if (owner && owner.block.toolName === call.toolName && (!runId || belongsToRun(partitionKey, runId))) {
+                        d.messagePartitionKeys.set(owner.uuid, partitionKey);
                     } else {
                         // A snapshot may omit the owning segment. Show its tools as
                         // process history, never as the buffer for the next reply.
@@ -436,7 +418,7 @@ export const useMessageStore = create<MessageStoreState>()(
                 if (!message.uuid || incomingIds.has(message.uuid)) return false;
                 incomingIds.add(message.uuid);
             }
-            const projectedMessages = attachCompletedToolResults(messages);
+            const { projected } = projectToolHistory(messages);
             let reconciled = false;
             set(d => {
                 const keepCount = replaceAfterMessageId === null
@@ -446,7 +428,23 @@ export const useMessageStore = create<MessageStoreState>()(
                 for (let i = 0; i < keepCount; i++) {
                     if (incomingIds.has(d.messages[i].uuid)) return;
                 }
-                d.messages.splice(keepCount, d.messages.length - keepCount, ...projectedMessages);
+                // A canonical completion may repeat a sealed tool_use without
+                // its receipt. Preserve only the matching UI marker, never live
+                // text or a result the server omitted. A receipt always wins.
+                const previous = new Map(d.messages.map(message => [message.uuid, message]));
+                const replacement = projected.map(message => {
+                    const saved = previous.get(message.uuid);
+                    if (message.type !== 'assistant' || saved?.type !== 'assistant') return message;
+                    const content = message.content.map(block => {
+                        if (block.type !== 'tool_use' || block.result) return block;
+                        const old = saved.content.find(item =>
+                            item.type === 'tool_use' && item.toolUseId === block.toolUseId && item.toolName === block.toolName);
+                        return old?.type === 'tool_use' && old[UNRESOLVED_TOOL]
+                            ? { ...block, [UNRESOLVED_TOOL]: old[UNRESOLVED_TOOL] } : block;
+                    });
+                    return { ...message, content };
+                });
+                d.messages.splice(keepCount, d.messages.length - keepCount, ...replacement);
                 d.streamingPartitions.clear();
                 projectConversationStream(d, ROOT_RUNTIME_PARTITION);
                 d.messagePartitionKeys.clear();
@@ -472,9 +470,13 @@ export const useMessageStore = create<MessageStoreState>()(
                     if (block.type !== 'tool_use') return block;
                     const saved = previous?.type === 'assistant'
                         ? previous.content.find(item => item.type === 'tool_use' && item.toolUseId === block.toolUseId) : undefined;
-                    return { ...block, result: block.result
+                    const result = block.result
                         ?? d.activeToolCalls.get(toolCallKey(partitionKey, block.toolUseId))?.result
-                        ?? (saved?.type === 'tool_use' ? saved.result : undefined) };
+                        ?? (saved?.type === 'tool_use' ? saved.result : undefined);
+                    if (!result && saved?.type === 'tool_use' && saved[UNRESOLVED_TOOL]) {
+                        return { ...block, [UNRESOLVED_TOOL]: saved[UNRESOLVED_TOOL] };
+                    }
+                    return { ...block, result };
                 }) };
                 if (existing >= 0) { d.messages[existing] = merged; return; }
                 const provisional = d.messages.findIndex(m => m.uuid === partition?.messageId);

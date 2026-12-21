@@ -63,11 +63,25 @@ pub struct ReadObservation {
     pub content_sha256: Option<String>,
 }
 
+/// One rendered text page. The hash identifies *all* on-disk bytes; the
+/// read authorization is issued only once the pages cover every line.
+pub(crate) struct TextPage<'a> {
+    pub content: &'a str,
+    pub start: usize,
+    pub limit: usize,
+    pub lines: usize,
+    pub has_more: bool,
+    pub digest: Option<&'a str>,
+    pub format: crate::text_encoding::TextFormat,
+}
+
 /// 缓存内部条目——状态 + 访问序（LRU 依据，等价旧 `LinkedHashMap` accessOrder）。
 #[derive(Clone, Debug)]
 struct Entry {
     /// 文件状态。
     state: FileState,
+    /// Incomplete prefix only, identified by digest and next expected line.
+    pending_page: Option<(String, usize)>,
     /// 最近一次访问的逻辑时钟值（越小越久未访问）。
     access_seq: u64,
 }
@@ -135,6 +149,7 @@ impl FileStateCache {
                 limit,
                 is_partial_view: is_partial,
             },
+            pending_page: None,
             access_seq,
         };
         if let Some(previous) = self.entries.insert(key, entry) {
@@ -154,6 +169,7 @@ impl FileStateCache {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.state.timestamp_ms = now_ms();
             entry.state.is_partial_view = true;
+            entry.pending_page = None;
             entry.access_seq = access_seq;
         }
     }
@@ -252,28 +268,66 @@ pub struct FileStateStore {
 }
 
 impl FileStateStore {
-    /// Record decoded text and its physical encoding in the same cache mutation.
-    pub fn mark_text_read(
+    /// Snapshot recent directories only, without changing LRU order, creating
+    /// a session bucket or transferring read/write authorization across tasks.
+    pub(crate) fn recent_directories(
         &self,
         session_id: &str,
-        path: &str,
-        content: &str,
-        observation: ReadObservation,
-        format: crate::text_encoding::TextFormat,
-    ) {
+        root: &Path,
+    ) -> std::collections::BTreeSet<PathBuf> {
+        let sessions = self.lock();
+        let Some(cache) = sessions.get(session_id) else {
+            return std::collections::BTreeSet::new();
+        };
+        let mut paths = cache
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                let relative = Path::new(key).strip_prefix(root).ok()?;
+                Some((entry.access_seq, relative.parent()?))
+            })
+            .collect::<Vec<_>>();
+        paths.sort_unstable_by_key(|(sequence, _)| std::cmp::Reverse(*sequence));
+        paths
+            .into_iter()
+            .take(10)
+            .map(|(_, dir)| dir.to_owned())
+            .collect()
+    }
+
+    /// Track a contiguous prefix without accumulating the text of every page.
+    /// A gap, revision change, encoding change or preview breaks the chain.
+    pub(crate) fn mark_text_read(&self, session_id: &str, path: &str, page: &TextPage<'_>) -> bool {
         self.with_session(session_id, |cache| {
+            let key = normalize_key(path);
+            let prefix = page.digest.filter(|digest| {
+                page.start == 1
+                    || (page.lines > 0
+                        && cache.entries.get(&key).is_some_and(|entry| {
+                            entry.state.text_format == page.format
+                                && entry.pending_page.as_ref().is_some_and(|(hash, next)| {
+                                    hash == digest && *next == page.start
+                                })
+                        }))
+            });
+            let complete = prefix.is_some() && !page.has_more;
             cache.mark_read_with_hash(
                 path,
-                content,
-                observation.offset,
-                observation.limit,
-                observation.is_partial,
-                observation.content_sha256,
+                page.content,
+                Some(page.start),
+                Some(page.limit),
+                !complete,
+                prefix.filter(|_| complete).map(str::to_owned),
             );
-            if let Some(entry) = cache.entries.get_mut(&normalize_key(path)) {
-                entry.state.text_format = format;
+            let Some(entry) = cache.entries.get_mut(&key) else {
+                return false;
+            };
+            entry.state.text_format = page.format;
+            if page.has_more {
+                entry.pending_page = prefix.map(|hash| (hash.to_owned(), page.start + page.lines));
             }
-        });
+            complete
+        })
     }
 
     /// Return the observed format only; callers must separately require a full

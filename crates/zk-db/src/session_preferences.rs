@@ -13,6 +13,9 @@ pub struct SessionExecutionPreferences {
     pub effort: Option<String>,
     /// Use the explicitly configured fast model for ordinary chat.
     pub fast: bool,
+    /// Explicit wall-clock limit for future interactive runs in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
 }
 
 fn decode(
@@ -135,6 +138,7 @@ mod tests {
                     revision: 0,
                     effort: Some("low".into()),
                     fast: true,
+                    timeout_seconds: Some(60),
                 },
             )
             .await

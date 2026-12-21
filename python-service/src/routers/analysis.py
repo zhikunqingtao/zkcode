@@ -118,6 +118,7 @@ def _generate_diagram_sync(request: DiagramRequest) -> DiagramGenerationResult:
         diagram_result = generator.generate(
             target=request.target,
             depth=request.options.depth,
+            include_tests=request.options.include_tests,
         )
 
     # 如果 confidence_score 为 0 且有 "未找到" 警告，视为 target 未找到
@@ -202,8 +203,8 @@ async def analyze_change_impact(request: ChangeImpactRequest, http_request: Requ
 
     if any(line < 1 for line in request.changed_lines):
         return _change_impact_error(400, "CHANGED_LINES_INVALID", "Changed lines must be positive", start_ms)
-    if file_path.suffix.lower() not in {".py", ".java", ".ts", ".tsx", ".js", ".jsx"}:
-        return _change_impact_error(400, "ANALYSIS_LANGUAGE_UNSUPPORTED", "Semantic impact is available for Python, Java and TypeScript/JavaScript; use LSP for Rust", start_ms)
+    if file_path.suffix.lower() not in {".py", ".java", ".ts", ".tsx", ".js", ".jsx", ".rs"}:
+        return _change_impact_error(400, "ANALYSIS_LANGUAGE_UNSUPPORTED", "Static change impact is available for Rust, Python, Java and TypeScript/JavaScript", start_ms)
     request=request.model_copy(update={"project_root":str(project_root),"file_path":str(file_path),"changed_lines":sorted(set(request.changed_lines))})
     from analysis_jobs import run
     result=await run("impact",request.job_payload(),http_request)

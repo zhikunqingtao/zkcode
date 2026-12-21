@@ -59,6 +59,7 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
             .filter(c => !c.hidden)
             .filter(c =>
                 c.name.toLowerCase().includes(q) ||
+                c.aliases?.some(alias => alias.toLowerCase().includes(q)) ||
                 c.description.toLowerCase().includes(q),
             );
     }, [allCommands, query]);

@@ -163,11 +163,40 @@ fn map_tool(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<ToolInvocation
 }
 
 impl Db {
+    /// Check before publishing the assistant's tool declarations. The database
+    /// UNIQUE constraint remains authoritative at invocation registration.
+    pub async fn tool_ids_in_use(&self, run_id: &str, ids: &[&str]) -> Result<bool, DbError> {
+        let run_id = run_id.to_owned();
+        let ids = serde_json::to_string(ids)?;
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tool_invocations
+                 WHERE run_id=?1 AND tool_use_id IN (SELECT value FROM json_each(?2)))",
+                params![run_id, ids],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     pub async fn create_tool_invocation(
         &self,
         record: &NewToolInvocation,
     ) -> Result<ToolInvocationRecord, DbError> {
-        self.create_invocation(record, "tool").await
+        self.create_invocation(record, "tool", "conversation").await
+    }
+
+    /// Engineering checks are authorized Bash invocations with a verifier
+    /// receipt, never assistant messages.
+    pub async fn create_engineering_invocation(
+        &self,
+        record: &NewToolInvocation,
+    ) -> Result<ToolInvocationRecord, DbError> {
+        if record.tool_name != "Bash" {
+            return Err(DbError::Invalid("VERIFY_INVOCATION_INVALID".into()));
+        }
+        self.create_invocation(record, "tool", "engineering").await
     }
 
     /// Register a managed Run-lifetime resource owner, never an assistant tool call.
@@ -184,7 +213,8 @@ impl Db {
         {
             return Err(DbError::Invalid("RUN_SCOPE_INVOCATION_INVALID".into()));
         }
-        self.create_invocation(record, "runtimeScope").await
+        self.create_invocation(record, "runtimeScope", "runtime")
+            .await
     }
 
     /// Close only an internally typed scope without reading or rewriting a body.
@@ -221,6 +251,7 @@ impl Db {
         &self,
         record: &NewToolInvocation,
         kind: &'static str,
+        origin: &'static str,
     ) -> Result<ToolInvocationRecord, DbError> {
         let record = record.clone();
         if !matches!(
@@ -251,8 +282,12 @@ impl Db {
                 "INSERT INTO tool_invocations
                     (invocation_id,task_id,run_id,tool_use_id,tool_name,status,input_json,
                      side_effect_class,cleanup_status,directory_generation,connection_generation,
-                     created_at,updated_at,invocation_kind)
-                 VALUES(?1,?2,?3,?4,?5,'preparing',?6,?7,'notRequired',?8,?9,?10,?10,?11)",
+                     created_at,updated_at,invocation_kind,invocation_origin)
+                 VALUES(?1,?2,?3,?4,?5,'preparing',?6,?7,'notRequired',?8,?9,?10,?10,?11,
+                   CASE WHEN ?12='conversation' AND EXISTS (
+                     SELECT 1 FROM external_tool_requests
+                     WHERE run_id=?3 AND tool_use_id=?4 AND tool_name=?5
+                   ) THEN 'external' ELSE ?12 END)",
                 params![
                     record.invocation_id,
                     record.task_id,
@@ -265,6 +300,7 @@ impl Db {
                     record.connection_generation,
                     now,
                     kind,
+                    origin,
                 ],
             )?;
             let sql = format!("SELECT {TOOL_COLUMNS} FROM tool_invocations WHERE invocation_id=?1");
@@ -687,7 +723,7 @@ impl Db {
                 [&invocation_id],
                 |row| row.get(0),
             )?;
-            if !usage_integrity.is_complete() && !timeout_usage_exception(conn, &invocation_run)? {
+            if !usage_integrity.is_complete() && !permits_incomplete_usage(conn, &invocation_run)? {
                 return Err(DbError::Invalid("BUDGET_USAGE_INCOMPLETE".to_owned()));
             }
             if status != ToolInvocationStatus::Preparing.as_db() || active != 1 {
@@ -909,6 +945,200 @@ mod tests {
                 "unknown physical usage must never become free"
             );
             assert_eq!(facts.1, ("incomplete".to_owned(), false, None));
+        }
+    }
+
+    #[tokio::test]
+    async fn context_rejection_admits_only_proven_unbounded_attempts_without_repricing() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Root,
+            Child,
+            TokenLimit,
+            CostLimit,
+            ChildLimit,
+            Auxiliary,
+            Cancelled,
+            OrdinaryError,
+            Input,
+            Output,
+            CacheRead,
+            CacheWrite,
+            Cost,
+            MixedGap,
+        }
+        use Case::{
+            Auxiliary, CacheRead, CacheWrite, Cancelled, Child, ChildLimit, Cost, CostLimit, Input,
+            MixedGap, OrdinaryError, Output, Root, TokenLimit,
+        };
+
+        for (case, http, allowed) in [
+            (Root, Some(400), true),
+            (Root, Some(413), true),
+            (Child, Some(422), true),
+            (Root, Some(200), false),
+            (Root, None, false),
+            (TokenLimit, Some(413), false),
+            (CostLimit, Some(413), false),
+            (ChildLimit, Some(422), false),
+            (Auxiliary, Some(413), false),
+            (Cancelled, Some(413), false),
+            (OrdinaryError, Some(400), false),
+            (Input, Some(413), false),
+            (Output, Some(413), false),
+            (CacheRead, Some(413), false),
+            (CacheWrite, Some(413), false),
+            (Cost, Some(413), false),
+            (MixedGap, Some(413), false),
+        ] {
+            let db = Db::open_in_memory().unwrap();
+            let child = matches!(case, Child | ChildLimit);
+            let (session, _lease) = if child {
+                let (session, lease) = db
+                    .create_ephemeral_session("m", "/tmp/context", "DONT_ASK")
+                    .await
+                    .unwrap();
+                (session, Some(lease))
+            } else {
+                (
+                    db.create_session("m", "/tmp/context").await.unwrap().id,
+                    None,
+                )
+            };
+            let mut request = budgeted_root_request(&session);
+            request.execution_config_json = serde_json::json!({"budget": {
+                "deadlineAtMs": now_millis() + 600_000,
+                "tokenLimit": (case == TokenLimit).then_some(10_000),
+                "costLimitNanosUsd": (case == CostLimit).then_some(10_000_000),
+            }})
+            .to_string();
+            let root = db.create_task_with_run(&request).await.unwrap();
+            db.claim_task_run_cas(&root.task.id, &root.run_id, root.task.version)
+                .await
+                .unwrap();
+            let reservation = LlmCallBudgetReservation {
+                input_tokens: 10,
+                output_tokens: 20,
+                cost_nanos_usd: 100,
+            };
+            if case == Child {
+                // A sibling still streaming has an open reservation. It has
+                // not finished with unknown usage and must not block recovery.
+                let sibling = db
+                    .create_task_with_run(&budgeted_child_request(&session, &root, 1))
+                    .await
+                    .unwrap();
+                db.claim_task_run_cas(&sibling.task.id, &sibling.run_id, sibling.task.version)
+                    .await
+                    .unwrap();
+                db.start_llm_call_with_budget(
+                    &budgeted_call(&sibling.task.id, &sibling.run_id, &id()),
+                    &reservation,
+                )
+                .await
+                .unwrap();
+            }
+            let owner = if child {
+                let mut request = budgeted_child_request(&session, &root, 0);
+                if case == ChildLimit {
+                    request.execution_config_json = r#"{"budget":{"tokenLimit":1000}}"#.to_owned();
+                }
+                let task = db.create_task_with_run(&request).await.unwrap();
+                db.claim_task_run_cas(&task.task.id, &task.run_id, task.task.version)
+                    .await
+                    .unwrap();
+                task
+            } else {
+                root
+            };
+            let (task, run) = (&owner.task.id, &owner.run_id);
+            let call = budgeted_call(task, run, &id());
+            db.start_llm_call_with_budget(&call, &reservation)
+                .await
+                .unwrap();
+            if case == MixedGap {
+                let other = budgeted_call(task, run, &id());
+                db.start_llm_call_with_budget(&other, &reservation)
+                    .await
+                    .unwrap();
+                db.finish_llm_call(&other.call_id, "failed", &LlmUsageCompletion::default())
+                    .await
+                    .unwrap();
+            }
+            let code = if case == OrdinaryError {
+                "HTTP_400"
+            } else {
+                "PROVIDER_CONTEXT_REJECTED"
+            };
+            let usage = LlmUsageCompletion {
+                error_code: Some(code.to_owned()),
+                input_tokens: (case == Input).then_some(1),
+                output_tokens: (case == Output).then_some(0),
+                cache_read_tokens: (case == CacheRead).then_some(1),
+                cache_create_tokens: (case == CacheWrite).then_some(1),
+                cost_nanos_usd: (case == Cost).then_some(0),
+                usage_complete: false,
+            };
+            let metrics = crate::usage::CallMetrics {
+                conversation: Some(!child && case != Auxiliary),
+                transport: http.map(|status| zk_protocol::model::LlmTransport {
+                    request_bytes: 100,
+                    consumed_bytes: 100,
+                    http_status: Some(status),
+                    headers_ms: Some(5),
+                    first_byte_ms: None,
+                    body_reads: 0,
+                    elapsed_ms: 6,
+                }),
+                ..crate::usage::CallMetrics::default()
+            };
+            let status = if case == Cancelled {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            db.finish_llm_call_with_metrics(&call.call_id, status, &usage, metrics)
+                .await
+                .unwrap();
+            let gate = db.assert_llm_usage_complete(task, run).await;
+            assert_eq!(gate.is_ok(), allowed, "{case:?} {http:?}: {gate:?}");
+            let next = budgeted_call(task, run, &id());
+            let result = db.start_llm_call_with_budget(&next, &reservation).await;
+            if allowed {
+                result.unwrap();
+            } else {
+                assert_usage_incomplete(result.unwrap_err());
+                assert_no_llm_call(&db, &next.call_id).await;
+            }
+            let integrity = db
+                .read_llm_usage_integrity(task, run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!integrity.run_usage_complete);
+            assert!(!integrity.task_usage_complete);
+            assert!(!integrity.root_task_usage_complete);
+            db.with_reader(move |conn| {
+                let unchanged: bool = conn.query_row(
+                    "SELECT usage_complete=0 AND input_tokens IS ?2 AND output_tokens IS ?3
+                            AND cache_read_tokens IS ?5 AND cache_create_tokens IS ?6
+                            AND cost_nanos_usd IS ?4
+                     FROM llm_calls WHERE call_id=?1",
+                    params![
+                        call.call_id,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cost_nanos_usd,
+                        usage.cache_read_tokens,
+                        usage.cache_create_tokens
+                    ],
+                    |row| row.get(0),
+                )?;
+                assert!(unchanged);
+                Ok(())
+            })
+            .await
+            .unwrap();
         }
     }
 
@@ -2512,20 +2742,27 @@ impl LlmUsageIntegrity {
     }
 }
 
-/// Unknown usage is admissible only for cleaned-up, timed-out descendants of
-/// an unbounded root. This never changes the accounting facts themselves.
-pub(crate) fn timeout_usage_exception(conn: &Connection, run_id: &str) -> Result<bool, DbError> {
+/// An unbounded task tree may continue past a confirmed context rejection
+/// or a cleaned-up descendant timeout. Every accounting gap needs its own
+/// evidence. Never replace missing usage with a zero or mark it complete.
+pub(crate) fn permits_incomplete_usage(conn: &Connection, run_id: &str) -> Result<bool, DbError> {
     // Take all metadata and diagnostics from one SQLite statement snapshot.
     // Temporary diagnostics are opaque references; compare their decoded values,
     // never the reference text and never by granting a broader error whitelist.
     let mut statement = conn.prepare(
         "SELECT r.session_id,c.error_code,result.error_code,
-           COALESCE(current.usage_complete=1
-             AND root.token_budget_limit IS NULL AND root.cost_budget_nanos_usd IS NULL
-             AND t.id<>owner.id AND t.parent_task_id IS NOT NULL
+           root.token_budget_limit IS NULL AND root.cost_budget_nanos_usd IS NULL,
+           current.usage_complete=1 OR current.id=r.id,
+           COALESCE(t.id<>owner.id AND t.parent_task_id IS NOT NULL
              AND t.status IN ('partial','failed') AND t.reason='timeout'
              AND t.cleanup_status='confirmed' AND r.requested_exit_reason='timeout'
-             AND c.status='cancelled' AND result.result_id IS NOT NULL,0)
+             AND c.status='cancelled' AND result.result_id IS NOT NULL,0),
+           COALESCE(t.token_budget_limit IS NULL AND t.cost_budget_nanos_usd IS NULL
+             AND c.status='failed' AND c.http_status IN (400,413,422)
+             AND ((c.conversation=1 AND t.parent_task_id IS NULL)
+               OR (c.conversation=0 AND t.parent_task_id IS NOT NULL))
+             AND c.input_tokens IS NULL AND c.output_tokens IS NULL AND c.cost_nanos_usd IS NULL
+             AND c.cache_read_tokens IS NULL AND c.cache_create_tokens IS NULL,0)
          FROM run_envelopes current
          JOIN tasks owner ON owner.id=current.task_id AND owner.current_run_id=current.id
          JOIN tasks root ON root.id=owner.root_task_id
@@ -2533,17 +2770,26 @@ pub(crate) fn timeout_usage_exception(conn: &Connection, run_id: &str) -> Result
          JOIN llm_calls c ON c.task_id=t.id
          JOIN run_envelopes r ON r.id=c.run_id
          LEFT JOIN task_results result ON result.task_id=t.id AND result.run_id=r.id
-         WHERE current.id=?1 AND c.usage_complete=0",
+         WHERE current.id=?1 AND c.usage_complete=0
+           -- Another live agent's open reservation has no final usage yet.
+           AND NOT (c.status='started' AND r.id<>current.id
+                    AND r.status='running' AND t.current_run_id=r.id)",
     )?;
     let mut rows = statement.query([run_id])?;
-    let mut found = false;
+    let mut current_accounted = false;
     while let Some(row) = rows.next()? {
-        found = true;
         if !row.get::<_, bool>(3)? {
             return Ok(false);
         }
+        current_accounted |= row.get::<_, bool>(4)?;
         let session: String = row.get(0)?;
         let call_error = load_ledger_diagnostic(conn, &session, row.get(1)?)?;
+        if row.get::<_, bool>(6)? && call_error.as_deref() == Some("PROVIDER_CONTEXT_REJECTED") {
+            continue;
+        }
+        if !row.get::<_, bool>(5)? {
+            return Ok(false);
+        }
         let result_error = crate::content::load_diagnostic(conn, &session, row.get(2)?)?;
         if !matches!(
             call_error.as_deref(),
@@ -2553,7 +2799,7 @@ pub(crate) fn timeout_usage_exception(conn: &Connection, run_id: &str) -> Result
             return Ok(false);
         }
     }
-    Ok(found)
+    Ok(current_accounted)
 }
 
 fn read_llm_usage_integrity_in_current_read(
@@ -2626,7 +2872,7 @@ impl Db {
         self.with_reader(move |conn| {
             let integrity = read_llm_usage_integrity_in_current_read(conn, &task_id, &run_id)?
                 .ok_or_else(|| DbError::Invalid("LLM_RUN_NOT_OWNED".to_owned()))?;
-            if !integrity.is_complete() && !timeout_usage_exception(conn, &run_id)? {
+            if !integrity.is_complete() && !permits_incomplete_usage(conn, &run_id)? {
                 return Err(DbError::Invalid("BUDGET_USAGE_INCOMPLETE".to_owned()));
             }
             Ok(())
@@ -2688,7 +2934,7 @@ impl Db {
             let Some(owner) = owner else {
                 return Err(DbError::Invalid("LLM_RUN_NOT_OWNED".to_owned()));
             };
-            if !owner.usage_integrity.is_complete() && !timeout_usage_exception(conn, &run_id)? {
+            if !owner.usage_integrity.is_complete() && !permits_incomplete_usage(conn, &run_id)? {
                 return Err(DbError::Invalid("BUDGET_USAGE_INCOMPLETE".to_owned()));
             }
             if owner
@@ -2804,7 +3050,7 @@ impl Db {
                 return Err(DbError::Invalid("LLM_RUN_NOT_OWNED".to_owned()));
             };
             let usage_admissible =
-                owner.usage_integrity.is_complete() || timeout_usage_exception(&tx, &call.run_id)?;
+                owner.usage_integrity.is_complete() || permits_incomplete_usage(&tx, &call.run_id)?;
             if reservation.is_some() && !usage_admissible {
                 return Err(DbError::Invalid("BUDGET_USAGE_INCOMPLETE".to_owned()));
             }
@@ -2937,6 +3183,24 @@ impl Db {
         status: &str,
         usage: &LlmUsageCompletion,
     ) -> Result<CasOutcome, DbError> {
+        self.finish_llm_call_with_metrics(
+            call_id,
+            status,
+            usage,
+            crate::usage::CallMetrics::default(),
+        )
+        .await
+    }
+
+    /// Commit optional display metrics in the same compare-and-set as usage.
+    /// A repeated terminal delivery cannot charge or reprice a call twice.
+    pub async fn finish_llm_call_with_metrics(
+        &self,
+        call_id: &str,
+        status: &str,
+        usage: &LlmUsageCompletion,
+        metrics: crate::usage::CallMetrics,
+    ) -> Result<CasOutcome, DbError> {
         if !matches!(status, "completed" | "failed" | "cancelled") {
             return Err(DbError::Invalid("LLM_CALL_STATUS_INVALID".to_owned()));
         }
@@ -2978,7 +3242,11 @@ impl Db {
             tx.execute(
                 "UPDATE llm_calls SET status=?1,input_tokens=?2,output_tokens=?3,
                     cache_read_tokens=?4,cache_create_tokens=?5,cost_nanos_usd=?6,
-                    usage_complete=?7,error_code=?8,finished_at=?9,updated_at=?9
+                    usage_complete=?7,error_code=?8,finished_at=?9,updated_at=?9,
+                    estimated_cost_cny=?11,cache_read_reported=?12,cache_long_write_tokens=?13,
+                    stream_duration_us=?14,conversation=?15,context_window=?16,
+                    request_bytes=?17,consumed_bytes=?18,http_status=?19,headers_ms=?20,
+                    first_byte_ms=?21,body_reads=?22,transport_elapsed_ms=?23
                  WHERE call_id=?10 AND status='started'",
                 params![
                     status,
@@ -2991,6 +3259,21 @@ impl Db {
                     error_code,
                     now,
                     call_id,
+                    metrics
+                        .estimated_cost_cny
+                        .filter(|value| value.is_finite() && *value >= 0.0),
+                    metrics.cache_read_reported,
+                    metrics.cache_long_write_tokens.filter(|value| *value >= 0),
+                    metrics.stream_duration_us.filter(|value| *value > 0),
+                    metrics.conversation,
+                    metrics.context_window.filter(|value| *value > 0),
+                    metrics.transport.map(|t| t.request_bytes),
+                    metrics.transport.map(|t| t.consumed_bytes),
+                    metrics.transport.and_then(|t| t.http_status),
+                    metrics.transport.and_then(|t| t.headers_ms),
+                    metrics.transport.and_then(|t| t.first_byte_ms),
+                    metrics.transport.map(|t| t.body_reads),
+                    metrics.transport.map(|t| t.elapsed_ms),
                 ],
             )?;
             tx.execute(
