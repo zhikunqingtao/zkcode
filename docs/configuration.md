@@ -203,7 +203,7 @@ TTS 固定使用 `qwen3-tts-flash` 的 `Cherry` 音色；麦克风录音需要 H
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `ZK_AGENT_ENABLED` | `true` | 启用 Agent 生产装配；子任务默认 30 分钟，超时收尾最多 30 秒 |
-| `ZHIKUN_COORDINATOR_MODE` | `0` | 进程级顶层 Coordinator 模式；仅接受 `0` / `1`，修改后必须重启 |
+| `ZK_COORDINATOR_MODE` | `0` | 进程级顶层 Coordinator 模式；仅接受 `0` / `1`，修改后必须重启 |
 | `ZK_AGENT_WRITE_ENABLED` | `true` | 允许已授权的子 Agent 写工具；共享工作区仍受独立开关与 lease 门控 |
 | `ZK_SHARED_WORKSPACE_ENABLED` | `false` | 共享工作区还需 Agent、子代理写工具和工作区租约。使用 `writePaths` 列出 1–32 个具体相对文件，仅允许父任务范围内的 Edit、Write。省略文件列表时保持只读。 |
 | `ZK_AUTO_RESUME_SAFE_TASKS` | `false` | [只读报告续跑](task-runtime-v4.md#read-only-report-recovery)。原进程和首次重启都需开启。原任务要明确限制工具范围，设定 token 与费用上限并保有有效期限。支持独立 Read，或已全部完成的只读后台 Agent 批次。最多发起一次无工具的模型请求，可能计费。 |
@@ -276,12 +276,13 @@ TTS 固定使用 `qwen3-tts-flash` 的 `Cherry` 音色；麦克风录音需要 H
 
 ## 功能开关
 
-原生开关使用 `ZK_FEATURE_<NAME>`；兼容旧配置的 `FEATURE_<NAME>` 优先级更低。
+开关只认 `ZK_FEATURE_<NAME>`。zhikuncode 使用的 `FEATURE_<NAME>` 和裸名（如
+`SELF_CORRECTION_LOOP`）不再读取，避免两个项目在同一 shell 中互相串扰。
 发布配置显式开启 `THINKING_MODE`、`COORDINATOR_MODE`、`WEB_BROWSER_TOOL`、
 `GIT_ENHANCED_TOOL` 和 `RUNTIME_VERIFICATION`。`AGENT_TRIGGERS`、
 `RESOURCE_MONITOR` 与 `SELF_CORRECTION_LOOP` 默认关闭。
 
-`ZHIKUN_COORDINATOR_MODE` 是启动期读取并冻结的进程级开关，默认 `0`，只接受精确的
+`ZK_COORDINATOR_MODE` 是启动期读取并冻结的进程级开关，默认 `0`，只接受精确的
 `0` 或 `1`；空串、`true`、带空格的值等均会使启动失败。有效模式还要求
 `COORDINATOR_MODE` feature flag 与 `ZK_AGENT_ENABLED` 同时开启；若有效模式下关闭
 Agent runtime，服务会 fail-fast。修改任一相关配置后必须重启，不会按消息关键词自动

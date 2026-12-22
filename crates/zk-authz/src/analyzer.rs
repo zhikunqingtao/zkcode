@@ -39,8 +39,19 @@ use crate::tool_facts::{
     ToolUseContext,
 };
 
-/// 旧源 `FILE_READ`（`OperationAnalyzerRegistry.java:34`）。
-pub const FILE_READ: [&str; 5] = ["Read", "Glob", "Grep", "LSP", "Snip"];
+/// 旧源 `FILE_READ`（`OperationAnalyzerRegistry.java:34`）加 zkcode 新增的只读目录与 Git 工具。
+/// Git 工具接受任意 `repo_path`，必须走路径安全检查，不能归入 `SAFE_INTERNAL`。
+pub const FILE_READ: [&str; 9] = [
+    "Read",
+    "Glob",
+    "Grep",
+    "LSP",
+    "Snip",
+    "ListDir",
+    "GitDiff",
+    "GitLog",
+    "GitStatus",
+];
 /// 旧源 `FILE_WRITE`（L35）。
 pub const FILE_WRITE: [&str; 3] = ["Write", "Edit", "NotebookEdit"];
 /// 旧源 `NETWORK`（L36）。
@@ -270,8 +281,11 @@ impl OperationAnalyzerRegistry {
             _ => Map::new(),
         };
         match tool.name() {
-            "Glob" | "Grep" => {
+            "Glob" | "Grep" | "ListDir" => {
                 bound.insert("path".into(), path.into());
+            }
+            "GitDiff" | "GitLog" | "GitStatus" => {
+                bound.insert("repo_path".into(), path.into());
             }
             "LSP" => {
                 let mut replaced = false;
@@ -515,7 +529,9 @@ pub fn first(input: &Value, names: &[&str]) -> Option<String> {
 #[must_use]
 pub fn file_operation(name: &str) -> TypedFileOperation {
     match name {
-        "Glob" | "Grep" => TypedFileOperation::ListDirectory,
+        "Glob" | "Grep" | "ListDir" | "GitDiff" | "GitLog" | "GitStatus" => {
+            TypedFileOperation::ListDirectory
+        }
         "Write" => TypedFileOperation::ReplaceFile,
         "Edit" | "NotebookEdit" => TypedFileOperation::PatchFile,
         _ => TypedFileOperation::ReadFile,
@@ -597,10 +613,18 @@ struct BashFacts {
     authorization_input: Value,
 }
 
-/// 旧源 `FilePathFacts`（`OperationAnalyzerRegistry.java:621`）。
+/// 旧源 `FilePathFacts`（`OperationAnalyzerRegistry.java:621`），扩展记录 Git
+/// 仓库边界与显式 `file_path` 附带资源。
 struct FilePathFacts {
+    canonical: PathBuf,
     resource: ResourceRef,
+    extra_resources: Vec<ResourceRef>,
     sensitive: bool,
+    guarded: bool,
+}
+
+fn is_git_read_tool(name: &str) -> bool {
+    matches!(name, "GitDiff" | "GitLog" | "GitStatus")
 }
 
 /// 旧源 `descriptor(analyzer, tool, frozen, ..., summary)` 十参重载（L145-151）
@@ -1049,17 +1073,33 @@ impl OperationAnalyzerRegistry {
         let raw = Self::raw_path(tool, input, context);
         match raw.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
-                Ok(Some(self.inspect(tool, write, raw, context, subject)?))
+                let mut facts = self.inspect(tool, write, raw, context, subject)?;
+                if is_git_read_tool(tool.name()) {
+                    let repo_canonical = facts.canonical.clone();
+                    self.inspect_git_read_scope(tool, input, &repo_canonical, subject, &mut facts)?;
+                }
+                Ok(Some(facts))
             }
+            _ if is_git_read_tool(tool.name()) => Ok(Some(FilePathFacts {
+                canonical: subject.authorization_root.clone(),
+                resource: ResourceRef::new("path", ".", false),
+                extra_resources: vec![ResourceRef::new("git_scope", "unbounded", true)],
+                sensitive: false,
+                guarded: true,
+            })),
             _ => Ok(None),
         }
     }
 
     /// 旧源 `pathFacts == null ? List.of() : List.of(pathFacts.resource())`。
     fn file_resources(_tool: &dyn ToolFacts, facts: Option<&FilePathFacts>) -> Vec<ResourceRef> {
-        facts
-            .map(|facts| vec![facts.resource.clone()])
-            .unwrap_or_default()
+        let Some(facts) = facts else {
+            return Vec::new();
+        };
+        let mut resources = Vec::with_capacity(1 + facts.extra_resources.len());
+        resources.push(facts.resource.clone());
+        resources.extend(facts.extra_resources.iter().cloned());
+        resources
     }
 
     /// 旧源 `"LSP".equals(tool.getName()) && resources.isEmpty() ? LIST_DIRECTORY
@@ -1115,8 +1155,86 @@ impl OperationAnalyzerRegistry {
         }
         Ok(FilePathFacts {
             resource: canonical_resource(&canonical, subject),
+            canonical,
+            extra_resources: Vec::new(),
             sensitive: check.needs_confirmation,
+            guarded: false,
         })
+    }
+
+    /// 校验 Git 只读工具的实际读取范围：
+    /// 1. 仅当规范 `repo_path` 落在授权工作区内且自身是通过间接层校验的 Git
+    ///    worktree 根时，才能确定 `git` 不会向上发现父仓库；否则升级为 `Guarded`
+    ///    并附带 `git_scope=unbounded` 外部资源（阻断 Plan 自动放行与宽泛
+    ///    `WorkspaceRead` 授权复用）。
+    /// 2. `GitDiff` / `GitLog` 显式传入 `file_path` 时，按 `PathSecurityService`
+    ///    校验目标路径与 pathspec 魔术语法，敏感文件升级为 `High`。
+    fn inspect_git_read_scope(
+        &self,
+        tool: &dyn ToolFacts,
+        input: &Value,
+        repo_canonical: &Path,
+        subject: &AuthorizationSubject,
+        facts: &mut FilePathFacts,
+    ) -> AuthzResult<()> {
+        let bounded_root = !facts.resource.outside_workspace
+            && crate::workspace::WorkspaceIdentityService
+                .is_validated_git_repository_root(repo_canonical);
+        if !bounded_root {
+            facts.guarded = true;
+            facts
+                .extra_resources
+                .push(ResourceRef::new("git_scope", "unbounded", true));
+        }
+        if matches!(tool.name(), "GitDiff" | "GitLog")
+            && let Some(raw_file) = first(input, &["file_path"])
+            && !raw_file.trim().is_empty()
+        {
+            if has_nul(&raw_file) {
+                return Err(AuthzError::new(
+                    "PROTECTED_PATH_DENIED",
+                    "Invalid file path",
+                ));
+            }
+            if raw_file.trim_start().starts_with(':') {
+                facts.sensitive = true;
+                facts
+                    .extra_resources
+                    .push(ResourceRef::new("git_file", raw_file, true));
+                return Ok(());
+            }
+            let canonical_file = self
+                .path_security
+                .resolve_path(&raw_file, &repo_canonical.to_string_lossy())
+                .map_err(|unsafe_path| AuthzError::new("PROTECTED_PATH_DENIED", unsafe_path))?;
+            let requested = Path::new(&raw_file);
+            let lexical_file = crate::workspace::absolute_normalized(&if requested.is_absolute() {
+                requested.to_path_buf()
+            } else {
+                repo_canonical.join(requested)
+            });
+            let check = self.path_security.check_authorized_read_permission(
+                &lexical_file.to_string_lossy(),
+                &subject.authorization_root.to_string_lossy(),
+            );
+            if !check.is_allowed {
+                return Err(AuthzError::new(
+                    "PROTECTED_PATH_DENIED",
+                    check
+                        .message
+                        .unwrap_or_else(|| "Path access denied".to_owned()),
+                ));
+            }
+            if check.needs_confirmation {
+                facts.sensitive = true;
+            }
+            let file_resource = relative_resource("git_file", &canonical_file, subject);
+            if file_resource.outside_workspace || !canonical_file.starts_with(repo_canonical) {
+                facts.guarded = true;
+            }
+            facts.extra_resources.push(file_resource);
+        }
+        Ok(())
     }
 
     /// 旧源 `FileAnalyzer#pathCheck`（L370-386）。
@@ -1134,7 +1252,7 @@ impl OperationAnalyzerRegistry {
                 .path_security
                 .check_authorized_write_permission(&target, &workspace);
         }
-        if tool.name() == "Glob" || tool.name() == "Grep" {
+        if matches!(tool.name(), "Glob" | "Grep" | "ListDir") {
             return self
                 .path_security
                 .check_authorized_recursive_read_root_permission(&target, &workspace);
@@ -1148,9 +1266,16 @@ impl OperationAnalyzerRegistry {
         match tool.name() {
             // 旧源 `input.getString("path", context.workingDirectory())`：缺省回落
             // 到上下文工作目录（可为 null）。
-            "Glob" | "Grep" => {
+            "Glob" | "Grep" | "ListDir" => {
                 if input_has(input, "path") {
                     first(input, &["path"])
+                } else {
+                    context.working_directory.clone()
+                }
+            }
+            "GitDiff" | "GitLog" | "GitStatus" => {
+                if input_has(input, "repo_path") {
+                    first(input, &["repo_path"])
                 } else {
                     context.working_directory.clone()
                 }
@@ -1167,7 +1292,7 @@ impl OperationAnalyzerRegistry {
         if facts.is_some_and(|facts| facts.sensitive) {
             return RiskClass::High;
         }
-        if write || facts.is_some_and(|facts| facts.resource.outside_workspace) {
+        if write || facts.is_some_and(|facts| facts.guarded || facts.resource.outside_workspace) {
             return RiskClass::Guarded;
         }
         RiskClass::Safe

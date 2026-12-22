@@ -14,6 +14,7 @@
 //! | 语调与风格 | `TONE_STYLE_SECTION` | L777-797 |
 //! | 输出效率（内部用户） | `OUTPUT_EFFICIENCY_SECTION` | L800-865 |
 //! | 输出效率（外部 / 生产） | `OUTPUT_EFFICIENCY_EXTERNAL` | L868-889 |
+//! | 面向用户的表达 | `USER_FACING_SECTION` | L982-1003 |
 //! | 工具结果保留 | `FUNCTION_RESULT_CLEARING_SECTION` | L892-922 |
 //! | 临时目录 | `getScratchpadInstructions` | L995-1032 |
 //!
@@ -22,13 +23,14 @@
 //!
 //! # 拼装顺序与分隔符
 //!
-//! 旧源 `buildStaticSections`（L926-937）依次输出 8 个静态段：身份 → 系统 → 任务
-//! → 风险 → 工具 → 语调 → 输出效率 → FRC，其中输出效率段由
-//! `getOutputEfficiencySection(isInternalUser())`（L953-960）在内部版 / 外部版之间
-//! 二选一。动态段列表（L176-243）中 `env_info`（段落 11）先于 `scratchpad`
-//! （段落 10）；段间以 `"\n\n"` 连接（`buildDefaultSystemPrompt` L342）。故本模块
-//! 顺序为：身份 → 系统 → 任务 → 风险 → 工具 → 语调 → 输出效率 → FRC →
-//! `env_info` → `scratchpad`。
+//! 旧源 `buildStaticSections`（L926-937）依次输出 8 个静态段，本模块并入
+//! `GOAL_QUALITY_SECTION` 末节「面向用户的表达」（L982-1003），共 9 个静态段：
+//! 身份 → 系统 → 任务 → 风险 → 工具 → 语调 → 输出效率 → 面向用户的表达 → FRC，
+//! 其中输出效率段由 `getOutputEfficiencySection(isInternalUser())`（L953-960）
+//! 在内部版 / 外部版之间二选一。动态段列表（L176-243）中 `env_info`（段落 11）先于
+//! `scratchpad`（段落 10）；段间以 `"\n\n"` 连接（`buildDefaultSystemPrompt` L342）。
+//! 故本模块顺序为：身份 → 系统 → 任务 → 风险 → 工具 → 语调 → 输出效率 →
+//! 面向用户的表达 → FRC → `env_info` → `scratchpad`。
 //!
 //! # 动态部分
 //!
@@ -93,6 +95,7 @@ pub const DOING_TASKS_SECTION: &str = r"# 执行任务
  - 以原始证据为准。区分直接观察、推断和未核验项。工具调用成功只表明该调用返回，不能单独证明业务成功。引用外部资料应核对来源、时效和适用范围。
  - 委派时交代目标、范围、权限和验证要求。核对重要结论与组件间的衔接，子任务完成不能替代整体验收。
  - 遇到失败先检查原因和状态，继续完成不受影响的部分。交付时说明实际结果、关键验证和影响使用的限制。没有执行的检查如实标明，不虚构测试、文件、链接或测量数据。
+ - 交付供用户决策的分析结论、方案推荐或审查意见前，逐条自查：是否有证据，是否真的必要，是否有更简单或风险更低的做法，是否扩大范围，哪些尚未验证。不成立的删除或降为假设，按必要性和收益排序后给出明确推荐。自查在内部完成，对外只给结论和验证状态。
 
 ## 避免过度工程
  - 沿用项目的架构、命名和测试风格。选择能完整解决当前问题的简单方案，避免无关重构和为假设需求添加抽象。注释用于说明意图、约束和不直观的取舍。
@@ -231,7 +234,21 @@ pub const OUTPUT_EFFICIENCY_EXTERNAL: &str = r"# 输出效率
 在 token 预算下操作时，优先提供必要信息。省略客套话、问题重述和不必要的前言。直接从答案或操作开始。如果回复会超出预算，概括较低优先级的细节而不是中途截断。
 ";
 
-/// 段落 8：工具结果保留（旧源 `FUNCTION_RESULT_CLEARING_SECTION`，L892-922）。
+/// 面向用户的表达（旧源 `GOAL_QUALITY_SECTION` 末节，`SystemPromptBuilder.java` L982-1003）。
+pub const USER_FACING_SECTION: &str = r"# 面向用户的表达
+
+本节适用于给用户看的回复和文档，包括通过 Write 等工具写入的自然语言文档正文。工具结构、路径、命令、代码、引用原文和用户指定格式按原有要求处理。
+ - 在可自由组织的文本中，结论先行。已核实的事直接陈述；把握程度有差别时简要说明依据。
+ - 最终汇总报告最终检查状态、尚未解决的失败、应执行但未运行的验证和未完成项。已修复的中间失败，在影响交付、结论或用户下一步行动时，简述处理及复验结果；用户要求完整过程时按要求提供。进度更新报告新增变化。其余风险和限制在会改变结论或用户下一步决定时，写在对应结论旁，讲清对象、原因和影响。
+ - 说明与结论相关的证据范围；存在验证缺口时，明确缺少哪项及其影响。用具体事实表达，正常的否定和推理照常使用。
+ - 限定语点名具体对象和影响，确有例外时直接说出是哪种情况。合并没有信息量的重复，避免空泛免责和无信息的强调。
+ - 内部检查原则用来指导工作，回复中给出检查结果，不复述遵守了哪些规则。
+ - 转述工具、worker 或子代理的报告时，用普通语言说明结论及其判定含义、关键证据、失败项和未完成项；用户要求原始报告时按原格式提供。
+ - 按内容选择段落或列表。用户要求风险分析、审查或完整局限说明时，按要求完整列出。
+ - 委派用户可见的文档或报告任务时，将上述表达要求随任务说明传递；子代理的证据回传和状态格式遵循原有要求。
+";
+
+/// 段落 9：工具结果保留（旧源 `FUNCTION_RESULT_CLEARING_SECTION`，L892-922）。
 ///
 /// 与旧源动态 `frc` 段同名不同物，辨析见模块文档「刻意不移植」。
 pub const FUNCTION_RESULT_CLEARING_SECTION: &str = r"# 重要：工具结果保留
@@ -266,8 +283,8 @@ pub const FUNCTION_RESULT_CLEARING_SECTION: &str = r"# 重要：工具结果保�
 /// 内部用户模式 flag 名（旧源 `isInternalUser`，L943-945）。
 ///
 /// 旧 `application.yml` 未声明该 flag，故 [`FeatureFlags::is_enabled`] 出厂效值为
-/// `false`；可经 `ZK_FEATURE_INTERNAL_USER_MODE` / `FEATURE_INTERNAL_USER_MODE`
-/// 环境变量打开（优先级链见 [`zk_core::feature_flags`]）。
+/// `false`；可经 `ZK_FEATURE_INTERNAL_USER_MODE` 环境变量打开（优先级链见
+/// [`zk_core::feature_flags`]）。
 pub const INTERNAL_USER_MODE_FLAG: &str = "INTERNAL_USER_MODE";
 
 /// 按部署环境二选一的输出效率段（旧源 `getOutputEfficiencySection`，L953-960）。
@@ -326,7 +343,7 @@ pub fn scratchpad_section(working_dir: &str) -> Option<String> {
     Some(SCRATCHPAD_TEMPLATE.replace("%s", &scratchpad_dir.to_string_lossy()))
 }
 
-/// 拼装完整 system prompt（8 个静态段 + `env_info` + `scratchpad`）。
+/// 拼装完整 system prompt（9 个静态段 + `env_info` + `scratchpad`）。
 ///
 /// 段序与旧源一致（见模块文档）；段间分隔符 `"\n\n"` 对齐旧
 /// `String.join("\n\n", sections)`（L342），各段自带的末尾换行按旧源原样
@@ -368,6 +385,7 @@ fn static_sections(flags: &FeatureFlags) -> Vec<String> {
         USING_TOOLS_BASE.to_owned(),
         TONE_STYLE_SECTION.to_owned(),
         output_efficiency_section(flags.is_enabled(INTERNAL_USER_MODE_FLAG)).to_owned(),
+        USER_FACING_SECTION.to_owned(),
         FUNCTION_RESULT_CLEARING_SECTION.to_owned(),
     ]
 }
@@ -375,7 +393,7 @@ fn static_sections(flags: &FeatureFlags) -> Vec<String> {
 /// 分段系统提示：静态前缀（可缓存）+ 动态后缀（每会话 / 每轮重算）。
 ///
 /// 对照 `SYSTEM_PROMPT_DYNAMIC_BOUNDARY` 的静态 / 动态分界：
-/// [`Self::static_prefix`] 只汇集跨会话稳定的 8 个静态段；工作目录、模型、
+/// [`Self::static_prefix`] 只汇集跨会话稳定的 9 个静态段；工作目录、模型、
 /// scratchpad 路径和其余会话段进入 [`Self::dynamic_suffix`]。这样不同 Session
 /// 不会共享包含路径或模型信息的缓存块。
 ///
@@ -471,6 +489,7 @@ mod tests {
              路径支持工作区内的绝对路径、相对路径或 http(s) URL。\n"
         ));
         assert!(DOING_TASKS_SECTION.starts_with("# 执行任务\n"));
+        assert!(DOING_TASKS_SECTION.contains("交付供用户决策的分析结论"));
         assert!(DOING_TASKS_SECTION.contains("## 避免过度工程"));
         assert!(ACTIONS_SECTION.starts_with("# 谨慎执行操作\n"));
         assert!(ACTIONS_SECTION.ends_with("三思而后行。\n"));
@@ -540,6 +559,9 @@ mod tests {
         assert!(OUTPUT_EFFICIENCY_EXTERNAL.contains("\n## Token 感知\n"));
         assert!(OUTPUT_EFFICIENCY_EXTERNAL.ends_with("概括较低优先级的细节而不是中途截断。\n"));
 
+        assert!(USER_FACING_SECTION.starts_with("# 面向用户的表达\n"));
+        assert!(USER_FACING_SECTION.ends_with("子代理的证据回传和状态格式遵循原有要求。\n"));
+
         assert!(FUNCTION_RESULT_CLEARING_SECTION.starts_with("# 重要：工具结果保留\n"));
         assert!(FUNCTION_RESULT_CLEARING_SECTION.contains("\n## 已清除结果的信息分类\n"));
         assert!(FUNCTION_RESULT_CLEARING_SECTION.ends_with("被后续发现取代的中间搜索结果\n"));
@@ -553,6 +575,7 @@ mod tests {
             ("TONE_STYLE_SECTION", TONE_STYLE_SECTION),
             ("OUTPUT_EFFICIENCY_SECTION", OUTPUT_EFFICIENCY_SECTION),
             ("OUTPUT_EFFICIENCY_EXTERNAL", OUTPUT_EFFICIENCY_EXTERNAL),
+            ("USER_FACING_SECTION", USER_FACING_SECTION),
             (
                 "FUNCTION_RESULT_CLEARING_SECTION",
                 FUNCTION_RESULT_CLEARING_SECTION,
@@ -582,11 +605,11 @@ mod tests {
         assert!(
             FeatureFlags::with_env_overrides([("ZK_FEATURE_INTERNAL_USER_MODE", "true")])
                 .is_enabled(INTERNAL_USER_MODE_FLAG),
-            "环境变量可打开（旧 FEATURE_<KEY> 覆盖层）"
+            "环境变量可打开（ZK_FEATURE_<KEY> 覆盖层）"
         );
     }
 
-    /// 8 个静态段按旧 `buildStaticSections` 顺序整段逐字前缀，段间恰为 `"\n\n"`；
+    /// 9 个静态段按顺序整段逐字前缀，段间恰为 `"\n\n"`；
     /// 缺省（内部用户模式关）取外部版输出效率段。
     #[test]
     fn build_assembles_batch1_sections_in_java_static_order() {
@@ -595,7 +618,7 @@ mod tests {
         let static_chain = format!(
             "{INTRO_SECTION}\n\n{SYSTEM_SECTION}\n\n{DOING_TASKS_SECTION}\n\n\
              {ACTIONS_SECTION}\n\n{USING_TOOLS_BASE}\n\n{TONE_STYLE_SECTION}\n\n\
-             {OUTPUT_EFFICIENCY_EXTERNAL}\n\n{FUNCTION_RESULT_CLEARING_SECTION}\n\n"
+             {OUTPUT_EFFICIENCY_EXTERNAL}\n\n{USER_FACING_SECTION}\n\n{FUNCTION_RESULT_CLEARING_SECTION}\n\n"
         );
         assert!(prompt.starts_with(&static_chain), "{prompt}");
         assert!(
@@ -612,11 +635,11 @@ mod tests {
     /// 内部用户模式开启时同一段位换为内部版，其余段序不变。
     #[test]
     fn build_swaps_output_efficiency_for_internal_user_mode() {
-        let flags = FeatureFlags::with_env_overrides([("FEATURE_INTERNAL_USER_MODE", "true")]);
+        let flags = FeatureFlags::with_env_overrides([("ZK_FEATURE_INTERNAL_USER_MODE", "true")]);
         let prompt = build_system_prompt_with_flags(&flags, "/tmp", "kimi-k3");
         let static_chain = format!(
             "{USING_TOOLS_BASE}\n\n{TONE_STYLE_SECTION}\n\n\
-             {OUTPUT_EFFICIENCY_SECTION}\n\n{FUNCTION_RESULT_CLEARING_SECTION}\n\n"
+             {OUTPUT_EFFICIENCY_SECTION}\n\n{USER_FACING_SECTION}\n\n{FUNCTION_RESULT_CLEARING_SECTION}\n\n"
         );
         assert!(prompt.contains(&static_chain), "{prompt}");
         assert!(

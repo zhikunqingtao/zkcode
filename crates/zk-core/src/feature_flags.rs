@@ -1,16 +1,11 @@
 //! 特性标志——应用级特性开关的唯一事实源（旧 `config/FeatureFlagService.java`）。
 //!
-//! # 优先级链（逐条对齐旧 `getFeatureValue`）
+//! # 优先级链
 //!
-//! 1. **环境变量覆盖**——旧实现为 `FEATURE_<KEY>`（`"FEATURE_" + key.toUpperCase()`）。
-//!    本实现在其之上再认 zkcode 原生前缀 `ZK_FEATURE_<KEY>`（优先级更高）：该前缀
-//!    在 zk-server 侧已是既有约定（`ZK_FEATURE_WEB_BROWSER_TOOL` /
-//!    `ZK_FEATURE_GIT_ENHANCED_TOOL`），两者并存既保住本仓既有文档与部署脚本，也
-//!    补齐旧仓的 `FEATURE_` 覆盖能力，且是纯增量（任一前缀单独存在时结果不变）。
-//! 2. **裸名环境变量**——仅 [`PLACEHOLDER_ENV_FLAGS`] 三项。旧 `application.yml` 把
-//!    它们写成 `${GIT_ENHANCED_TOOL:true}` 形态，Spring 在占位符解析期读同名裸环境
-//!    变量，故必须复刻（旧仓 SWE-bench 评测就靠裸 `SELF_CORRECTION_LOOP` 开自纠错）。
-//! 3. **出厂默认值**——见 [`factory_default`]，逐字抄自旧
+//! 1. **环境变量覆盖**——只认 zkcode 原生前缀 `ZK_FEATURE_<KEY>`。旧仓的
+//!    `FEATURE_<KEY>` 与裸名（如 `SELF_CORRECTION_LOOP`）刻意不读：两个项目常在同一
+//!    shell 中运行，通用名会把另一个进程的配置静默带进 zkcode。
+//! 2. **出厂默认值**——见 [`factory_default`]，逐字抄自旧
 //!    `backend/src/main/resources/application.yml` 的 `features.flags` 节（L144-173）。
 //!    旧实现第 2 层是 YAML 绑定表、第 3 层是调用方传入的默认值；本实现把 YAML 层
 //!    固化为出厂表（Rust 侧无 YAML 装配），运行时可经 [`FeatureFlags::set_value`]
@@ -38,7 +33,7 @@
 //! `NUMERIC_LENGTH_ANCHORS`、`PROMPT_CACHE_GLOBAL_SCOPE`、`REPL_MODE`、
 //! `SKILL_DISCOVERY`。它们**刻意不入出厂表**——旧 `getAllFlags` 只暴露 YAML 绑定
 //! 表，登记进来会让 [`FeatureFlags::all_flags`] 比旧实现多吐 7 条。仍可经环境变量
-//! 打开（未登记名走 `ZK_FEATURE_` / `FEATURE_` 两层，与旧实现同）。
+//! 打开（未登记名同样走 `ZK_FEATURE_` 前缀）。
 
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
@@ -90,14 +85,6 @@ pub const SEARCH_STRATEGY_ROUTER: &str = "SEARCH_STRATEGY_ROUTER";
 
 /// zkcode 原生环境变量前缀（本仓既有约定，优先级最高）。
 pub const ENV_PREFIX_NATIVE: &str = "ZK_FEATURE_";
-
-/// 旧实现环境变量前缀（`"FEATURE_" + key.toUpperCase()`）。
-pub const ENV_PREFIX_LEGACY: &str = "FEATURE_";
-
-/// 以裸名环境变量兜底的 flag——旧 `application.yml` 把这三项写成
-/// `${<NAME>:<default>}`，Spring 在占位符解析期读同名裸环境变量。
-pub const PLACEHOLDER_ENV_FLAGS: &[&str] =
-    &[GIT_ENHANCED_TOOL, RESOURCE_MONITOR, SELF_CORRECTION_LOOP];
 
 /// flag 值——旧 `features.flags` 节出现过的三种 YAML 标量形态。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,21 +353,10 @@ impl FeatureFlags {
             .cloned()
     }
 
-    /// 环境变量层原值：`ZK_FEATURE_<NAME>` → `FEATURE_<NAME>` → 裸 `<NAME>`
-    /// （末层仅 [`PLACEHOLDER_ENV_FLAGS`] 三项）。
-    ///
-    /// 名称一律大写后拼装，对齐旧 `"FEATURE_" + featureKey.toUpperCase()`。
+    /// 环境变量层原值：只读 `ZK_FEATURE_<NAME>`（名称大写后拼装）。
     fn env_raw(&self, name: &str) -> Option<String> {
-        let upper = name.to_ascii_uppercase();
         self.env
-            .get(&format!("{ENV_PREFIX_NATIVE}{upper}"))
-            .or_else(|| self.env.get(&format!("{ENV_PREFIX_LEGACY}{upper}")))
-            .or_else(|| {
-                PLACEHOLDER_ENV_FLAGS
-                    .contains(&upper.as_str())
-                    .then(|| self.env.get(&upper))
-                    .flatten()
-            })
+            .get(&format!("{ENV_PREFIX_NATIVE}{}", name.to_ascii_uppercase()))
     }
 }
 
@@ -530,56 +506,29 @@ mod tests {
         assert!(!flags.is_enabled(THINKING_MODE), "默认 true → 环境变量关闭");
     }
 
-    /// `FEATURE_<NAME>` 覆盖（旧实现前缀，未登记 flag 亦生效）。
+    /// 原生前缀对未登记 flag 同样生效，名称大小写不敏感。
     #[test]
-    fn legacy_prefix_overrides_boolean_default() {
+    fn native_prefix_enables_unregistered_flag() {
+        let flags = FeatureFlags::with_env_overrides([("ZK_FEATURE_INTERNAL_USER_MODE", "TRUE")]);
+        assert!(flags.is_enabled("INTERNAL_USER_MODE"));
+        assert!(flags.is_enabled("internal_user_mode"));
+    }
+
+    /// 旧仓的 `FEATURE_` 前缀与裸名都不读，避免同一 shell 中的 zhikuncode 配置串入。
+    #[test]
+    fn foreign_env_names_are_ignored() {
         let flags = FeatureFlags::with_env_overrides([
             ("FEATURE_WEB_BROWSER_TOOL", "false"),
-            ("FEATURE_INTERNAL_USER_MODE", "TRUE"),
-        ]);
-        assert!(!flags.is_enabled(WEB_BROWSER_TOOL));
-        assert!(
-            flags.is_enabled("INTERNAL_USER_MODE"),
-            "大小写不敏感 + 未登记 flag 可开"
-        );
-    }
-
-    /// 原生前缀优先于旧前缀（两者同时存在时）。
-    #[test]
-    fn native_prefix_wins_over_legacy_prefix() {
-        let flags = FeatureFlags::with_env_overrides([
-            ("ZK_FEATURE_TOOL_SEARCH", "true"),
-            ("FEATURE_TOOL_SEARCH", "false"),
-        ]);
-        assert!(flags.is_enabled(TOOL_SEARCH));
-    }
-
-    /// 裸名环境变量只对 YAML 占位符三项生效（旧 `${NAME:default}` 形态）。
-    #[test]
-    fn bare_env_name_applies_to_placeholder_flags_only() {
-        let flags = FeatureFlags::with_env_overrides([
+            ("FEATURE_TOOL_SEARCH", "true"),
             ("SELF_CORRECTION_LOOP", "true"),
             ("GIT_ENHANCED_TOOL", "false"),
             ("RESOURCE_MONITOR", "true"),
-            // 非占位符 flag：裸名必须被忽略，否则任意同名环境变量都会误触开关。
-            ("TOOL_SEARCH", "true"),
-            ("THINKING_MODE", "false"),
         ]);
-        assert!(flags.is_enabled(SELF_CORRECTION_LOOP));
-        assert!(!flags.is_enabled(GIT_ENHANCED_TOOL));
-        assert!(flags.is_enabled(RESOURCE_MONITOR));
-        assert!(!flags.is_enabled(TOOL_SEARCH), "裸名对非占位符 flag 无效");
-        assert!(flags.is_enabled(THINKING_MODE), "裸名对非占位符 flag 无效");
-    }
-
-    /// 前缀形态优先于裸名（占位符 flag 上三层同时存在）。
-    #[test]
-    fn prefixed_env_wins_over_bare_name() {
-        let flags = FeatureFlags::with_env_overrides([
-            ("FEATURE_SELF_CORRECTION_LOOP", "false"),
-            ("SELF_CORRECTION_LOOP", "true"),
-        ]);
+        assert!(flags.is_enabled(WEB_BROWSER_TOOL));
+        assert!(!flags.is_enabled(TOOL_SEARCH));
         assert!(!flags.is_enabled(SELF_CORRECTION_LOOP));
+        assert!(flags.is_enabled(GIT_ENHANCED_TOOL));
+        assert!(!flags.is_enabled(RESOURCE_MONITOR));
     }
 
     /// 布尔覆盖的旧 `Boolean.parseBoolean` 语义：非 `true` 一律为假、不回落、不 trim。
@@ -602,7 +551,7 @@ mod tests {
         let flags = FeatureFlags::with_env_overrides([("ZK_FEATURE_FRC_KEEP_RECENT", "7")]);
         assert_eq!(flags.get_int(FRC_KEEP_RECENT), 7);
 
-        let flags = FeatureFlags::with_env_overrides([("FEATURE_FRC_KEEP_RECENT", "-2")]);
+        let flags = FeatureFlags::with_env_overrides([("ZK_FEATURE_FRC_KEEP_RECENT", "-2")]);
         assert_eq!(
             flags.get_int(FRC_KEEP_RECENT),
             -2,
@@ -617,7 +566,7 @@ mod tests {
                 "raw {raw:?} 回落出厂默认"
             );
         }
-        let flags = FeatureFlags::with_env_overrides([("FEATURE_UNKNOWN_INT", "abc")]);
+        let flags = FeatureFlags::with_env_overrides([("ZK_FEATURE_UNKNOWN_INT", "abc")]);
         assert_eq!(flags.get_int("UNKNOWN_INT"), 0, "未登记 flag 回落 0");
     }
 

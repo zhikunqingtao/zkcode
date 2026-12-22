@@ -71,6 +71,7 @@ const child = spawn(binary, [], {
         ZK_DEFAULT_MODEL: 'dashscope/qwen4-max', ZK_LLM_API_KEY: 'unused-static-analysis-fixture',
         ZK_DEMO_CREDENTIAL_DB: path.join(repository, 'configuration/bootstrap/demo-credentials.db'),
         ZK_DEV_ALLOW_DEMO_CREDENTIAL: '0', ZK_LLM_BASE_URL: 'http://127.0.0.1:1/v1',
+        ZK_COORDINATOR_MODE: '0',
         ZK_AGENT_ENABLED: 'false', ZK_AGENT_WRITE_ENABLED: 'false',
         ZK_CRON_ENABLED: 'false', ZK_SWARM_ENABLED: 'false', ZK_WORKTREE_ENABLED: 'false',
         ZK_AUTO_RESUME_SAFE_TASKS: 'false', ZK_SHARED_WORKSPACE_ENABLED: 'false',

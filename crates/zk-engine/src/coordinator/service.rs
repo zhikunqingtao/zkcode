@@ -1,7 +1,7 @@
 //! Coordinator 服务——多代理协作模式核心。
 //!
 //! 顶层 Coordinator 模式由组合根在启动期解析并冻结。服务构造时将显式
-//! `ZHIKUN_COORDINATOR_MODE=1` 与 `COORDINATOR_MODE` feature flag 求交；此后既不
+//! `ZK_COORDINATOR_MODE=1` 与 `COORDINATOR_MODE` feature flag 求交；此后既不
 //! 读取进程环境，也不接受会话恢复或关键词启发式改写模式。Swarm 生命周期仍由
 //! 本服务的进程内状态机管理，但不会反向改变顶层对话模式。
 
@@ -20,7 +20,7 @@ use super::{
 };
 
 /// 顶层 Coordinator 模式的启动期环境变量名。
-pub const COORDINATOR_MODE_ENV: &str = "ZHIKUN_COORDINATOR_MODE";
+pub const COORDINATOR_MODE_ENV: &str = "ZK_COORDINATOR_MODE";
 
 /// sessionId 白名单正则：字母/数字/下划线/中划线，长度 1–128。
 /// 与旧 `SwarmController.TEAM_NAME_PATTERN` 策略对齐。

@@ -96,6 +96,23 @@ class ExecEnvTests(unittest.TestCase):
         values, _ = self.parse("LLM_PROVIDER_OPENAI_API_KEY=\n")
         self.assertEqual(values["LLM_PROVIDER_OPENAI_API_KEY"], "")
 
+    def test_legacy_zhikun_and_feature_env_names_are_ignored(self) -> None:
+        values, warnings = self.parse(
+            "ZHIKUN_COORDINATOR_MODE=1\n"
+            "FEATURE_INTERNAL_USER_MODE=true\n"
+            "SELF_CORRECTION_LOOP=true\n"
+            "ZK_COORDINATOR_MODE=1\n"
+            "ZK_FEATURE_SELF_CORRECTION_LOOP=true\n"
+        )
+        self.assertEqual(
+            values,
+            {
+                "ZK_COORDINATOR_MODE": "1",
+                "ZK_FEATURE_SELF_CORRECTION_LOOP": "true",
+            },
+        )
+        self.assertEqual(len(warnings), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

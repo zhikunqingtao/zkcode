@@ -754,7 +754,7 @@ mod tests {
     fn ant_specific_guidance_gated_by_internal_user_mode() {
         let off = FeatureFlags::with_defaults();
         assert!(ant_specific_guidance_section(&off).is_none());
-        let on = FeatureFlags::with_env_overrides([("FEATURE_INTERNAL_USER_MODE", "true")]);
+        let on = FeatureFlags::with_env_overrides([("ZK_FEATURE_INTERNAL_USER_MODE", "true")]);
         assert_eq!(
             ant_specific_guidance_section(&on).as_deref(),
             Some(ANT_SPECIFIC_GUIDANCE)

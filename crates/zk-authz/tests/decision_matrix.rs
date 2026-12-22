@@ -629,3 +629,100 @@ async fn native_handoff_read_needs_no_new_permission_but_mcp_cannot_spoof_it() {
         .unwrap();
     assert_eq!(harness.gateway.prompt_count(), 0);
 }
+
+#[tokio::test]
+async fn plan_mode_blocks_git_read_tools_in_parent_repo_subdir_and_sensitive_files() {
+    use zk_authz::model::PermissionMode;
+
+    let git_init = |dir: &std::path::Path| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["init", "--quiet"])
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed in {}", dir.display());
+    };
+
+    // 1. Authorized workspace is a subdirectory of a parent Git repo: Plan mode must deny
+    //    all Git read tools (otherwise git discovers the parent repo outside workspace).
+    let subdir_harness = Harness::new();
+    let parent_repo = subdir_harness.workspace.parent().expect("temp parent");
+    git_init(parent_repo);
+    std::fs::write(subdir_harness.workspace.join(".env"), "SECRET=demo\n").expect("write .env");
+    subdir_harness.seed_run("s-git-sub", "r-git-sub").await;
+    subdir_harness.modes.set(PermissionMode::Plan);
+    let sub_ctx = subdir_harness.context("r-git-sub", "tu-git-sub", "s-git-sub");
+
+    for (name, input) in [
+        ("GitStatus", json!({})),
+        ("GitLog", json!({})),
+        ("GitDiff", json!({})),
+        ("GitDiff", json!({ "file_path": ".env" })),
+        ("Read", json!({ "file_path": ".env" })),
+    ] {
+        let tool = FakeTool::new(name);
+        let frozen = subdir_harness.freeze(name, &input);
+        let prepared = subdir_harness
+            .service
+            .prepare(&tool, &frozen, &input, &sub_ctx)
+            .await
+            .unwrap();
+        let error = subdir_harness
+            .service
+            .authorize_prepared(&tool, &frozen, input, &sub_ctx, prepared)
+            .await
+            .expect_err("Plan mode must reject unbounded Git or .env read");
+        assert_eq!(error.code, "PLAN_MODE_EFFECT_DENIED", "{name}");
+    }
+
+    // 2. Authorized workspace is itself a validated Git repo root: ordinary Git reads auto-allow
+    //    in Plan mode, while explicit `.env` remains denied just like Read(".env").
+    let root_harness = Harness::new();
+    git_init(&root_harness.workspace);
+    std::fs::write(root_harness.workspace.join("README.md"), "ok\n").expect("write README");
+    std::fs::write(root_harness.workspace.join(".env"), "SECRET=demo\n").expect("write .env");
+    root_harness.seed_run("s-git-root", "r-git-root").await;
+    root_harness.modes.set(PermissionMode::Plan);
+    let root_ctx = root_harness.context("r-git-root", "tu-git-root", "s-git-root");
+
+    for (name, input) in [
+        ("GitStatus", json!({})),
+        ("GitLog", json!({})),
+        ("GitDiff", json!({})),
+        ("GitDiff", json!({ "file_path": "README.md" })),
+    ] {
+        let tool = FakeTool::new(name);
+        let frozen = root_harness.freeze(name, &input);
+        let prepared = root_harness
+            .service
+            .prepare(&tool, &frozen, &input, &root_ctx)
+            .await
+            .unwrap();
+        let authorized = root_harness
+            .service
+            .authorize_prepared(&tool, &frozen, input, &root_ctx, prepared)
+            .await
+            .expect("validated Git root read must auto-allow in Plan mode");
+        assert_eq!(authorized.reason_code, "SAFE_READ_AUTO", "{name}");
+    }
+    assert_eq!(root_harness.gateway.prompt_count(), 0);
+
+    for name in ["GitDiff", "GitLog", "Read"] {
+        let input = json!({ "file_path": ".env" });
+        let tool = FakeTool::new(name);
+        let frozen = root_harness.freeze(name, &input);
+        let prepared = root_harness
+            .service
+            .prepare(&tool, &frozen, &input, &root_ctx)
+            .await
+            .unwrap();
+        let error = root_harness
+            .service
+            .authorize_prepared(&tool, &frozen, input, &root_ctx, prepared)
+            .await
+            .expect_err("Plan mode must deny explicit .env read");
+        assert_eq!(error.code, "PLAN_MODE_EFFECT_DENIED", "{name}");
+    }
+}

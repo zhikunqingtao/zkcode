@@ -752,3 +752,173 @@ fn declared_bash_outputs_are_authorized_resources_and_change_the_exact_operation
         json!({"command":"true","declared_outputs":[{"path":"/dev/zero","operation":"modified"}]});
     assert!(analyze(&registry, &tool, &protected, &context, &subject).is_err());
 }
+
+/// zkcode 新增的 `ListDir` 与 Git 只读工具必须走文件分析器：读效应、路径风险、
+/// 以及执行入参绑定到已审批的规范路径。Git 工具仅在规范 `repo_path` 是授权根内
+/// 的合法独立 Git 仓库根、且显式 `file_path` 为工作区内普通文件时才为 `Safe`；
+/// 授权目录为父仓库子目录或指定 `.env` / pathspec 魔术语法时必须升为 `Guarded` / `High`。
+#[test]
+fn directory_and_git_read_tools_use_the_file_analyzer() {
+    let temp = TempRoot::new("analyzer-listdir-git");
+    let workspace = dir(temp.path(), "listdir-workspace");
+    let status = std::process::Command::new("git")
+        .current_dir(&workspace)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["init", "--quiet"])
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init must succeed");
+    std::fs::write(workspace.join("README.md"), "hello\n").expect("write README");
+    std::fs::write(workspace.join(".env"), "SECRET=demo\n").expect("write .env");
+    let protected_directory = dir(&workspace, ".ssh");
+    let registry = registry(&safe_bash());
+    let subject = subject("s", "run", "run", &workspace);
+    let context = ctx(&workspace.to_string_lossy(), "s");
+
+    for (name, field) in [
+        ("ListDir", "path"),
+        ("GitDiff", "repo_path"),
+        ("GitLog", "repo_path"),
+        ("GitStatus", "repo_path"),
+    ] {
+        let tool = FakeTool::new(name);
+        assert_eq!(registry.analyzer_for(&tool).id(), "file-v1", "{name}");
+        assert!(
+            OperationAnalyzerRegistry::is_explicit_core_tool(name),
+            "{name}"
+        );
+
+        let ordinary = json!({ field: workspace.to_string_lossy() });
+        let operation = analyze(&registry, &tool, &ordinary, &context, &subject).expect(name);
+        assert_eq!(operation.effects, vec![EffectClass::ReadResource], "{name}");
+        assert_eq!(operation.risk, RiskClass::Safe, "{name}");
+        let bound =
+            OperationAnalyzerRegistry::bind_execution_input(&tool, &operation, &ordinary, &subject)
+                .expect("bound input");
+        assert_eq!(
+            bound[field].as_str().map(std::path::Path::new),
+            Some(workspace.as_path()),
+            "{name}"
+        );
+
+        let protected = json!({ field: protected_directory.to_string_lossy() });
+        let operation = analyze(&registry, &tool, &protected, &context, &subject).expect(name);
+        assert_eq!(operation.risk, RiskClass::High, "{name} protected root");
+
+        let defaulted = analyze(&registry, &tool, &json!({}), &context, &subject).expect(name);
+        assert_eq!(
+            defaulted.effects,
+            vec![EffectClass::ReadResource],
+            "{name} default"
+        );
+        assert_eq!(
+            defaulted.risk,
+            RiskClass::Safe,
+            "{name} default in repo root"
+        );
+    }
+
+    // Validated repo root: ordinary file_path stays Safe, sensitive file_path / pathspec magic
+    // escalates to High, and parent traversal escalates to Guarded.
+    for name in ["GitDiff", "GitLog"] {
+        let tool = FakeTool::new(name);
+        let safe_file = json!({ "file_path": "README.md" });
+        let op = analyze(&registry, &tool, &safe_file, &context, &subject).expect(name);
+        assert_eq!(op.risk, RiskClass::Safe, "{name} README.md");
+        let bound =
+            OperationAnalyzerRegistry::bind_execution_input(&tool, &op, &safe_file, &subject)
+                .expect("bound repo_path");
+        assert_eq!(
+            bound["repo_path"].as_str().map(std::path::Path::new),
+            Some(workspace.as_path()),
+            "{name} must bind repo_path, not file_path"
+        );
+
+        let env_op = analyze(
+            &registry,
+            &tool,
+            &json!({ "file_path": ".env" }),
+            &context,
+            &subject,
+        )
+        .expect(name);
+        assert_eq!(env_op.risk, RiskClass::High, "{name} .env");
+
+        let magic_op = analyze(
+            &registry,
+            &tool,
+            &json!({ "file_path": ":(top).env" }),
+            &context,
+            &subject,
+        )
+        .expect(name);
+        assert_eq!(magic_op.risk, RiskClass::High, "{name} pathspec magic");
+
+        let outside_op = analyze(
+            &registry,
+            &tool,
+            &json!({ "file_path": "../outside.txt" }),
+            &context,
+            &subject,
+        )
+        .expect(name);
+        assert_eq!(outside_op.risk, RiskClass::Guarded, "{name} outside file");
+    }
+}
+
+/// 授权目录位于父 Git 仓库子目录时，Git 只读工具不得以 `Safe` 自动放行；
+/// `ListDir` 递归系统根沿用 `Glob`/`Grep` 的 `PROTECTED_PATH_DENIED` 硬拒绝。
+#[test]
+fn git_subdir_and_listdir_blocked_roots_enforce_scope_boundaries() {
+    let temp = TempRoot::new("analyzer-git-subdir");
+    let parent_repo = dir(temp.path(), "parent-repo");
+    let status = std::process::Command::new("git")
+        .current_dir(&parent_repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["init", "--quiet"])
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init must succeed");
+
+    let sub_workspace = dir(&parent_repo, "packages/app");
+    std::fs::write(sub_workspace.join(".env"), "SUB=demo\n").expect("write sub .env");
+    let registry = registry(&safe_bash());
+    let sub_subject = subject("s", "run", "run", &sub_workspace);
+    let sub_context = ctx(&sub_workspace.to_string_lossy(), "s");
+
+    for name in ["GitStatus", "GitLog", "GitDiff"] {
+        let tool = FakeTool::new(name);
+        let op = analyze(&registry, &tool, &json!({}), &sub_context, &sub_subject).expect(name);
+        assert_eq!(op.risk, RiskClass::Guarded, "{name} in parent-repo subdir");
+        assert!(
+            op.resources
+                .iter()
+                .any(|r| r.kind == "git_scope" && r.outside_workspace),
+            "{name} must carry unbounded git_scope so WorkspaceRead grants cannot match"
+        );
+    }
+    let sub_env = analyze(
+        &registry,
+        &FakeTool::new("GitDiff"),
+        &json!({ "file_path": ".env" }),
+        &sub_context,
+        &sub_subject,
+    )
+    .expect("GitDiff subdir .env");
+    assert_eq!(sub_env.risk, RiskClass::High);
+
+    let list_dir = FakeTool::new("ListDir");
+    for blocked_root in ["/", "/etc", "/private/etc", "/root"] {
+        let error = analyze(
+            &registry,
+            &list_dir,
+            &json!({ "path": blocked_root, "recursive": true }),
+            &sub_context,
+            &sub_subject,
+        )
+        .expect_err("ListDir must reject blocked recursive system roots");
+        assert_eq!(error.code, "PROTECTED_PATH_DENIED", "{blocked_root}");
+    }
+}

@@ -58,6 +58,14 @@ const ROOT_ONLY_INSTRUCTION: &str = r"## 本轮能力
 const DELEGATION_INSTRUCTION: &str = r"## 本轮能力
 
 当前请求允许使用 `Agent`。只调用当前工具目录真实列出的协调工具；缺失的工具不可假定存在。写入能力没有通过隔离与部署门禁时，子任务保持只读，由根任务负责实施。
+
+## 子任务提示与综合
+
+- 子任务看不到本对话，也看不到其他子任务的结论。提示要写全：目标结果、文件路径与行号、已核实事实、待验证假设、授权边界（只读，或允许修改的具体文件）、交付物和验收方式；要求回报实际检查结果和未验证项。
+- 子任务返回后先由你综合证据再决定下一步。不要写“根据你的发现修复”这类把理解转交出去的提示；后续委派要写成你综合后的具体规格。
+- 只读调研可以并行；修改同一批文件的任务必须串行。
+- 结论涉及根因判断、方案取舍，或将直接决定是否修改代码时，交付前另起一个只读 `verification` 子任务，对照实际产物、测试输出或反例核验。核验失败可修复后复验一次，仍失败就如实报告。
+- 不要用一个子任务去查询另一个子任务的状态，状态以 receipt 为准。
 ";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -154,6 +162,7 @@ mod tests {
         assert!(prompt.contains("TaskOutput({"));
         assert!(prompt.contains("TaskStop({"));
         assert!(prompt.contains("SendMessage({"));
+        assert!(prompt.contains("## 子任务提示与综合"));
     }
 
     #[test]

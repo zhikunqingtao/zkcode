@@ -29,7 +29,7 @@
 //! | `ZK_PYTHON_HEALTH_CHECK_INTERVAL_MS` | `30000` | 健康轮询间隔（对齐旧 `python.service.health-check-interval`） |
 //! | `ZK_SCRATCHPAD_SYSTEM_ROOT` | `{workspace_default_root}/.zk/scratchpad` | 服务端自有暂存区根（对齐旧 `zhikuncode.scratchpad.system-root`，2.5） |
 //! | `ZK_AGENT_ENABLED` | `true` | 已验收的生产子 Agent 总开关 |
-//! | `ZHIKUN_COORDINATOR_MODE` | `0` | 进程级顶层 Coordinator 模式；仅接受 `0` / `1`，修改后需重启 |
+//! | `ZK_COORDINATOR_MODE` | `0` | 进程级顶层 Coordinator 模式；仅接受 `0` / `1`，修改后需重启 |
 //! | `ZK_AGENT_WRITE_ENABLED` | `true` | 允许子 Agent 使用已授权写工具，默认隔离仍为只读 |
 //! | `ZK_SHARED_WORKSPACE_ENABLED` | `false` | sharedWorkspace 独立安全门禁；还需 Agent、写工具和生产 workspace lease 同时就绪 |
 //! | `ZK_AUTO_RESUME_SAFE_TASKS` | `false` | 首次重启时允许已完成读取或已核实全部只读子结果的父任务补全报告 |
@@ -141,7 +141,7 @@ pub struct Config {
     /// 子代理总开关。WP-13 真实 Kimi/持久化验收完成后默认开启。
     pub agent_enabled: bool,
     /// 进程级顶层 Coordinator 模式开关。启动期严格解析
-    /// `ZHIKUN_COORDINATOR_MODE=0|1`，默认关闭且运行时不可改写。
+    /// `ZK_COORDINATOR_MODE=0|1`，默认关闭且运行时不可改写。
     pub coordinator_mode_enabled: bool,
     /// 子代理写工具开关。生产默认开启，逐调用经过统一 Admission。
     /// worktree 按权限开放写工具，sharedWorkspace 仅允许指定文件的 Edit/Write。
@@ -649,11 +649,11 @@ mod tests {
 
     #[test]
     fn coordinator_opt_in_accepts_only_canonical_zero_or_one() {
-        assert_eq!(parse_zero_one("ZHIKUN_COORDINATOR_MODE", "0"), Ok(false));
-        assert_eq!(parse_zero_one("ZHIKUN_COORDINATOR_MODE", "1"), Ok(true));
+        assert_eq!(parse_zero_one("ZK_COORDINATOR_MODE", "0"), Ok(false));
+        assert_eq!(parse_zero_one("ZK_COORDINATOR_MODE", "1"), Ok(true));
         for invalid in ["", "true", "false", " 1", "1 ", "01", "2"] {
             assert!(
-                parse_zero_one("ZHIKUN_COORDINATOR_MODE", invalid).is_err(),
+                parse_zero_one("ZK_COORDINATOR_MODE", invalid).is_err(),
                 "accepted {invalid:?}"
             );
         }

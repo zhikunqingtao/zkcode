@@ -113,13 +113,12 @@ impl Tool for MonitorTool {
     fn execute(&self, input: serde_json::Value, _ctx: ToolContext) -> BoxFuture<'_, ToolOutput> {
         Box::pin(async move {
             if !self.flags.is_enabled(feature_flags::RESOURCE_MONITOR) {
-                // 文案对齐旧 `MonitorTool.java` L84-85（环境变量名同步为本仓
-                // `FeatureFlags` 实际认的两种形态，旧文案的 `application.yml`
-                // 一支在 Rust 侧无对应装配面故不复刻）。
+                // 文案对齐旧 `MonitorTool.java` L84-85，环境变量名同步为 `FeatureFlags`
+                // 唯一认的 `ZK_FEATURE_` 前缀。
                 return failure(
                     "RESOURCE_MONITOR_DISABLED",
-                    "MonitorTool is disabled. Set environment variable RESOURCE_MONITOR=true \
-                     or ZK_FEATURE_RESOURCE_MONITOR=true to enable.",
+                    "MonitorTool is disabled. Set environment variable \
+                     ZK_FEATURE_RESOURCE_MONITOR=true to enable.",
                 );
             }
             let category = Category::parse(optional_str(&input, "category"));
