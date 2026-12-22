@@ -92,12 +92,18 @@ async fn run(input: Value, ctx: ToolContext) -> ToolOutput {
         (s, e)
     } else {
         // 行号模式（1-based → 0-based）
-        let s = optional_usize(&input, "start_line")
-            .unwrap_or(1)
-            .saturating_sub(1);
-        let e = optional_usize(&input, "end_line")
-            .unwrap_or(total)
-            .saturating_sub(1);
+        let raw_start = optional_usize(&input, "start_line");
+        let raw_end = optional_usize(&input, "end_line");
+        if let (Some(raw_s), Some(raw_e)) = (raw_start, raw_end)
+            && raw_s > raw_e
+        {
+            return failure(
+                "SNIP_INVALID_RANGE",
+                format!("start_line ({raw_s}) must not exceed end_line ({raw_e})"),
+            );
+        }
+        let s = raw_start.unwrap_or(1).saturating_sub(1);
+        let e = raw_end.unwrap_or(total).saturating_sub(1);
         (s, e)
     };
 
@@ -105,7 +111,12 @@ async fn run(input: Value, ctx: ToolContext) -> ToolOutput {
     let end = end.min(total.saturating_sub(1));
 
     let mut output = String::new();
-    for (idx, line) in lines.iter().enumerate().skip(start).take(end - start + 1) {
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start).saturating_add(1))
+    {
         let _ = writeln!(output, "{:>6}\u{2502} {}", idx + 1, line);
     }
     ToolOutput::ok(output)
@@ -228,5 +239,31 @@ mod tests {
             .await;
         assert!(output.is_error);
         assert!(output.content.contains("SNIP_SYMBOL_NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn reverse_line_range_yields_error() {
+        let dir = temp_dir("reverse");
+        let path = dir.join("d.rs");
+        std::fs::write(&path, "line1\nline2\nline3\nline4\nline5\n").expect("write");
+        let tool = SnipTool;
+        for (start_line, end_line) in [(4, 2), (100, 50)] {
+            let output = tool
+                .execute(
+                    json!({
+                        "file_path": path.to_str().unwrap(),
+                        "start_line": start_line,
+                        "end_line": end_line
+                    }),
+                    ctx(dir.to_str().unwrap()),
+                )
+                .await;
+            assert!(output.is_error, "range {start_line}..{end_line} must fail");
+            assert!(
+                output.content.contains("SNIP_INVALID_RANGE"),
+                "unexpected error: {}",
+                output.content
+            );
+        }
     }
 }

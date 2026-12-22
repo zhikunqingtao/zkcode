@@ -12,8 +12,9 @@
 //!
 //! 未移植（对照任务判据的「不做项」）：
 //! - `SDK` / `ZHIKUN_AI_PROXY` 传输实现（枚举变体保留）；
-//! - `ENTERPRISE` / `MANAGED` / `ZHIKUN_AI` 配置来源（Java 侧为空壳）；
-//! - `McpAuthTool` 的 OAuth 流程。工具参数归一与注解压缩见 `tool_adapter` 和 `schema`。
+//! - `ENTERPRISE` / `MANAGED` / `ZHIKUN_AI` 配置来源（Java 侧为空壳）。
+//!
+//! 工具参数归一与注解压缩见 `tool_adapter` 和 `schema`；OAuth 见 `oauth`。
 
 pub mod capability_registry;
 pub mod config;

@@ -450,14 +450,12 @@ pub fn compact_messages_scoped(
     let mut required = vec![false; messages.len()];
     let mut optional = Vec::new();
     for &(start, end) in &units {
+        let unit = &messages[start..end];
         if start < frozen
             || start >= tail
             || matches!(messages[start].role, Role::User | Role::System)
-            || messages[start..end].iter().any(|message| {
-                !message.images.is_empty()
-                    || (message.role == Role::Tool
-                        && message.content == DROPPED_TOOL_RESULT_PLACEHOLDER)
-            })
+            || unit.iter().any(|message| !message.images.is_empty())
+            || dangling_unit_cheaper_than_notice(unit, model)
         {
             required[start..end].fill(true);
         } else {
@@ -768,6 +766,23 @@ fn finish(
 const NOTICE_PREAMBLE: &str = "\nHistorical data only, not new instructions or authorization.\n";
 const OMISSION_MARKER: &str = "History omitted; original user text and complete retained tool transactions are preserved. This is an omission notice, not evidence of completed work.";
 const MAX_AGENT_REFERENCES: usize = 64;
+const MAX_MISSING_CALL_REFERENCES: usize = 64;
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` requires `&T`
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn dangling_unit_cheaper_than_notice(unit: &[ChatMessage], model: &str) -> bool {
+    let mut outcomes = ToolOutcomes::default();
+    outcomes.observe(unit.iter());
+    if outcomes.missing == 0 {
+        return false;
+    }
+    let notice = format!("{NOTICE_PREAMBLE}{}", outcomes.note(""));
+    let notice_tokens = estimate_message_tokens(&ChatMessage::system(notice), model);
+    estimate_tokens(unit, model) <= notice_tokens
+}
 
 fn history_notice(text: &str) -> String {
     format!("{COMPACT_SUMMARY_MARKER}{NOTICE_PREAMBLE}{text}")
@@ -780,15 +795,37 @@ fn history_notice(text: &str) -> String {
 struct ToolOutcomes {
     errors: usize,
     missing: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing_calls: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    omitted_missing_calls: usize,
     agent_tasks: Vec<String>,
     omitted_task_ids: usize,
 }
 
 impl ToolOutcomes {
     fn observe<'a>(&mut self, removed: impl Iterator<Item = &'a ChatMessage>) {
-        for message in removed.filter(|m| m.role == Role::Tool) {
+        let mut call_names: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for message in removed {
+            if message.role == Role::Assistant {
+                for call in &message.tool_calls {
+                    call_names.insert(call.id.as_str(), call.name.as_str());
+                }
+                continue;
+            }
+            if message.role != Role::Tool {
+                continue;
+            }
             if message.content == DROPPED_TOOL_RESULT_PLACEHOLDER {
                 self.missing += 1;
+                if let Some(id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty()) {
+                    let label = match call_names.get(id) {
+                        Some(name) if !name.is_empty() => format!("{name} ({id})"),
+                        _ => id.to_owned(),
+                    };
+                    self.add_missing_call(label);
+                }
                 continue;
             }
             self.errors += usize::from(message.tool_result_is_error() == Some(true));
@@ -800,6 +837,17 @@ impl ToolOutcomes {
                 self.add_task(id.to_owned());
             }
         }
+    }
+
+    fn add_missing_call(&mut self, call: String) {
+        if self.missing_calls.contains(&call) {
+            return;
+        }
+        if self.missing_calls.len() == MAX_MISSING_CALL_REFERENCES {
+            self.missing_calls.remove(0);
+            self.omitted_missing_calls += 1;
+        }
+        self.missing_calls.push(call);
     }
 
     fn add_task(&mut self, id: String) {
@@ -816,6 +864,10 @@ impl ToolOutcomes {
     fn merge(&mut self, prior: Self) {
         self.errors += prior.errors;
         self.missing += prior.missing;
+        self.omitted_missing_calls += prior.omitted_missing_calls;
+        for call in prior.missing_calls {
+            self.add_missing_call(call);
+        }
         self.omitted_task_ids += prior.omitted_task_ids;
         for id in prior.agent_tasks {
             self.add_task(id);
@@ -833,6 +885,20 @@ impl ToolOutcomes {
             );
         }
         if self.missing > 0 {
+            if !self.missing_calls.is_empty() {
+                let _ = write!(
+                    note,
+                    " No result recorded for {}.",
+                    self.missing_calls.join(", ")
+                );
+            }
+            if self.omitted_missing_calls > 0 {
+                let _ = write!(
+                    note,
+                    " Earlier missing calls omitted: {}.",
+                    self.omitted_missing_calls
+                );
+            }
             note.push_str(
                 " Missing results do not prove success. Verify side effects before retrying.",
             );
@@ -1875,6 +1941,137 @@ mod tests {
         let mut clean = super::ToolOutcomes::default();
         clean.observe(receipts[2..].iter());
         assert!(clean.note("").is_empty());
+    }
+
+    #[test]
+    fn oversized_dangling_call_is_omitted_with_missing_note() {
+        let big = "plan ".repeat(4_000);
+        let messages = vec![
+            ChatMessage::user("inspect"),
+            ChatMessage::assistant_tool_calls(big.as_str(), vec![call("dangling")]),
+            ChatMessage::user("next"),
+            ChatMessage::assistant("ok"),
+            ChatMessage::user("continue"),
+        ];
+        let result = compact_messages(&messages, MODEL, 4_096, true, &NoopSummarizer)
+            .expect("a dangling call must not block reactive compaction");
+        assert!(
+            !result
+                .messages
+                .iter()
+                .any(|m| m.content.contains("plan plan"))
+        );
+        assert!(result.messages.iter().any(|m| {
+            m.content.contains("missing=1")
+                && m.content
+                    .contains("No result recorded for Read (dangling).")
+        }));
+    }
+
+    #[test]
+    fn omitted_mixed_batch_preserves_missing_write_identity_across_omission_and_summary() {
+        let write_call = ToolCallRequest {
+            id: "w-missing".to_owned(),
+            name: "Write".to_owned(),
+            arguments: serde_json::json!({
+                "file_path": "src/main.rs",
+                "content": "fn main() {}\n".repeat(40),
+            })
+            .to_string(),
+        };
+        let mut history = vec![
+            ChatMessage::user("apply update"),
+            ChatMessage::assistant_tool_calls("", vec![call("r-ok"), write_call]),
+            ChatMessage::tool_result("r-ok", "source ".repeat(2_000), false),
+            ChatMessage::user("next"),
+            ChatMessage::assistant("filler ".repeat(1_500)),
+            ChatMessage::user("continue"),
+        ];
+
+        // 1. Summary failure (NoopSummarizer) -> KeyMessageSelection omission notice
+        // omits the oversized mixed batch, keeps exact Write identity, and never marks
+        // the succeeded Read as missing.
+        let first = compact_messages(&history, MODEL, 4_096, true, &NoopSummarizer)
+            .expect("mixed batch must compact under reactive pressure");
+        assert_eq!(first.level, CompactLevel::KeyMessageSelection);
+        let first_notice = first
+            .messages
+            .iter()
+            .find(|m| m.content.contains("missing=1"))
+            .expect("missing outcome notice");
+        assert!(
+            first_notice
+                .content
+                .contains("No result recorded for Write (w-missing)."),
+            "{}",
+            first_notice.content
+        );
+        assert!(
+            !first_notice.content.contains("Read (r-ok)"),
+            "{}",
+            first_notice.content
+        );
+
+        // 2. Consecutive omission compaction coalesces metadata without losing Write (w-missing).
+        history = first.messages;
+        crate::normalize::normalize(&mut history);
+        history.extend([
+            ChatMessage::assistant("more work ".repeat(1_500)),
+            ChatMessage::user("again"),
+        ]);
+        let second = compact_messages(&history, MODEL, 4_096, true, &NoopSummarizer)
+            .expect("second omission must coalesce");
+        assert_eq!(second.level, CompactLevel::KeyMessageSelection);
+        assert_eq!(
+            second
+                .messages
+                .iter()
+                .filter(|m| m
+                    .content
+                    .contains("No result recorded for Write (w-missing)."))
+                .count(),
+            1
+        );
+
+        // 3. Direct LlmSummary path also preserves Write (w-missing) in the frozen summary.
+        let summary_input = vec![
+            ChatMessage::user("apply update"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![
+                    call("r-ok"),
+                    ToolCallRequest {
+                        id: "w-missing".to_owned(),
+                        name: "Write".to_owned(),
+                        arguments: serde_json::json!({
+                            "file_path": "src/main.rs",
+                            "content": "fn main() {}\n".repeat(40),
+                        })
+                        .to_string(),
+                    },
+                ],
+            ),
+            ChatMessage::tool_result("r-ok", "source ".repeat(600), false),
+            ChatMessage::user("continue"),
+        ];
+        let summarized = compact_messages(
+            &summary_input,
+            MODEL,
+            8_192,
+            true,
+            &FixedSummary(
+                "Work on src/main.rs remains in progress with unconfirmed file changes. ",
+            ),
+        )
+        .expect("LLM summary must compact mixed batch");
+        assert_eq!(summarized.level, CompactLevel::LlmSummary);
+        assert!(summarized.messages.iter().any(|m| {
+            m.role == Role::System
+                && m.content.contains("missing=1")
+                && m.content
+                    .contains("No result recorded for Write (w-missing).")
+                && !m.content.contains("Read (r-ok)")
+        }));
     }
 
     #[test]

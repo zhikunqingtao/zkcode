@@ -62,6 +62,7 @@ pub(super) async fn execute(
     state.db.ensure_session_idle(&session).await?;
     let Some(detail) = state.db.get_session(&session).await? else {
         return if matches!(operation, Operation::Delete) {
+            clear_session_memory_state(&state, &session);
             Ok(Response::Deleted)
         } else {
             Err(ApiError::session_not_found(&session))
@@ -100,7 +101,7 @@ pub(super) async fn execute(
                 .await
                 .map_err(|code| failure(&code, "Browser session cleanup is not confirmed"))?;
                 state.db.delete_session(&session).await?;
-                state.file_history.forget_session(&session);
+                clear_session_memory_state(&state, &session);
                 Response::Deleted
             }
             Operation::Compact => Response::Compacted(save_compaction(&state, &detail).await?.0),
@@ -240,9 +241,15 @@ async fn run_owned(
             .await
             .map_err(|code| failure(&code, "Browser session cleanup is not confirmed"))?;
         state.db.delete_session(&session).await?;
-        state.file_history.forget_session(&session);
+        clear_session_memory_state(state, &session);
     }
     Ok(outcome)
+}
+
+fn clear_session_memory_state(state: &AppState, session: &str) {
+    state.file_history.forget_session(session);
+    state.authz.modes.clear_session(session);
+    state.tool_session_state.clear_session(session);
 }
 
 async fn wait_for_cleanup(

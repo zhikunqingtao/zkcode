@@ -12,7 +12,7 @@ mod common;
 
 use axum::http::StatusCode;
 
-use common::{app, call, json_body, local_get, local_patch, remote_get};
+use common::{app, call, json_body, local_delete, local_get, local_patch, remote_get};
 
 /// 目录端点在测试装配（侧车关 + Agent/Worktree 冻结 + `AGENT_TRIGGERS`
 /// 关）下恒为基础族 39 件，字典序稳定。未验收的 Agent、Task 与
@@ -378,4 +378,44 @@ async fn openapi_document_lists_tool_paths() {
         .expect("detail path documented");
     assert!(detail.get("get").is_some(), "GET documented");
     assert!(detail.get("patch").is_some(), "PATCH documented");
+}
+
+/// 每个内置工具都必须有明确的授权分析器，未登记的工具会落入 Generic 并破坏 Plan 模式。
+#[test]
+fn every_builtin_tool_has_an_explicit_authorization_analyzer() {
+    for name in BASE_TOOLS {
+        assert!(
+            zk_authz::analyzer::OperationAnalyzerRegistry::is_explicit_core_tool(name),
+            "{name} must be classified in crates/zk-authz/src/analyzer.rs"
+        );
+    }
+}
+
+/// 删除会话后，该会话在内存中的工具开关覆盖会被一并清理。
+#[tokio::test]
+async fn deleting_session_clears_per_session_tool_override() {
+    let mut router = app();
+    let (status, _, _) = call(
+        &mut router,
+        local_patch(
+            "/api/tools/Bash",
+            Some(r#"{"sessionId":"s-del","enabled":false}"#.to_owned()),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = call(&mut router, local_delete("/api/sessions/s-del")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, body) = call(&mut router, local_get("/api/tools?sessionId=s-del")).await;
+    assert_eq!(status, StatusCode::OK);
+    let bash = json_body(&body)["tools"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|item| item["name"] == "Bash")
+        .expect("Bash present")
+        .clone();
+    assert_eq!(bash["enabled"], true);
 }

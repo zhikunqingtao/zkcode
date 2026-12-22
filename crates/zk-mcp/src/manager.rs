@@ -1985,11 +1985,14 @@ impl McpClientManager {
         }
         let attempt = connection.reconnect_attempts();
         if attempt >= MAX_RECONNECT_ATTEMPTS {
-            tracing::warn!(
-                server = server_id,
-                max_attempts = MAX_RECONNECT_ATTEMPTS,
-                "MCP server exceeded max reconnect attempts, giving up"
-            );
+            // Log once per exhaustion; success or a manual reconnect resets the flag.
+            if connection.mark_reconnect_exhaustion_logged() {
+                tracing::warn!(
+                    server = server_id,
+                    max_attempts = MAX_RECONNECT_ATTEMPTS,
+                    "MCP server exceeded max reconnect attempts, giving up; use reconnect to retry"
+                );
+            }
             return;
         }
         let backoff_ms = calculate_backoff_with_jitter(attempt + 1);
@@ -4956,6 +4959,43 @@ mod tests {
         manager.reconnect_failed();
 
         assert!(lock(&manager.scheduled_reconnects).is_empty());
+    }
+
+    #[tokio::test]
+    async fn health_check_logs_exhausted_reconnect_only_once() {
+        let approval = RecordingApproval::shared();
+        let sink = RecordingSink::shared();
+        let manager = builder(&approval, &sink).build();
+        running(&manager);
+
+        let exhausted = manager
+            .add_server(config_with(
+                "http-exhausted",
+                McpTransportType::Sdk,
+                McpConfigScope::User,
+            ))
+            .await
+            .expect("建连");
+        exhausted.set_status(McpConnectionStatus::Failed);
+        for _ in 0..MAX_RECONNECT_ATTEMPTS {
+            exhausted.increment_reconnect_attempts();
+        }
+        assert!(!exhausted.is_reconnect_exhaustion_logged());
+
+        manager.health_check().await;
+        assert!(exhausted.is_reconnect_exhaustion_logged());
+        assert_eq!(exhausted.reconnect_attempts(), MAX_RECONNECT_ATTEMPTS);
+        assert!(lock(&manager.scheduled_reconnects).is_empty());
+
+        // Subsequent health ticks keep the logged bit set and do not schedule retries
+        // or inflate the reported reconnect attempt counter.
+        assert!(!exhausted.mark_reconnect_exhaustion_logged());
+        manager.health_check().await;
+        assert_eq!(exhausted.reconnect_attempts(), MAX_RECONNECT_ATTEMPTS);
+        assert!(lock(&manager.scheduled_reconnects).is_empty());
+
+        exhausted.reset_reconnect_attempts();
+        assert!(!exhausted.is_reconnect_exhaustion_logged());
     }
 
     #[tokio::test(start_paused = true)]

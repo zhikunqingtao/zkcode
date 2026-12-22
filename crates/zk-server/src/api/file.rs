@@ -14,8 +14,8 @@
 //! # 关键行为（逐字对照）
 //!
 //! - `searchFiles`：参数声明序 `query`（必填）/ `limit`（默认 20）/
-//!   `sessionId`（必填）——镜像 Spring 解析序（`query` 缺 → 400
-//!   `MISSING_PARAMETER`，`limit` 非法 → 500，`sessionId` 缺 → 400）。
+//!   `sessionId`（必填）——`query` 缺 → 400 `MISSING_PARAMETER`，
+//!   `limit` 非法 → 400 `INVALID_REQUEST`，`sessionId` 缺 → 400。
 //!   `loadSession` 缺 → 404；`requireCurrentBinding` → 409/403；随后
 //!   `fuzzySearch`。旧 `fuzzySearch` 内 `.limit(limit)`：`limit < 0` 时
 //!   Java `Stream.limit` 抛 `IllegalArgumentException` → 400 `INVALID_REQUEST`
@@ -44,7 +44,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::api::http_params::{parse_spring_int, require_param};
+use crate::api::http_params::{parse_int_param, require_param};
 use crate::error::ApiError;
 use crate::file_access::{
     FileSearchResult, RevealResult, fuzzy_search, preview_target, require_path, resolve_within,
@@ -199,7 +199,7 @@ pub(crate) async fn search_files(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<FileSearchResult>>, ApiError> {
     let search_query = require_param(&query, "query")?.to_owned();
-    let limit = parse_spring_int(query.get("limit").map(String::as_str), 20)?;
+    let limit = parse_int_param(query.get("limit").map(String::as_str), 20)?;
     let session_id = require_param(&query, "sessionId")?.to_owned();
     let session = state
         .db

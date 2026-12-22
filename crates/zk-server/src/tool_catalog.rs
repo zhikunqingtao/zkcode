@@ -176,8 +176,7 @@ impl ToolSessionState {
             .insert(tool_name.to_owned(), enabled);
     }
 
-    /// 清除指定会话的全部覆盖（旧 `clearSession`；旧仓库无调用方，本移植
-    /// 同样保留能力而不接线）。
+    /// 清除指定会话的全部覆盖（删除会话时由 `session_hooks` 清理，避免长期运行累积内存条目）。
     ///
     /// # Panics
     ///

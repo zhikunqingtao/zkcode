@@ -6,7 +6,7 @@ use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-use crate::api::http_params::parse_spring_int;
+use crate::api::http_params::parse_int_param;
 use crate::error::ApiError;
 use crate::session_access::check_session_assertion;
 use crate::state::AppState;
@@ -76,8 +76,8 @@ pub(crate) async fn get_activities(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     check_session_assertion(&state, &headers, Some(&session_id)).await?;
-    let mut offset = parse_spring_int(query.get("offset").map(String::as_str), 0)?;
-    let mut limit = parse_spring_int(query.get("limit").map(String::as_str), 50)?;
+    let mut offset = parse_int_param(query.get("offset").map(String::as_str), 0)?;
+    let mut limit = parse_int_param(query.get("limit").map(String::as_str), 50)?;
     // 旧参数校验：`if (offset < 0) offset = 0; if (limit <= 0 || limit > 100) limit = 50;`。
     if offset < 0 {
         offset = 0;

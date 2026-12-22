@@ -256,6 +256,11 @@ async fn server_read_endpoints_report_empty_state() {
         json_body(&body),
         serde_json::json!({ "logs": ["MCP server not found: nope"] })
     );
+
+    // 非法整数查询参数返回 400 INVALID_REQUEST，不再返回 500。
+    let (status, _, body) = call(&mut app, local_get("/api/mcp/servers/nope/logs?lines=abc")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&body)["code"], "INVALID_REQUEST");
 }
 
 /// 旧 `deleteServer` 丢弃 `removeServer` 的返回值——不存在同样 `success:true`。
@@ -542,10 +547,10 @@ async fn missing_capability_failures_are_empty_bodies() {
     assert!(body.is_empty(), "400 应为空体，实得 {body:?}");
 }
 
-/// `toggle` 的 `enabled` 是 Spring **基元** `boolean`：缺省 400、空串 500、
-/// 不可识别 500（见 `http_params::require_spring_bool`）。
+/// `toggle` 的 `enabled` 必填：缺省 400 `MISSING_PARAMETER`，空串/不可识别
+/// 400 `INVALID_REQUEST`（见 `http_params::require_bool_param`）。
 #[tokio::test]
-async fn toggle_binds_primitive_boolean_like_spring() {
+async fn toggle_validates_required_boolean_query_param() {
     let mut app = app_with_isolated_registry();
     let (status, _, _) = call(
         &mut app,
@@ -575,11 +580,11 @@ async fn toggle_binds_primitive_boolean_like_spring() {
         "/api/mcp/capabilities/mcp_toggle/toggle?enabled=maybe",
     ] {
         let (status, _, body) = call(&mut app, local_patch(uri, None)).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "uri={uri}");
-        assert_eq!(json_body(&body)["code"], "INTERNAL_ERROR");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "uri={uri}");
+        assert_eq!(json_body(&body)["code"], "INVALID_REQUEST");
     }
 
-    // `on` 属 Spring 真值集合——启用要经管理器，未启动 → 500 信封。
+    // `on` 属真值集合——启用要经管理器，未启动 → 500 信封。
     let (status, _, body) = call(
         &mut app,
         local_patch("/api/mcp/capabilities/mcp_toggle/toggle?enabled=on", None),

@@ -543,6 +543,32 @@ pub static BUILTIN_MODELS: &[ModelCapabilities] = &[
         0.015,
     ),
     ModelCapabilities::caps(
+        "claude-3-7-sonnet-20250219",
+        "Claude 3.7 Sonnet",
+        16384,
+        200_000,
+        true,
+        true,
+        true,
+        10,
+        true,
+        0.003,
+        0.015,
+    ),
+    ModelCapabilities::caps(
+        "claude-3-5-sonnet-20241022",
+        "Claude 3.5 Sonnet",
+        8192,
+        200_000,
+        true,
+        false,
+        true,
+        10,
+        true,
+        0.003,
+        0.015,
+    ),
+    ModelCapabilities::caps(
         "claude-opus-4-8",
         "Claude Opus 4.8（旧版）",
         16384,
@@ -1699,5 +1725,24 @@ mod tests {
         // 已初始化后再装配即拒绝（OnceLock::set 语义），入参原样交回。
         let rejected = install_registry(ModelRegistry::builtin_only());
         assert!(rejected.is_err());
+    }
+
+    #[test]
+    fn anthropic_claude_3_sonnet_entries_match_catalog_capabilities() {
+        let sonnet_37 = capabilities_for("claude-3-7-sonnet-20250219");
+        assert!(is_known_model("claude-3-7-sonnet-20250219"));
+        assert_eq!(sonnet_37.max_output_tokens, 16_384);
+        assert_eq!(sonnet_37.context_window, 200_000);
+        assert!(sonnet_37.supports_thinking);
+        assert!(sonnet_37.supports_images);
+        assert!(sonnet_37.supports_tool_use);
+
+        let sonnet_35 = capabilities_for("claude-3-5-sonnet-20241022");
+        assert!(is_known_model("claude-3-5-sonnet-20241022"));
+        assert_eq!(sonnet_35.max_output_tokens, 8_192);
+        assert_eq!(sonnet_35.context_window, 200_000);
+        assert!(!sonnet_35.supports_thinking);
+        assert!(sonnet_35.supports_images);
+        assert!(sonnet_35.supports_tool_use);
     }
 }

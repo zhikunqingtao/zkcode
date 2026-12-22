@@ -5,10 +5,10 @@
 //!
 //! | 方法 + 路径 | 旧方法（行号） | 成功 | 失败 |
 //! | --- | --- | --- | --- |
-//! | `GET /api/mcp/capabilities` | `listCapabilities` L34-50 | 200 `{capabilities,total,enabledCount}` | `enabled` 不可识别 → 500 |
+//! | `GET /api/mcp/capabilities` | `listCapabilities` L34-50 | 200 `{capabilities,total,enabledCount}` | `enabled` 不可识别 → 400 |
 //! | `GET /api/mcp/capabilities/{id}` | `getCapability` L52-57 | 200 裸定义 | 404 空体 |
 //! | `PUT /api/mcp/capabilities/{id}` | `updateCapability` L59-67 | 200 裸定义 | 404 空体 / 400 体不可解析 |
-//! | `PATCH /api/mcp/capabilities/{id}/toggle` | `toggleCapability` L69-93 | 200 `{id,enabled,status}` | 404 空体 / 400 缺 `enabled` / 500 |
+//! | `PATCH /api/mcp/capabilities/{id}/toggle` | `toggleCapability` L69-93 | 200 `{id,enabled,status}` | 404 空体 / 400 缺或非法 `enabled` / 500 |
 //! | `POST /api/mcp/capabilities` | `addCapability` L95-103 | 201 裸定义 | 400 空体（id 重复）/ 400 体不可解析 |
 //! | `DELETE /api/mcp/capabilities/{id}` | `deleteCapability` L105-110 | 200 `{success:true}` | 404 空体 |
 //! | `GET /api/mcp/capabilities/domains` | `listDomains` L112-115 | 200 `{domains}` | — |
@@ -77,7 +77,7 @@ use zk_mcp::{
     validate_capability_definition, validate_capability_destination,
 };
 
-use crate::api::http_params::{optional_spring_bool, require_spring_bool};
+use crate::api::http_params::{optional_bool_param, require_bool_param};
 use crate::api::mcp::manager_error;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -175,7 +175,7 @@ async fn ensure_initialized(connection: &Arc<McpServerConnection>) {
     ),
     responses(
         (status = 200, description = "{capabilities:[…],total,enabledCount}（后两者取自整表）"),
-        (status = 500, description = "enabled 不可识别（INTERNAL_ERROR，Spring 类型转换失败语义）")
+        (status = 400, description = "enabled 不可识别（INVALID_REQUEST）")
     )
 )]
 #[allow(clippy::unused_async)] // axum handler 必须返回 Future
@@ -183,8 +183,8 @@ pub(crate) async fn list_capabilities(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
-    // 旧端的 `Boolean enabled` 绑定发生在方法体之前——不可识别值先于 domain 分支报错。
-    let enabled = optional_spring_bool(&query, "enabled")?;
+    // 先校验 `enabled` 参数，避免不可识别值被 domain 分支静默跳过。
+    let enabled = optional_bool_param(&query, "enabled")?;
     let registry = &state.mcp_capabilities;
     let result = match query.get("domain").filter(|domain| !domain.is_empty()) {
         Some(domain) => registry.list_by_domain(domain),
@@ -350,13 +350,13 @@ pub(crate) async fn delete_capability(
     tag = "mcp",
     params(
         ("id" = String, Path, description = "能力 id"),
-        ("enabled" = bool, Query, description = "必填；缺省 400，空串/不可识别 500")
+        ("enabled" = bool, Query, description = "必填；缺省 400 MISSING_PARAMETER，空串/不可识别 400 INVALID_REQUEST")
     ),
     responses(
         (status = 200, description = "{id,enabled,status}（status = connected/disabled/…）"),
-        (status = 400, description = "缺 enabled（MISSING_PARAMETER）"),
+        (status = 400, description = "缺 enabled（MISSING_PARAMETER）或 enabled 不可识别（INVALID_REQUEST）"),
         (status = 404, description = "id 不在注册表（空体）"),
-        (status = 500, description = "enabled 不可识别 / MCP 管理器未运行（INTERNAL_ERROR）")
+        (status = 500, description = "MCP 管理器未运行（INTERNAL_ERROR）")
     )
 )]
 pub(crate) async fn toggle_capability(
@@ -364,7 +364,7 @@ pub(crate) async fn toggle_capability(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let enabled = require_spring_bool(&query, "enabled")?;
+    let enabled = require_bool_param(&query, "enabled")?;
     let registry = Arc::clone(&state.mcp_capabilities);
     let Some(current) = registry.find_by_id(&id) else {
         return Ok(not_found());

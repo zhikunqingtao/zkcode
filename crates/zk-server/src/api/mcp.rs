@@ -15,7 +15,7 @@
 //! | `addServer` L38-44 | `POST /api/mcp/servers` | **201** `{"name","status":"connecting"}` | 体缺失/非法 → 400 `INVALID_REQUEST_BODY`；管理器未运行 → 500 |
 //! | `deleteServer` L47-51 | `DELETE /api/mcp/servers/{name}` | 200 `{"success":true}` | 不存在同样成功；清理未确认/并发替换返回错误 |
 //! | `restartServer` L54-58 | `POST /api/mcp/servers/{name}/restart` | 200 `{"status":"connecting"}` | 不存在 → 400 `INVALID_REQUEST` `MCP server not found: …` |
-//! | `getServerLogs` L61-66 | `GET /api/mcp/servers/{name}/logs?lines=100` | 200 `{"logs":[…]}` | `lines` 非法 → 500（`parse_spring_int` 语义） |
+//! | `getServerLogs` L61-66 | `GET /api/mcp/servers/{name}/logs?lines=100` | 200 `{"logs":[…]}` | `lines` 非法 → 400（`parse_int_param` 校验） |
 //! | `listResources` L78-124 | `GET /api/mcp/resources[?server=]` | 200 `{"resources":{server:[…]},"totalCount":n}` | — |
 //! | `readResource` L133-164 | `GET /api/mcp/resources/read?uri=&server=` | 200 `{uri,serverName,content}` | 缺参 → 400 `MISSING_PARAMETER`；其余失败使用统一 `{code,message,requestId}` |
 //! | `listPrompts` L176-231 | `GET /api/mcp/prompts[?server=]` | 200 `{"prompts":{server:[…]},"totalCount":n}` | — |
@@ -84,7 +84,7 @@ use zk_mcp::{
     ToolDefinition,
 };
 
-use crate::api::http_params::{parse_spring_int, require_param};
+use crate::api::http_params::{parse_int_param, require_param};
 use crate::error::ApiError;
 use crate::mcp_tools::{MAX_RESOURCE_BYTES, ResourcePolicyError, validate_declared_resource};
 use crate::state::AppState;
@@ -471,7 +471,7 @@ pub(crate) async fn restart_server(
     ),
     responses(
         (status = 200, description = "{logs:[…]}（服务器不存在 → 单元素说明行）"),
-        (status = 500, description = "lines 非法（INTERNAL_ERROR，Spring 类型转换失败语义）")
+        (status = 400, description = "lines 非法（INVALID_REQUEST）")
     )
 )]
 #[allow(clippy::unused_async)] // axum handler 必须返回 Future
@@ -480,7 +480,7 @@ pub(crate) async fn server_logs(
     AxumPath(name): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
-    let lines = parse_spring_int(query.get("lines").map(String::as_str), DEFAULT_LOG_LINES)?;
+    let lines = parse_int_param(query.get("lines").map(String::as_str), DEFAULT_LOG_LINES)?;
     let logs = state
         .mcp()
         .server_logs(&name, usize::try_from(lines).unwrap_or(0));
@@ -873,7 +873,7 @@ pub(crate) async fn toggle_service_compat(
     AxumPath(name): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<zk_mcp::McpServiceView>, ApiError> {
-    let enabled = crate::api::http_params::require_spring_bool(&query, "enabled")?;
+    let enabled = crate::api::http_params::require_bool_param(&query, "enabled")?;
     let view = state
         .mcp()
         .set_service_enabled(&name, enabled)

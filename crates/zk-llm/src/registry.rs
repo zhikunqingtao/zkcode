@@ -1813,6 +1813,17 @@ fn fallback_stream(state: FallbackState) -> impl Stream<Item = ProviderEvent> + 
                                 .retry
                                 .on_error(&error)
                         };
+                        if let Some(attempt) = state.current.as_ref() {
+                            tracing::warn!(
+                                provider = %attempt.candidate.provider_name,
+                                model = %attempt.candidate.model,
+                                failed_attempt = state.next_physical_attempt.saturating_sub(1),
+                                error_code = %provider_error_code(&error),
+                                delay_ms = ?decision,
+                                breaker_available = breaker.is_available(),
+                                "LLM retry decision"
+                            );
+                        }
                         // 已熔断的 provider 不值得再等退避。
                         if let Some(delay_ms) = decision.filter(|_| breaker.is_available()) {
                             if let Err(ledger_error) = state

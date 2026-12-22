@@ -113,7 +113,7 @@ impl TaskRuntimeError {
     }
 }
 
-/// Attached child submission. V1 intentionally has no detached or recursive mode.
+/// Child submission: attached by default, detached only when explicitly requested. No recursive delegation.
 #[derive(Clone, Debug)]
 pub struct ChildTaskSubmission {
     pub root_session_id: String,

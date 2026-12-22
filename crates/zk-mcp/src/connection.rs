@@ -38,7 +38,7 @@
 //!    `content` 支持字符串 / `{type,text}` 两形态。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -138,6 +138,7 @@ pub struct McpServerConnection {
     tool_refresh: tokio::sync::Mutex<()>,
     resources: RwLock<Vec<ResourceDefinition>>,
     reconnect_attempts: AtomicU32,
+    reconnect_exhaustion_logged: AtomicBool,
     /// Monotonic identity of the installed transport.  A reconnect reuses this
     /// connection object, so pointer identity alone cannot reject callbacks and
     /// responses emitted by the previous transport.
@@ -165,6 +166,7 @@ impl McpServerConnection {
             tool_refresh: tokio::sync::Mutex::new(()),
             resources: RwLock::new(Vec::new()),
             reconnect_attempts: AtomicU32::new(0),
+            reconnect_exhaustion_logged: AtomicBool::new(false),
             transport_generation: AtomicU64::new(0),
             transport: RwLock::new(None),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -261,6 +263,20 @@ impl McpServerConnection {
     /// 重置重连计数。
     pub fn reset_reconnect_attempts(&self) {
         self.reconnect_attempts.store(0, Ordering::Release);
+        self.reconnect_exhaustion_logged
+            .store(false, Ordering::Release);
+    }
+
+    /// 标记本次重连耗尽告警已记录；仅首次调用返回 `true`，直至计数被重置。
+    pub(crate) fn mark_reconnect_exhaustion_logged(&self) -> bool {
+        !self
+            .reconnect_exhaustion_logged
+            .swap(true, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_reconnect_exhaustion_logged(&self) -> bool {
+        self.reconnect_exhaustion_logged.load(Ordering::Acquire)
     }
 
     /// 当前传输实例（无传输时 `None`）。

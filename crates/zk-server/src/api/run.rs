@@ -20,8 +20,8 @@
 //! - `getEvents`：`accessibleRun` 为空 → **403 空体**；`boundedLimit =
 //!   max(1, min(limit, 500))`；`hasMore = events.size() == boundedLimit`；
 //!   `nextSeq = events.isEmpty() ? afterSeq : events.getLast().seq()`。
-//! - 参数解析顺序镜像 Spring 声明序：先 `X-Session-Id` 头（缺 → 400
-//!   `MISSING_HEADER`），再 `int` query 参数（非法 → 500，见
+//! - 参数解析顺序：先 `X-Session-Id` 头（缺 → 400
+//!   `MISSING_HEADER`），再 `int` query 参数（非法 → 400，见
 //!   [`crate::api::http_params`]）。
 
 use axum::Json;
@@ -32,7 +32,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use zk_db::RunEventView;
 
-use crate::api::http_params::parse_spring_int;
+use crate::api::http_params::parse_int_param;
 use crate::error::ApiError;
 use crate::session_access::{accessible_run, can_access_session, require_session_header};
 use crate::state::AppState;
@@ -69,7 +69,7 @@ pub(crate) async fn list_runs(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let asserted = require_session_header(&headers)?;
-    let limit = parse_spring_int(query.get("limit").map(String::as_str), 20)?;
+    let limit = parse_int_param(query.get("limit").map(String::as_str), 20)?;
     if !can_access_session(&state, &session_id, &asserted).await? {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
@@ -123,8 +123,8 @@ pub(crate) async fn get_events(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let session_id = require_session_header(&headers)?;
-    let after_seq = parse_spring_int(query.get("afterSeq").map(String::as_str), 0)?;
-    let limit = parse_spring_int(query.get("limit").map(String::as_str), 100)?;
+    let after_seq = parse_int_param(query.get("afterSeq").map(String::as_str), 0)?;
+    let limit = parse_int_param(query.get("limit").map(String::as_str), 100)?;
     if accessible_run(&state, &run_id, &session_id)
         .await?
         .is_none()
