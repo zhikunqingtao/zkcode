@@ -100,9 +100,8 @@ export default defineConfig(({ mode }) => {
             rollupOptions: {
                 output: {
                     manualChunks: {
-                        'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+                        'react-vendor': ['react', 'react-dom'],
                         'editor': ['monaco-editor'],
-                        'terminal': ['@xterm/xterm', '@xterm/addon-fit'],
                         'markdown': ['react-markdown', 'react-syntax-highlighter'],
                         'ui': ['zustand', 'immer', 'react-virtuoso'],
                     },

@@ -38,14 +38,11 @@
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
     "@types/dagre": "^0.7.54",
-    "@xterm/addon-fit": "^0.10.0",
-    "@xterm/addon-web-links": "^0.11.0",
-    "@xterm/xterm": "^5.5.0",
     "@xyflow/react": "^12.10.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "dagre": "^0.8.5",
-    "dompurify": "^3.4.16",
+    "dompurify": "^3.5.2",
     "framer-motion": "^12.38.0",
     "immer": "^10.2.0",
     "lucide-react": "^0.460.0",
@@ -55,14 +52,13 @@
     "react-arborist": "^3.5.0",
     "react-dom": "^18.3.1",
     "react-markdown": "^9.0.1",
-    "react-router-dom": "^7.18.2",
     "react-syntax-highlighter": "^16.1.1",
     "react-virtuoso": "^4.12.3",
     "recharts": "^2.15.0",
     "remark-gfm": "^4.0.1",
     "tailwind-merge": "^3.7.0",
-    "zustand": "^4.5.7",
-    "three": "0.180.0"
+    "three": "0.180.0",
+    "zustand": "^4.5.7"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",
@@ -75,6 +71,7 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@types/react-syntax-highlighter": "^15.5.13",
+    "@types/three": "0.180.0",
     "@typescript-eslint/eslint-plugin": "^8.15.0",
     "@typescript-eslint/parser": "^8.58.0",
     "@vitejs/plugin-react": "^5.2.0",
@@ -86,8 +83,7 @@
     "tailwindcss": "^4.3.3",
     "typescript": "^5.6.3",
     "vite": "^7.3.6",
-    "vitest": "^4.1.11",
-    "@types/three": "0.180.0"
+    "vitest": "^4.1.11"
   },
   "overrides": {
     "katex": "^0.18.2",
